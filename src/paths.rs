@@ -41,14 +41,16 @@ pub fn debug_log(line: &str) {
         .open(path)
     {
         let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-        let _ = writeln!(file, "{stamp} {line}");
+        let _ = writeln!(file, "{stamp} {}", redact(line));
     }
 }
 
-/// Library parts whose debug lines are kept too: sending, device lists and prekeys, where a
-/// failed group send is decided. The library writes numbers there only as hashes.
+/// Library modules whose debug lines are kept when send diagnostics are on
+/// (`CHIGOSAPP_DEBUG_SEND=1`): sending, device lists and prekeys, where a failed group send is
+/// decided. Like every log line they pass through [`redact`].
 const SEND_TARGETS: &[&str] = &[
     "whatsapp_rust::send",
+    "whatsapp_rust::send::group_repair",
     "whatsapp_rust::usync",
     "whatsapp_rust::client::device_registry",
     "whatsapp_rust::prekeys",
@@ -62,9 +64,8 @@ impl log::Log for FileLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         metadata.level() <= log::Level::Warn
             || (metadata.level() <= log::Level::Debug
-                && SEND_TARGETS
-                    .iter()
-                    .any(|t| metadata.target().starts_with(t)))
+                && send_diagnostics()
+                && SEND_TARGETS.contains(&metadata.target()))
     }
 
     fn log(&self, record: &log::Record) {
@@ -81,9 +82,54 @@ impl log::Log for FileLogger {
     fn flush(&self) {}
 }
 
+fn send_diagnostics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CHIGOSAPP_DEBUG_SEND").is_some_and(|v| v == "1"))
+}
+
+/// Masks every run of seven or more digits (phone numbers, LIDs, group ids) so the log never
+/// holds who someone is.
+pub fn redact(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut digits = String::new();
+    let flush = |digits: &mut String, out: &mut String| {
+        if digits.len() >= 7 {
+            out.push_str("<n>");
+        } else {
+            out.push_str(digits);
+        }
+        digits.clear();
+    };
+    for c in line.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else {
+            flush(&mut digits, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut digits, &mut out);
+    out
+}
+
 pub fn install_logger() {
     static LOGGER: FileLogger = FileLogger;
     if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Debug);
+        log::set_max_level(if send_diagnostics() {
+            log::LevelFilter::Debug
+        } else {
+            log::LevelFilter::Warn
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn long_numbers_are_masked() {
+        assert_eq!(
+            super::redact("send to 5491100000000@s.whatsapp.net failed: code=400, 4812 messages"),
+            "send to <n>@s.whatsapp.net failed: code=400, 4812 messages"
+        );
     }
 }

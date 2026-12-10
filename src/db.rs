@@ -14,7 +14,7 @@ use whatsapp_rust::prelude::ProtoMessage;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::convert::{Parsed, body_of, parse};
-use crate::model::{Body, Chat, ChatKind, Message, Reaction, Status};
+use crate::model::{Body, Chat, ChatKind, Message, Reaction, Status, bare_jid};
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -565,6 +565,47 @@ impl Batch<'_> {
         Ok(())
     }
 
+    /// Whether an edit or deletion of `target` sent by `sender` may be applied: only whoever sent
+    /// the message may change it (any of our devices for ours). Deletions by group admins are not
+    /// verified, so they are not applied either.
+    pub fn may_change(
+        &self,
+        chat: &str,
+        target: &str,
+        sender: &str,
+        from_me: bool,
+    ) -> Result<bool> {
+        let owner: Option<(String, bool)> = self
+            .conn
+            .query_row(
+                "SELECT sender, from_me FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, target],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?;
+        let Some((owner, owner_is_me)) = owner else {
+            return Ok(false);
+        };
+        if from_me || owner_is_me {
+            return Ok(from_me && owner_is_me);
+        }
+        self.same_person(&owner, sender)
+    }
+
+    /// Two JIDs name the same person when they match by number or through a LID alias.
+    fn same_person(&self, a: &str, b: &str) -> Result<bool> {
+        let (a, b) = (bare_jid(a), bare_jid(b));
+        if a.is_empty() || b.is_empty() {
+            return Ok(false);
+        }
+        if a == b {
+            return Ok(true);
+        }
+        let a = self.alias(&a)?.unwrap_or(a);
+        let b = self.alias(&b)?.unwrap_or(b);
+        Ok(a == b)
+    }
+
     pub fn set_edit(&self, chat: &str, target: &str, edit: &wa::Message) -> Result<bool> {
         Ok(self.conn.execute(
             "UPDATE messages SET edit = ?3 WHERE chat = ?1 AND id = ?2",
@@ -873,6 +914,27 @@ mod tests {
         assert_eq!(db.write(|b| b.drop_nameless_notices()).unwrap(), 2);
         let ids: Vec<String> = db.chats().unwrap().into_iter().map(|c| c.id).collect();
         assert_eq!(ids, vec!["6@s.whatsapp.net", "g@g.us"]);
+    }
+
+    #[test]
+    fn only_the_sender_may_edit_or_delete() {
+        let db = Db::memory().unwrap();
+        store(&db, "g@g.us", "M1", 1, "hola");
+        db.write(|b| b.set_alias("77@lid", "1@s.whatsapp.net"))
+            .unwrap();
+        let may = |sender: &str, from_me: bool| {
+            db.write(|b| b.may_change("g@g.us", "M1", sender, from_me))
+                .unwrap()
+        };
+        assert!(may("1@s.whatsapp.net", false));
+        assert!(may("1:3@s.whatsapp.net", false));
+        assert!(may("77@lid", false));
+        assert!(!may("2@s.whatsapp.net", false));
+        assert!(!may("1@s.whatsapp.net", true));
+        assert!(
+            !db.write(|b| b.may_change("g@g.us", "missing", "1@s.whatsapp.net", false))
+                .unwrap()
+        );
     }
 
     #[test]

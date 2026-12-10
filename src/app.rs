@@ -683,7 +683,61 @@ pub fn avatar_uri(jid: &str) -> String {
     format!("bytes://avatar/{jid}.jpg")
 }
 
-/// Opens a downloaded file with the program Windows associates with it.
+/// Kinds a click may open straight away: documents and media whose usual programs do not run
+/// code. Anything else (programs, scripts, shortcuts, macro documents) is only shown in its folder.
+const SAFE_TO_OPEN: &[&str] = &[
+    "pdf", "txt", "jpg", "jpeg", "png", "gif", "webp", "bmp", "mp4", "mov", "webm", "mkv", "ogg",
+    "opus", "mp3", "m4a", "aac", "wav", "docx", "xlsx", "pptx", "odt", "ods", "odp",
+];
+
+/// Opens a downloaded file with its usual program when its kind is harmless; otherwise selects it
+/// in Explorer and leaves the decision to the person.
 pub fn open_file(path: &std::path::Path) {
-    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    if safe_to_open(path) {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    } else {
+        reveal_file(path);
+    }
+}
+
+fn safe_to_open(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SAFE_TO_OPEN.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Opens the file's folder in Explorer with the file selected.
+fn reveal_file(path: &std::path::Path) {
+    let mut command = std::process::Command::new("explorer");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer wants `/select,"path"` as one argument; Windows paths cannot contain quotes.
+        command.raw_arg(format!("/select,\"{}\"", path.display()));
+    }
+    #[cfg(not(windows))]
+    command.arg(path.parent().unwrap_or(path));
+    let _ = command.spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    #[test]
+    fn only_harmless_kinds_open_directly() {
+        assert!(super::safe_to_open(Path::new("media/ABC/Report.PDF")));
+        assert!(super::safe_to_open(Path::new("media/ABC.ogg")));
+        for name in [
+            "setup.exe",
+            "a.pdf.exe",
+            "run.bat",
+            "x.lnk",
+            "m.docm",
+            "s.js",
+            "noext",
+        ] {
+            assert!(!super::safe_to_open(Path::new(name)), "{name}");
+        }
+    }
 }

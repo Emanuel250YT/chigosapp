@@ -700,14 +700,23 @@ impl Ingest {
             }
             Parsed::Edit { target, .. } => {
                 let edit = edited_message(message);
+                let from_me = source.is_from_me;
                 self.db
-                    .write(|b| b.set_edit(&chat, &target, &edit))?
+                    .write(|b| {
+                        Ok(b.may_change(&chat, &target, &sender, from_me)?
+                            && b.set_edit(&chat, &target, &edit)?)
+                    })?
                     .then_some(target)
             }
-            Parsed::Revoke { target } => self
-                .db
-                .write(|b| b.set_deleted(&chat, &target))?
-                .then_some(target),
+            Parsed::Revoke { target } => {
+                let from_me = source.is_from_me;
+                self.db
+                    .write(|b| {
+                        Ok(b.may_change(&chat, &target, &sender, from_me)?
+                            && b.set_deleted(&chat, &target)?)
+                    })?
+                    .then_some(target)
+            }
             Parsed::Ignore => None,
         };
         if let Some(target) = changed {
@@ -1055,6 +1064,7 @@ impl Ingest {
             std::fs::create_dir_all(folder)?;
         }
         tokio::fs::write(&path, &bytes).await?;
+        mark_from_internet(&path);
         if let Some(side) = preview_side {
             let preview = preview_path(&path);
             tokio::task::spawn_blocking(move || write_preview(&bytes, side, &preview)).await??;
@@ -1151,12 +1161,40 @@ fn sanitize_file_name(name: &str) -> String {
                 c
             }
         })
+        // Invisible format characters (right-to-left overrides and the like) can make
+        // "invoice\u{202E}fdp.exe" read as "invoiceexe.pdf"; they go.
+        .filter(|c| !is_format_char(*c))
         .collect();
     let cleaned = cleaned.trim().trim_matches('.').to_owned();
     if cleaned.is_empty() {
         "file".to_owned()
     } else {
         cleaned.chars().take(120).collect()
+    }
+}
+
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+/// Marks a downloaded file as coming from the internet (Mark of the Web), so Windows warns before
+/// running it and Office opens it in Protected View.
+fn mark_from_internet(path: &Path) {
+    if cfg!(windows) {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(PathBuf::from(stream), "[ZoneTransfer]\r\nZoneId=3\r\n");
     }
 }
 
@@ -1323,10 +1361,14 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
                             b.set_reaction(&chat, &target, &sender, &emoji)?
                         }
                         Parsed::Edit { target, .. } => {
-                            b.set_edit(&chat, &target, &edited_message(message))?;
+                            if b.may_change(&chat, &target, &sender, from_me)? {
+                                b.set_edit(&chat, &target, &edited_message(message))?;
+                            }
                         }
                         Parsed::Revoke { target } => {
-                            b.set_deleted(&chat, &target)?;
+                            if b.may_change(&chat, &target, &sender, from_me)? {
+                                b.set_deleted(&chat, &target)?;
+                            }
                         }
                         Parsed::Ignore => {}
                     },
@@ -1397,4 +1439,33 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
         b.merge_known_aliases()?;
         Ok(count)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mark_from_internet, sanitize_file_name};
+
+    #[cfg(windows)]
+    #[test]
+    fn downloads_carry_the_mark_of_the_web() {
+        let path = std::env::temp_dir().join("chigosapp-motw-test.txt");
+        std::fs::write(&path, "x").unwrap();
+        mark_from_internet(&path);
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let mark = std::fs::read_to_string(std::path::PathBuf::from(stream)).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(mark.contains("ZoneId=3"));
+    }
+
+    #[test]
+    fn file_names_lose_disguising_characters() {
+        assert_eq!(
+            sanitize_file_name("invoice\u{202E}fdp.exe"),
+            "invoicefdp.exe"
+        );
+        assert_eq!(sanitize_file_name("..\\..\\evil.txt"), "_.._evil.txt");
+        assert_eq!(sanitize_file_name("Q1 report.pdf"), "Q1 report.pdf");
+        assert_eq!(sanitize_file_name("\u{200B}"), "file");
+    }
 }

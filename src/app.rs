@@ -1,0 +1,689 @@
+//! The application state between frames, and the event pump that applies session events before
+//! each frame.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::db::{Db, Names};
+use crate::model::{Body, Chat, ChatId, ChatKind, Message, phone_label};
+use crate::paths;
+use crate::session::{Activity, Command, Event};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Auth {
+    /// The saved session is still being read.
+    Unknown,
+    LoggedOut,
+    LoggedIn,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Connection {
+    Connecting,
+    Online,
+    Reconnecting(String),
+}
+
+/// How the login screen links this device.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum LinkMode {
+    #[default]
+    Qr,
+    Phone,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    All,
+    Unread,
+    Groups,
+    Archived,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Media {
+    Downloading,
+    Ready(PathBuf),
+    Failed(String),
+}
+
+/// How many messages a chat page holds.
+pub const PAGE: usize = 60;
+
+pub struct App {
+    pub started: Instant,
+    pub commands: UnboundedSender<Command>,
+    events: Receiver<Event>,
+    pub db: Arc<Db>,
+    pub chats: Vec<Chat>,
+    pub names: Names,
+    pub me: Option<String>,
+    pub my_name: String,
+    /// Our LID, when the connection told us.
+    pub my_lid: Option<String>,
+    pub auth: Auth,
+    pub connection: Connection,
+    pub link_mode: LinkMode,
+    pub qr: Option<String>,
+    pub qr_texture: Option<(String, egui::TextureHandle)>,
+    pub phone_input: String,
+    pub pair_code: Option<String>,
+    pub pair_error: Option<String>,
+    pub syncing: Option<u32>,
+    pub open: Option<ChatId>,
+    /// The open chat's loaded messages, oldest first.
+    pub messages: Vec<Message>,
+    /// Older messages may exist before `messages[0]`.
+    pub has_older: bool,
+    pub drafts: HashMap<ChatId, String>,
+    pub reply_to: Option<Message>,
+    pub search: String,
+    pub filter: Filter,
+    pub typing: HashMap<ChatId, (String, Activity, Instant)>,
+    pub presence: HashMap<String, (bool, Option<i64>)>,
+    /// Profile pictures: `None` while asked for or when there is none.
+    pub avatars: HashMap<String, Option<Arc<[u8]>>>,
+    pub media: HashMap<(ChatId, String), Media>,
+    /// A picture shown large over the chat: (chat, message id).
+    pub viewer: Option<(ChatId, String)>,
+    pub notice: Option<(String, Instant)>,
+    /// Frames left to keep the open chat scrolled to its newest message (layout settles over a few).
+    pub scroll_to_bottom: u8,
+    pub focus_composer: bool,
+    pub last_typing_sent: Option<Instant>,
+    pub demo: bool,
+    pub screenshot: Option<PathBuf>,
+    pub focused: bool,
+    pub confirm_logout: bool,
+    reload_due: Option<Instant>,
+    /// Image URIs handed to egui for the open chat, forgotten when it closes.
+    pub loaded_uris: HashSet<String>,
+}
+
+impl App {
+    pub fn new(commands: UnboundedSender<Command>, events: Receiver<Event>, db: Arc<Db>) -> Self {
+        let mut app = Self {
+            started: Instant::now(),
+            commands,
+            events,
+            db,
+            chats: Vec::new(),
+            names: Names::default(),
+            me: None,
+            my_name: String::new(),
+            my_lid: None,
+            auth: Auth::Unknown,
+            connection: Connection::Connecting,
+            link_mode: LinkMode::Qr,
+            qr: None,
+            qr_texture: None,
+            phone_input: String::new(),
+            pair_code: None,
+            pair_error: None,
+            syncing: None,
+            open: None,
+            messages: Vec::new(),
+            has_older: false,
+            drafts: HashMap::new(),
+            reply_to: None,
+            search: String::new(),
+            filter: Filter::All,
+            typing: HashMap::new(),
+            presence: HashMap::new(),
+            avatars: HashMap::new(),
+            media: HashMap::new(),
+            viewer: None,
+            notice: None,
+            scroll_to_bottom: 0,
+            focus_composer: false,
+            last_typing_sent: None,
+            demo: false,
+            screenshot: None,
+            focused: true,
+            confirm_logout: false,
+            reload_due: None,
+            loaded_uris: HashSet::new(),
+        };
+        app.reload();
+        app.me = app.db.my_jid();
+        // A stored session with chats shows them at once; the connection catches up.
+        if !app.chats.is_empty() {
+            app.auth = Auth::LoggedIn;
+        }
+        app
+    }
+
+    pub fn send(&self, command: Command) {
+        if !self.demo {
+            let _ = self.commands.send(command);
+        }
+    }
+
+    pub fn reload(&mut self) {
+        match self.db.chats() {
+            Ok(chats) => self.chats = chats,
+            Err(error) => paths::debug_log(&format!("chats: {error:#}")),
+        }
+        if let Ok(names) = self.db.names() {
+            self.names = names;
+        }
+        // Stored chats mean a linked account, whatever events were missed on the way.
+        if !self.chats.is_empty() && self.auth != Auth::LoggedIn {
+            self.auth = Auth::LoggedIn;
+            self.qr = None;
+            self.pair_code = None;
+        }
+        self.reload_due = None;
+    }
+
+    /// Applies what the session sent since the last frame.
+    pub fn pump(&mut self, ctx: &egui::Context) {
+        let mut count = 0;
+        while let Ok(event) = self.events.try_recv() {
+            self.apply(ctx, event);
+            count += 1;
+            // A history sync can queue thousands; spread them over frames.
+            if count > 500 {
+                ctx.request_repaint();
+                break;
+            }
+        }
+        if self.reload_due.is_some_and(|due| due <= Instant::now()) {
+            self.reload();
+        } else if let Some(due) = self.reload_due {
+            ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
+        }
+        let now = Instant::now();
+        self.typing
+            .retain(|_, (_, _, since)| now.duration_since(*since) < Duration::from_secs(12));
+        if !self.typing.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused != self.focused {
+            self.focused = focused;
+            if self.auth == Auth::LoggedIn {
+                self.send(Command::Available(focused));
+            }
+            if focused {
+                self.mark_open_chat_read();
+            }
+        }
+    }
+
+    fn reload_soon(&mut self) {
+        if self.reload_due.is_none() {
+            self.reload_due = Some(Instant::now() + Duration::from_millis(250));
+        }
+    }
+
+    fn apply(&mut self, ctx: &egui::Context, event: Event) {
+        match event {
+            Event::Qr(code) => {
+                self.auth = Auth::LoggedOut;
+                self.qr = Some(code);
+            }
+            Event::PairCode(code) => {
+                self.auth = Auth::LoggedOut;
+                self.pair_code = Some(code);
+                self.pair_error = None;
+            }
+            Event::PairFailed(error) => self.pair_error = Some(error),
+            Event::Paired => {
+                self.auth = Auth::LoggedIn;
+                self.connection = Connection::Connecting;
+                self.qr = None;
+                self.pair_code = None;
+                self.syncing = Some(0);
+            }
+            Event::Connected { me, lid, name } => {
+                self.auth = Auth::LoggedIn;
+                self.connection = Connection::Online;
+                self.me = Some(me).filter(|m| !m.is_empty());
+                self.my_lid = Some(lid).filter(|l| !l.is_empty());
+                self.my_name = name;
+                self.qr = None;
+                self.pair_code = None;
+                self.reload();
+            }
+            Event::Disconnected(reason) => self.connection = Connection::Reconnecting(reason),
+            Event::LoggedOut => {
+                self.auth = Auth::LoggedOut;
+                self.chats.clear();
+                self.messages.clear();
+                self.open = None;
+                self.me = None;
+                self.my_lid = None;
+                self.avatars.clear();
+                self.media.clear();
+                self.names = Names::default();
+                self.qr = None;
+                self.pair_code = None;
+            }
+            Event::Reload { progress } => {
+                if progress.is_some() {
+                    self.syncing = progress.filter(|p| *p < 100);
+                }
+                self.reload_soon();
+                if self.open.is_some() && self.messages.len() < PAGE {
+                    // History arrived for the open chat: show it.
+                    self.reload_open_chat();
+                }
+            }
+            Event::Message(message) => self.message_arrived(ctx, *message),
+            Event::Changed { chat, id } => {
+                if self.open.as_deref() == Some(chat.as_str())
+                    && let Ok(Some(updated)) = self.db.message(&chat, &id)
+                    && let Some(slot) = self.messages.iter_mut().find(|m| m.id == id)
+                {
+                    *slot = updated;
+                }
+            }
+            Event::ChatChanged => self.reload_soon(),
+            Event::Typing {
+                chat,
+                who,
+                activity,
+            } => {
+                if activity == Activity::Idle {
+                    self.typing.remove(&chat);
+                } else {
+                    self.typing.insert(chat, (who, activity, Instant::now()));
+                }
+            }
+            Event::Presence {
+                jid,
+                online,
+                last_seen,
+            } => {
+                self.presence.insert(jid, (online, last_seen));
+            }
+            Event::Avatar { jid, bytes } => {
+                let uri = avatar_uri(&jid);
+                ctx.forget_image(&uri);
+                match bytes {
+                    Some(bytes) => {
+                        self.avatars.insert(jid, Some(Arc::from(bytes)));
+                    }
+                    // A changed picture: ask again next time it is drawn.
+                    None if self.avatars.get(&jid).is_some_and(Option::is_some) => {
+                        self.avatars.remove(&jid);
+                    }
+                    None => {
+                        self.avatars.insert(jid, None);
+                    }
+                }
+            }
+            Event::Media { chat, id, result } => {
+                let state = match result {
+                    Ok(path) => {
+                        // Documents, audio and video open in the system's app.
+                        let open_now = self.messages.iter().find(|m| m.id == id).is_some_and(|m| {
+                            !matches!(m.body, Body::Image { .. } | Body::Sticker { .. })
+                        });
+                        if open_now {
+                            open_file(&path);
+                        }
+                        Media::Ready(path)
+                    }
+                    Err(error) => {
+                        self.notify(format!("Download failed: {error}"));
+                        Media::Failed(error)
+                    }
+                };
+                self.media.insert((chat, id), state);
+            }
+            Event::Notice(text) => self.notify(text),
+        }
+    }
+
+    fn message_arrived(&mut self, ctx: &egui::Context, message: Message) {
+        let open = self.open.as_deref() == Some(message.chat.as_str());
+        if !message.from_me {
+            self.typing.remove(&message.chat);
+            let muted = self
+                .chats
+                .iter()
+                .find(|c| c.id == message.chat)
+                .is_some_and(|c| c.is_muted(paths::now_secs()));
+            if !self.focused && !muted {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+        }
+        if open {
+            if let Some(slot) = self.messages.iter_mut().find(|m| m.id == message.id) {
+                *slot = message;
+            } else {
+                let from_me = message.from_me;
+                let (id, sender) = (message.id.clone(), message.sender.clone());
+                self.messages.push(message);
+                self.messages.sort_by_key(|m| m.ts);
+                if from_me {
+                    self.scroll_to_bottom = 3;
+                } else if self.focused {
+                    let chat = self.open.clone().unwrap_or_default();
+                    self.send(Command::MarkRead {
+                        chat,
+                        messages: vec![(id, sender)],
+                    });
+                }
+            }
+        }
+        self.reload_soon();
+    }
+
+    pub fn notify(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now()));
+    }
+
+    pub fn open_chat(&mut self, ctx: &egui::Context, chat: ChatId) {
+        if self.open.as_deref() == Some(chat.as_str()) {
+            return;
+        }
+        if let Some(previous) = self.open.take()
+            && self.last_typing_sent.is_some()
+        {
+            self.send(Command::Typing {
+                chat: previous,
+                typing: false,
+            });
+            self.last_typing_sent = None;
+        }
+        for uri in self.loaded_uris.drain() {
+            ctx.forget_image(&uri);
+        }
+        self.open = Some(chat.clone());
+        self.reply_to = None;
+        self.viewer = None;
+        self.reload_open_chat();
+        self.scroll_to_bottom = 3;
+        self.focus_composer = true;
+        if ChatKind::of(&chat) == ChatKind::Direct {
+            self.send(Command::Subscribe(chat));
+        }
+        self.mark_open_chat_read();
+    }
+
+    pub fn reload_open_chat(&mut self) {
+        let Some(chat) = self.open.clone() else {
+            return;
+        };
+        match self.db.messages(&chat, None, PAGE) {
+            Ok(messages) => {
+                self.has_older = messages.len() == PAGE;
+                self.messages = messages;
+            }
+            Err(error) => paths::debug_log(&format!("messages: {error:#}")),
+        }
+    }
+
+    /// Loads the page before the oldest loaded message; returns how many arrived.
+    pub fn load_older(&mut self) -> usize {
+        let (Some(chat), Some(oldest)) = (self.open.clone(), self.messages.first().map(|m| m.ts))
+        else {
+            return 0;
+        };
+        match self.db.messages(&chat, Some(oldest), PAGE) {
+            Ok(mut older) => {
+                older.retain(|m| !self.messages.iter().any(|loaded| loaded.id == m.id));
+                self.has_older = older.len() >= PAGE / 2;
+                let count = older.len();
+                older.append(&mut self.messages);
+                self.messages = older;
+                count
+            }
+            Err(_) => {
+                self.has_older = false;
+                0
+            }
+        }
+    }
+
+    /// Sends read receipts for the open chat's unread messages when the window has focus.
+    pub fn mark_open_chat_read(&mut self) {
+        let Some(chat) = self.open.clone() else {
+            return;
+        };
+        if !self.focused {
+            return;
+        }
+        let unread = self
+            .chats
+            .iter()
+            .find(|c| c.id == chat)
+            .map(|c| c.unread)
+            .unwrap_or(0) as usize;
+        if unread == 0 {
+            return;
+        }
+        let messages: Vec<(String, String)> = self
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| !m.from_me)
+            .take(unread.min(PAGE))
+            .map(|m| (m.id.clone(), m.sender.clone()))
+            .collect();
+        self.send(Command::MarkRead {
+            chat: chat.clone(),
+            messages,
+        });
+        if let Some(row) = self.chats.iter_mut().find(|c| c.id == chat) {
+            row.unread = 0;
+        }
+    }
+
+    /// The name to show for a person: saved name, then the name they gave themselves, then the number.
+    /// Whether `jid` is us, by number or by LID.
+    pub fn is_me(&self, jid: &str) -> bool {
+        let pn = self
+            .names
+            .aliases
+            .get(jid)
+            .map(String::as_str)
+            .unwrap_or(jid);
+        [jid, pn]
+            .iter()
+            .any(|j| self.me.as_deref() == Some(*j) || self.my_lid.as_deref() == Some(*j))
+    }
+
+    pub fn person_name(&self, jid: &str) -> String {
+        if self.is_me(jid) {
+            return "You".to_owned();
+        }
+        let pn = self
+            .names
+            .aliases
+            .get(jid)
+            .map(String::as_str)
+            .unwrap_or(jid);
+        if let Some(name) = self
+            .names
+            .saved
+            .get(pn)
+            .or_else(|| self.names.saved.get(jid))
+        {
+            return name.clone();
+        }
+        if let Some(name) = self
+            .chats
+            .iter()
+            .find(|c| c.id == pn)
+            .and_then(|c| c.name.clone())
+        {
+            return name;
+        }
+        if let Some(name) = self
+            .names
+            .pushed
+            .get(pn)
+            .or_else(|| self.names.pushed.get(jid))
+        {
+            return format!("~{name}");
+        }
+        phone_label(pn)
+    }
+
+    pub fn chat_title(&self, chat: &Chat) -> String {
+        match chat.kind {
+            ChatKind::Group | ChatKind::Channel => {
+                chat.name.clone().unwrap_or_else(|| "Group".to_owned())
+            }
+            ChatKind::Broadcast => chat
+                .name
+                .clone()
+                .unwrap_or_else(|| "Broadcast list".to_owned()),
+            ChatKind::Direct => {
+                if self.is_me(&chat.id) {
+                    return format!(
+                        "{} (You)",
+                        if self.my_name.is_empty() {
+                            "Me"
+                        } else {
+                            &self.my_name
+                        }
+                    );
+                }
+                if let Some(name) = self.names.saved.get(&chat.id) {
+                    return name.clone();
+                }
+                if let Some(name) = &chat.name {
+                    return name.clone();
+                }
+                match self.names.pushed.get(&chat.id) {
+                    Some(name) => format!("~{name}"),
+                    None => phone_label(&chat.id),
+                }
+            }
+        }
+    }
+
+    /// Asks for a profile picture the first time one is drawn.
+    pub fn avatar(&mut self, jid: &str) -> Option<Arc<[u8]>> {
+        match self.avatars.get(jid) {
+            Some(bytes) => bytes.clone(),
+            None => {
+                self.avatars.insert(jid.to_owned(), None);
+                self.send(Command::Avatar(jid.to_owned()));
+                None
+            }
+        }
+    }
+
+    /// The open chat's draft changed: tell the other side we are typing, at most every 8 s.
+    pub fn typed(&mut self) {
+        let Some(chat) = self.open.clone() else {
+            return;
+        };
+        let empty = self.drafts.get(&chat).is_none_or(|d| d.trim().is_empty());
+        if empty {
+            if self.last_typing_sent.take().is_some() {
+                self.send(Command::Typing {
+                    chat,
+                    typing: false,
+                });
+            }
+        } else if self
+            .last_typing_sent
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(8))
+        {
+            self.last_typing_sent = Some(Instant::now());
+            self.send(Command::Typing { chat, typing: true });
+        }
+    }
+
+    pub fn send_draft(&mut self) {
+        let Some(chat) = self.open.clone() else {
+            return;
+        };
+        let text = self.drafts.remove(&chat).unwrap_or_default();
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let quote = self.reply_to.take().map(|m| m.id);
+        self.last_typing_sent = None;
+        self.scroll_to_bottom = 3;
+        self.send(Command::SendText { chat, text, quote });
+    }
+
+    pub fn attach(&mut self, paths: Vec<PathBuf>) {
+        let Some(chat) = self.open.clone() else {
+            return;
+        };
+        let caption = self.drafts.remove(&chat).unwrap_or_default();
+        for (index, path) in paths.into_iter().enumerate() {
+            // The draft becomes the first file's caption.
+            let caption = if index == 0 {
+                caption.clone()
+            } else {
+                String::new()
+            };
+            self.send(Command::SendFile {
+                chat: chat.clone(),
+                path,
+                caption,
+            });
+        }
+        self.scroll_to_bottom = 3;
+    }
+
+    pub fn download(&mut self, message: &Message) {
+        let key = (message.chat.clone(), message.id.clone());
+        match self.media.get(&key) {
+            Some(Media::Downloading) => {}
+            Some(Media::Ready(path)) if path.exists() => {
+                if !matches!(message.body, Body::Image { .. } | Body::Sticker { .. }) {
+                    open_file(path);
+                }
+            }
+            _ => {
+                self.media.insert(key, Media::Downloading);
+                self.send(Command::Download {
+                    chat: message.chat.clone(),
+                    id: message.id.clone(),
+                });
+            }
+        }
+    }
+
+    pub fn screenshot_tick(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.screenshot.clone() else {
+            return;
+        };
+        if self.started.elapsed() < Duration::from_secs(3) {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
+        self.screenshot = None;
+        let ctx_for_close = ctx.clone();
+        let callback = egui::ScreenshotCallback::new(move |image| {
+            let [w, h] = image.resolution();
+            let bytes: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
+            if let Some(buffer) = image::RgbaImage::from_raw(w as u32, h as u32, bytes) {
+                let _ = buffer.save(&path);
+            }
+            ctx_for_close.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx_for_close.request_repaint();
+        });
+        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
+        ctx.request_repaint();
+    }
+}
+
+pub fn avatar_uri(jid: &str) -> String {
+    format!("bytes://avatar/{jid}.jpg")
+}
+
+/// Opens a downloaded file with the program Windows associates with it.
+pub fn open_file(path: &std::path::Path) {
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+}

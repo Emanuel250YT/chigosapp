@@ -1,0 +1,1400 @@
+//! The WhatsApp session: runs the protocol client on the background runtime, stores what arrives
+//! and tells the interface what changed. The interface talks back with [`Command`]s.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{Context as _, Result};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use whatsapp_rust::download::DownloadLimits;
+use whatsapp_rust::media::{self, DocumentOptions, ImageOptions, VideoOptions};
+use whatsapp_rust::pair_code::PairCodeOptions;
+use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore::download::MediaType;
+use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::wacore::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
+use whatsapp_rust::waproto::whatsapp as wa;
+use whatsapp_rust::{AppStateResyncMode, WAPatchName};
+use whatsapp_rust::{
+    ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
+};
+
+use crate::convert::{self, Parsed};
+use crate::db::{ChatFlag, ChatMeta, Db, Stored};
+use crate::model::{ChatId, ChatKind, Message, Status, bare_jid};
+use crate::paths;
+
+#[derive(Debug)]
+pub enum Command {
+    SendText {
+        chat: ChatId,
+        text: String,
+        quote: Option<String>,
+    },
+    SendFile {
+        chat: ChatId,
+        path: PathBuf,
+        caption: String,
+    },
+    React {
+        chat: ChatId,
+        target: String,
+        emoji: String,
+    },
+    /// Read receipts for these messages (id, sender) and a zero unread count.
+    MarkRead {
+        chat: ChatId,
+        messages: Vec<(String, String)>,
+    },
+    Typing {
+        chat: ChatId,
+        typing: bool,
+    },
+    Avatar(String),
+    Download {
+        chat: ChatId,
+        id: String,
+    },
+    Subscribe(String),
+    Available(bool),
+    PairPhone(String),
+    Logout,
+    /// The window is closing: flush the session and stop.
+    Shutdown,
+}
+
+impl Command {
+    fn is_background(&self) -> bool {
+        matches!(
+            self,
+            Command::Typing { .. }
+                | Command::Avatar(_)
+                | Command::Subscribe(_)
+                | Command::Available(_)
+                | Command::MarkRead { .. }
+        )
+    }
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Qr(String),
+    PairCode(String),
+    PairFailed(String),
+    /// The phone accepted the link; chats arrive next.
+    Paired,
+    Connected {
+        me: String,
+        /// Our own LID: quotes and reactions often name us by it.
+        lid: String,
+        name: String,
+    },
+    Disconnected(String),
+    /// The phone unlinked this device; everything stored was forgotten.
+    LoggedOut,
+    /// History sync stored a chunk: chats and names changed, read them again.
+    Reload {
+        progress: Option<u32>,
+    },
+    /// A message to add or replace in its chat.
+    Message(Box<Message>),
+    /// Read receipts, reactions, edits or a deletion changed this message.
+    Changed {
+        chat: ChatId,
+        id: String,
+    },
+    ChatChanged,
+    Typing {
+        chat: ChatId,
+        who: String,
+        activity: Activity,
+    },
+    Presence {
+        jid: String,
+        online: bool,
+        last_seen: Option<i64>,
+    },
+    Avatar {
+        jid: String,
+        bytes: Option<Vec<u8>>,
+    },
+    Media {
+        chat: ChatId,
+        id: String,
+        result: Result<PathBuf, String>,
+    },
+    Notice(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    Typing,
+    Recording,
+    Idle,
+}
+
+/// Wakes the window when an event is queued.
+pub type Repaint = Arc<OnceLock<egui::Context>>;
+
+#[derive(Clone)]
+struct Out {
+    tx: Sender<Event>,
+    repaint: Repaint,
+}
+
+impl Out {
+    fn send(&self, event: Event) {
+        let _ = self.tx.send(event);
+        if let Some(ctx) = self.repaint.get() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+pub fn session_path() -> PathBuf {
+    paths::data_dir().join("session.db")
+}
+
+pub fn store_path() -> PathBuf {
+    paths::data_dir().join("messages.db")
+}
+
+pub fn media_dir() -> PathBuf {
+    paths::data_dir().join("media")
+}
+
+pub fn avatar_dir() -> PathBuf {
+    paths::data_dir().join("avatars")
+}
+
+/// Starts the session on `runtime`; it reconnects by itself and starts over after a logout.
+/// The returned task ends once the session flushed its keys after [`Command::Shutdown`]; wait for
+/// it before exiting so no encryption state is lost.
+pub fn start(
+    runtime: &tokio::runtime::Handle,
+    db: Arc<Db>,
+    repaint: Repaint,
+) -> (
+    UnboundedSender<Command>,
+    Receiver<Event>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (commands, command_rx) = unbounded_channel();
+    let (tx, events) = channel();
+    let out = Out { tx, repaint };
+    let task = runtime.spawn(run(db, out, command_rx));
+    (commands, events, task)
+}
+
+async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
+    // Repairs stores written by earlier versions: LID chats whose number became known, and
+    // group events that did not name anyone.
+    match db.write(|b| Ok((b.merge_known_aliases()?, b.drop_nameless_notices()?))) {
+        Ok((0, 0)) => {}
+        Ok((merged, dropped)) => paths::debug_log(&format!(
+            "store: merged {merged} LID chats, dropped {dropped} nameless notices"
+        )),
+        Err(error) => paths::debug_log(&format!("store: repair failed: {error:#}")),
+    }
+    // Versions before the lossless event queue lost most contact names during the first sync;
+    // such a store asks the server for its contacts again once. A new link needs no repair.
+    if !contacts_marker().exists() && db.chats().map(|c| c.is_empty()).unwrap_or(true) {
+        mark_contacts_repaired();
+    }
+    loop {
+        match connect_once(&db, &out, &mut commands).await {
+            Ok(Ended::LoggedOut) => {
+                paths::debug_log("session: logged out, starting over");
+                let _ = db.wipe();
+                remove_session_files(&session_path());
+                let _ = std::fs::remove_dir_all(media_dir());
+                let _ = std::fs::remove_dir_all(avatar_dir());
+                mark_contacts_repaired();
+                out.send(Event::LoggedOut);
+            }
+            Ok(Ended::Closed) => return,
+            Ok(Ended::Stopped) => {
+                out.send(Event::Disconnected("connection ended".to_owned()));
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+            Err(error) => {
+                paths::debug_log(&format!("session: failed: {error:#}"));
+                out.send(Event::Disconnected(format!("{error:#}")));
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        }
+    }
+}
+
+fn contacts_marker() -> PathBuf {
+    paths::data_dir().join("contacts-repaired")
+}
+
+fn mark_contacts_repaired() {
+    let _ = std::fs::create_dir_all(paths::data_dir());
+    let _ = std::fs::write(contacts_marker(), b"");
+}
+
+/// Rebuilds the app-state collections (contact names, pins, mutes, archives) from the server's
+/// snapshot, which replays them as events into the store.
+async fn repair_contacts(client: &Client) {
+    let collections = [
+        WAPatchName::CriticalUnblockLow,
+        WAPatchName::CriticalBlock,
+        WAPatchName::RegularHigh,
+        WAPatchName::Regular,
+        WAPatchName::RegularLow,
+    ];
+    match client
+        .resync_app_state(collections, AppStateResyncMode::Snapshot)
+        .await
+    {
+        Ok(report) if report.all_synced() => {
+            paths::debug_log("contacts: repaired from the server snapshot");
+            mark_contacts_repaired();
+        }
+        Ok(report) => paths::debug_log(&format!(
+            "contacts: repair incomplete: {:?}",
+            report.unsynced().collect::<Vec<_>>()
+        )),
+        Err(error) => paths::debug_log(&format!("contacts: repair failed: {error}")),
+    }
+}
+
+fn remove_session_files(path: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(file));
+    }
+}
+
+enum Ended {
+    LoggedOut,
+    /// The app is closing.
+    Closed,
+    /// The client stopped on its own (it gave up reconnecting); start a new one.
+    Stopped,
+}
+
+async fn connect_once(
+    db: &Arc<Db>,
+    out: &Out,
+    commands: &mut UnboundedReceiver<Command>,
+) -> Result<Ended> {
+    let path = session_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let store = SqliteStore::open(path.to_string_lossy().as_ref())
+        .await
+        .context("open session store")?;
+    let ingest = Arc::new(Ingest {
+        db: db.clone(),
+        out: out.clone(),
+    });
+    let (logged_out_tx, mut logged_out) = tokio::sync::watch::channel(false);
+    let (live_tx, live_rx) = unbounded_channel();
+    let (history_tx, history_rx) = unbounded_channel();
+    let bot = Bot::builder()
+        .with_backend(store)
+        // How this computer is listed under Linked devices on the phone.
+        .with_device_props(DevicePropsOverride::new().with_os("Chigosapp"))
+        .with_event_handler(Queue {
+            live: live_tx,
+            history: history_tx,
+            logged_out: logged_out_tx,
+        })
+        .build()
+        .await
+        .context("start client")?;
+    let client = bot.client();
+    let workers = [
+        tokio::spawn(drain(ingest.clone(), client.clone(), live_rx)),
+        tokio::spawn(drain(ingest.clone(), client.clone(), history_rx)),
+    ];
+    let mut handle = bot.spawn();
+    let ended = loop {
+        tokio::select! {
+            outcome = &mut handle => {
+                paths::debug_log(&format!("session: client stopped: {outcome:?}"));
+                break Ended::Stopped;
+            }
+            command = commands.recv() => match command {
+                Some(Command::Shutdown) | None => break Ended::Closed,
+                Some(command) => {
+                    let client = client.clone();
+                    let ingest = ingest.clone();
+                    // Background chatter (presence, typing, pictures) fails quietly; what the
+                    // person asked for says so on screen.
+                    let quiet = command.is_background();
+                    tokio::spawn(async move {
+                        if let Err(error) = ingest.command(&client, command).await {
+                            paths::debug_log(&format!("command failed: {error:#}"));
+                            if !quiet {
+                                ingest.out.send(Event::Notice(format!("{error:#}")));
+                            }
+                        }
+                    });
+                }
+            },
+            changed = logged_out.changed() => {
+                if changed.is_ok() && *logged_out.borrow() {
+                    break Ended::LoggedOut;
+                }
+            }
+        }
+    };
+    if !matches!(ended, Ended::Stopped) {
+        let report = handle.shutdown().await;
+        paths::debug_log(&format!("session: shut down: {:?}", report.run));
+    }
+    for worker in workers {
+        worker.abort();
+    }
+    Ok(ended)
+}
+
+/// Takes every event off the protocol client the moment it happens. The client's own async
+/// callbacks are a bounded, lossy mailbox (256 events): while history chunks were being stored it
+/// filled up and dropped `Connected`. This handler runs synchronously on the dispatch path, so it
+/// only queues: in order and without loss. History chunks are slow to store, so they get their
+/// own queue and live messages never wait behind them.
+struct Queue {
+    live: UnboundedSender<Arc<Event_>>,
+    history: UnboundedSender<Arc<Event_>>,
+    logged_out: tokio::sync::watch::Sender<bool>,
+}
+
+impl whatsapp_rust::wacore::types::events::EventHandler for Queue {
+    fn handle_event(&self, event: Arc<Event_>) {
+        match &*event {
+            Event_::LoggedOut(_) => {
+                let _ = self.logged_out.send(true);
+            }
+            Event_::HistorySync(_) => {
+                let _ = self.history.send(event);
+                return;
+            }
+            _ => {}
+        }
+        let _ = self.live.send(event);
+    }
+}
+
+/// Handles one queue's events one after another, so a message is stored before its receipts.
+async fn drain(
+    ingest: Arc<Ingest>,
+    client: Arc<Client>,
+    mut events: UnboundedReceiver<Arc<Event_>>,
+) {
+    while let Some(event) = events.recv().await {
+        ingest.handle(&event, &client).await;
+    }
+}
+
+use whatsapp_rust::prelude::Event as Event_;
+
+struct Ingest {
+    db: Arc<Db>,
+    out: Out,
+}
+
+fn me(client: &Client) -> String {
+    client
+        .pn()
+        .map(|jid| jid.to_non_ad_string())
+        .unwrap_or_default()
+}
+
+impl Ingest {
+    async fn handle(self: &Arc<Self>, event: &Event_, client: &Arc<Client>) {
+        match event {
+            Event_::PairingQrCode(qr) => self.out.send(Event::Qr(qr.code.clone())),
+            Event_::PairingCode(code) => self.out.send(Event::PairCode(code.code.clone())),
+            Event_::PairingCodeError(error) => {
+                self.out.send(Event::PairFailed(format!("{error:?}")))
+            }
+            Event_::PairError(error) => self.out.send(Event::PairFailed(format!("{error:?}"))),
+            Event_::Connected(_) => {
+                paths::debug_log("session: connected");
+                self.out.send(Event::Connected {
+                    me: me(client),
+                    lid: client
+                        .lid()
+                        .map(|jid| jid.to_non_ad_string())
+                        .unwrap_or_default(),
+                    name: client.push_name(),
+                });
+                let ingest = Arc::clone(self);
+                let client = client.clone();
+                tokio::spawn(async move {
+                    let _ = client.presence().set_available().await;
+                    ingest.load_group_names(&client).await;
+                    if !contacts_marker().exists() {
+                        repair_contacts(&client).await;
+                    }
+                });
+            }
+            Event_::PairSuccess(_) => {
+                paths::debug_log("session: paired");
+                self.out.send(Event::Paired);
+            }
+            Event_::Disconnected(reason) => {
+                paths::debug_log(&format!("session: disconnected: {:?}", reason.reason));
+                self.out
+                    .send(Event::Disconnected(format!("{:?}", reason.reason)));
+            }
+            Event_::LoggedOut(_) => {}
+            Event_::Messages(batch) => {
+                for inbound in batch.messages.iter() {
+                    if let Err(error) = self
+                        .live_message(client, &inbound.message, &inbound.info)
+                        .await
+                    {
+                        paths::debug_log(&format!("message not stored: {error:#}"));
+                    }
+                }
+            }
+            Event_::Receipt(receipt) => self.receipt(client, receipt).await,
+            Event_::ChatPresence(update) => {
+                let chat = self.chat_key(client, &update.source.chat).await;
+                let activity = match update.state {
+                    ChatActivity::Typing => Activity::Typing,
+                    ChatActivity::RecordingAudio => Activity::Recording,
+                    _ => Activity::Idle,
+                };
+                let who = self.chat_key(client, &update.source.sender).await;
+                self.out.send(Event::Typing {
+                    chat,
+                    who,
+                    activity,
+                });
+            }
+            Event_::Presence(update) => {
+                let jid = self.chat_key(client, &update.from).await;
+                self.out.send(Event::Presence {
+                    jid,
+                    online: matches!(update.status, PresenceStatus::Available),
+                    last_seen: update.last_seen.map(|t| t.as_secs()),
+                });
+            }
+            Event_::HistorySync(sync) => {
+                let db = self.db.clone();
+                let me = me(client);
+                let sync = sync.clone();
+                let progress = sync.progress();
+                let stored = tokio::task::spawn_blocking(move || match sync.get() {
+                    Some(history) => store_history(&db, history, &me),
+                    None => Err(anyhow::anyhow!("history sync chunk did not decode")),
+                })
+                .await;
+                match stored {
+                    Ok(Ok(count)) => paths::debug_log(&format!(
+                        "history: stored {count} messages, progress {progress:?}"
+                    )),
+                    Ok(Err(error)) => paths::debug_log(&format!("history: {error:#}")),
+                    Err(error) => paths::debug_log(&format!("history: {error}")),
+                }
+                self.out.send(Event::Reload { progress });
+            }
+            Event_::ContactUpdate(update) => {
+                let jid = update.jid.to_non_ad_string();
+                let action = &update.action;
+                let _ = self.db.write(|b| {
+                    if let Some(name) = action
+                        .full_name
+                        .as_deref()
+                        .or(action.first_name.as_deref())
+                        .filter(|n| !n.is_empty())
+                    {
+                        // Contacts come keyed by number or by LID: file the name under both so
+                        // the chat finds it whichever way it is stored.
+                        b.set_saved_name(&jid, name)?;
+                        for other in [&action.pn_jid, &action.lid_jid].into_iter().flatten() {
+                            b.set_saved_name(&bare_jid(other), name)?;
+                        }
+                    }
+                    if let (Some(lid), Some(pn)) = (&action.lid_jid, &action.pn_jid) {
+                        b.set_alias(&bare_jid(lid), &bare_jid(pn))?;
+                    }
+                    Ok(())
+                });
+                self.out.send(Event::Reload { progress: None });
+            }
+            Event_::PinUpdate(update) => {
+                let pinned = update.action.pinned.unwrap_or(false);
+                self.flag(client, &update.jid, ChatFlag::Pinned, pinned as i64)
+                    .await;
+            }
+            Event_::ArchiveUpdate(update) => {
+                let archived = update.action.archived.unwrap_or(false);
+                self.flag(client, &update.jid, ChatFlag::Archived, archived as i64)
+                    .await;
+            }
+            Event_::MuteUpdate(update) => {
+                let until = if update.action.muted.unwrap_or(false) {
+                    normalize_mute(update.action.mute_end_timestamp.unwrap_or(-1))
+                } else {
+                    0
+                };
+                self.flag(client, &update.jid, ChatFlag::MutedUntil, until)
+                    .await;
+            }
+            Event_::MarkChatAsReadUpdate(update) if update.action.read.unwrap_or(false) => {
+                let chat = self.chat_key(client, &update.jid).await;
+                let _ = self.db.write(|b| b.clear_unread(&chat));
+                self.out.send(Event::ChatChanged);
+            }
+            Event_::GroupUpdate(update) => {
+                if let whatsapp_rust::wacore::stanza::groups::GroupNotificationAction::Subject {
+                    subject,
+                    ..
+                } = &*update.action
+                {
+                    let chat = update.group_jid.to_non_ad_string();
+                    let _ = self.db.write(|b| b.set_chat_name(&chat, subject));
+                    self.out.send(Event::ChatChanged);
+                }
+            }
+            Event_::PictureUpdate(update) => {
+                let jid = self.chat_key(client, &update.jid).await;
+                let _ = std::fs::remove_file(avatar_dir().join(avatar_file(&jid)));
+                self.out.send(Event::Avatar { jid, bytes: None });
+            }
+            _ => {}
+        }
+    }
+
+    async fn flag(&self, client: &Client, jid: &Jid, flag: ChatFlag, value: i64) {
+        let chat = self.chat_key(client, jid).await;
+        let _ = self.db.write(|b| b.set_chat_flag(&chat, flag, value));
+        self.out.send(Event::ChatChanged);
+    }
+
+    /// Group subjects for groups history sync did not name.
+    async fn load_group_names(&self, client: &Client) {
+        match client.groups().list_participating().await {
+            Ok(groups) => {
+                let _ = self.db.write(|b| {
+                    for group in &groups {
+                        if let Some(subject) = group.subject.as_deref().filter(|s| !s.is_empty()) {
+                            b.set_chat_name(&group.id.to_non_ad_string(), subject)?;
+                        }
+                    }
+                    Ok(())
+                });
+                self.out.send(Event::Reload { progress: None });
+            }
+            Err(error) => paths::debug_log(&format!("groups: {error}")),
+        }
+    }
+
+    /// The key a chat is stored under: the phone-number JID when a LID's number is known.
+    async fn chat_key(&self, client: &Client, jid: &Jid) -> String {
+        let bare = jid.to_non_ad_string();
+        if !jid.is_lid() {
+            return bare;
+        }
+        if let Some(pn) = self.db.alias(&bare) {
+            return pn;
+        }
+        if let Ok(Some(entry)) = client.get_lid_pn_entry(jid).await {
+            let pn = format!("{}@s.whatsapp.net", entry.phone_number);
+            let _ = self.db.write(|b| b.set_alias(&bare, &pn));
+            return pn;
+        }
+        bare
+    }
+
+    async fn live_message(
+        &self,
+        client: &Client,
+        message: &wa::Message,
+        info: &MessageInfo,
+    ) -> Result<()> {
+        let source = &info.source;
+        if source.chat.to_non_ad_string() == "status@broadcast" || info.is_status_stanza {
+            return Ok(());
+        }
+        // Learn LID -> number pairs the envelope reveals.
+        for (jid, alt) in [
+            (&source.sender, &source.sender_alt),
+            (&source.chat, &source.recipient_alt),
+        ] {
+            if let Some(alt) = alt
+                && jid.is_lid()
+                && alt.is_pn()
+            {
+                let _ = self
+                    .db
+                    .write(|b| b.set_alias(&jid.to_non_ad_string(), &alt.to_non_ad_string()));
+            }
+        }
+        if !source.is_group
+            && !source.is_from_me
+            && source.chat.is_lid()
+            && let Some(alt) = &source.sender_alt
+            && alt.is_pn()
+        {
+            let _ = self
+                .db
+                .write(|b| b.set_alias(&source.chat.to_non_ad_string(), &alt.to_non_ad_string()));
+        }
+        let chat = self.chat_key(client, &source.chat).await;
+        let sender = if source.is_from_me {
+            me(client)
+        } else {
+            self.chat_key(client, &source.sender).await
+        };
+        let id = info.id.to_string();
+        let ts = info.timestamp.as_secs();
+        let push_name = Some(info.push_name.as_str()).filter(|n| !n.is_empty());
+        let changed = match convert::parse(message) {
+            Parsed::Content { .. } => {
+                let inserted = self.db.write(|b| {
+                    let inserted = b.insert_message(&Stored {
+                        chat: &chat,
+                        id: &id,
+                        sender: &sender,
+                        push_name,
+                        from_me: source.is_from_me,
+                        ts,
+                        status: if source.is_from_me {
+                            Status::Sent
+                        } else {
+                            Status::None
+                        },
+                        raw: Some(message.get_base_message()),
+                        notice: None,
+                    })?;
+                    if inserted && !source.is_from_me {
+                        b.bump_unread(&chat)?;
+                    }
+                    if let Some(name) = push_name
+                        && !source.is_from_me
+                    {
+                        b.set_push_name(&sender, name)?;
+                    }
+                    Ok(inserted)
+                })?;
+                if inserted && let Some(stored) = self.db.message(&chat, &id)? {
+                    self.out.send(Event::Message(Box::new(stored)));
+                }
+                if inserted
+                    && ChatKind::of(&chat) == ChatKind::Group
+                    && self.db.chat(&chat)?.and_then(|c| c.name).is_none()
+                    && let Ok(meta) = client.groups().fetch_metadata(&source.chat).await
+                    && let Some(subject) = meta.subject.as_deref().filter(|s| !s.is_empty())
+                {
+                    let _ = self.db.write(|b| b.set_chat_name(&chat, subject));
+                }
+                self.out.send(Event::ChatChanged);
+                return Ok(());
+            }
+            Parsed::Reaction { target, emoji } => {
+                self.db
+                    .write(|b| b.set_reaction(&chat, &target, &sender, &emoji))?;
+                Some(target)
+            }
+            Parsed::Edit { target, .. } => {
+                let edit = edited_message(message);
+                self.db
+                    .write(|b| b.set_edit(&chat, &target, &edit))?
+                    .then_some(target)
+            }
+            Parsed::Revoke { target } => self
+                .db
+                .write(|b| b.set_deleted(&chat, &target))?
+                .then_some(target),
+            Parsed::Ignore => None,
+        };
+        if let Some(target) = changed {
+            self.out.send(Event::Changed {
+                chat: chat.clone(),
+                id: target,
+            });
+            self.out.send(Event::ChatChanged);
+        }
+        Ok(())
+    }
+
+    async fn receipt(&self, client: &Client, receipt: &whatsapp_rust::types::events::Receipt) {
+        let chat = self.chat_key(client, &receipt.source.chat).await;
+        let status = match receipt.r#type {
+            ReceiptType::Delivered => Status::Delivered,
+            ReceiptType::Read => Status::Read,
+            ReceiptType::Played => Status::Played,
+            ReceiptType::ReadSelf | ReceiptType::PlayedSelf => {
+                let _ = self.db.write(|b| b.clear_unread(&chat));
+                self.out.send(Event::ChatChanged);
+                return;
+            }
+            _ => return,
+        };
+        // In groups a message counts as read once anyone read it; WhatsApp waits for all, but
+        // per-member receipts are not tracked here yet.
+        let changed: Vec<String> = self
+            .db
+            .write(|b| {
+                let mut changed = Vec::new();
+                for id in &receipt.message_ids {
+                    if b.raise_status(&chat, id.as_str(), status)? {
+                        changed.push(id.to_string());
+                    }
+                }
+                Ok(changed)
+            })
+            .unwrap_or_default();
+        for id in changed {
+            self.out.send(Event::Changed {
+                chat: chat.clone(),
+                id,
+            });
+        }
+        self.out.send(Event::ChatChanged);
+    }
+
+    async fn command(&self, client: &Arc<Client>, command: Command) -> Result<()> {
+        match command {
+            Command::SendText { chat, text, quote } => {
+                let mut message = wa::Message::text(text);
+                if let Some(quoted) = quote {
+                    message = self.quoting(&chat, &quoted, message)?;
+                }
+                self.send(client, &chat, message).await
+            }
+            Command::SendFile {
+                chat,
+                path,
+                caption,
+            } => {
+                let message = self.upload(client, &path, caption).await?;
+                self.send(client, &chat, message).await
+            }
+            Command::React {
+                chat,
+                target,
+                emoji,
+            } => {
+                let Some(stored) = self.db.message(&chat, &target)? else {
+                    return Ok(());
+                };
+                let jid: Jid = chat.parse().context("chat id")?;
+                let key = message_key(&chat, &stored);
+                let reaction = {
+                    let mut message = wa::Message::default();
+                    message.reaction_message = MessageField::some({
+                        let mut reaction = wa::message::ReactionMessage::default();
+                        reaction.key = MessageField::some(key);
+                        reaction.text = Some(emoji.clone());
+                        reaction.sender_timestamp_ms = Some(chrono::Utc::now().timestamp_millis());
+                        reaction
+                    });
+                    message
+                };
+                client
+                    .send_message(jid, reaction)
+                    .await
+                    .context("send reaction")?;
+                let me = me(client);
+                self.db
+                    .write(|b| b.set_reaction(&chat, &target, &me, &emoji))?;
+                self.out.send(Event::Changed { chat, id: target });
+                Ok(())
+            }
+            Command::MarkRead { chat, messages } => {
+                self.db.write(|b| b.clear_unread(&chat))?;
+                self.out.send(Event::ChatChanged);
+                if messages.is_empty() {
+                    return Ok(());
+                }
+                let jid: Jid = chat.parse().context("chat id")?;
+                let group = ChatKind::of(&chat) == ChatKind::Group;
+                let mut by_sender: std::collections::BTreeMap<String, Vec<String>> =
+                    Default::default();
+                for (id, sender) in messages {
+                    by_sender
+                        .entry(if group { sender } else { String::new() })
+                        .or_default()
+                        .push(id);
+                }
+                for (sender, ids) in by_sender {
+                    let sender: Option<Jid> = if group { sender.parse().ok() } else { None };
+                    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    client
+                        .mark_as_read(&jid, sender.as_ref(), &ids)
+                        .await
+                        .context("read receipt")?;
+                }
+                Ok(())
+            }
+            Command::Typing { chat, typing } => {
+                let jid: Jid = chat.parse().context("chat id")?;
+                let activity = if typing {
+                    ChatActivity::Typing
+                } else {
+                    ChatActivity::Idle
+                };
+                client
+                    .chatstate()
+                    .send(&jid, activity)
+                    .await
+                    .context("typing")?;
+                Ok(())
+            }
+            Command::Avatar(jid) => {
+                let bytes = self.avatar(client, &jid).await.unwrap_or_else(|error| {
+                    paths::debug_log(&format!("avatar: {error:#}"));
+                    None
+                });
+                self.out.send(Event::Avatar { jid, bytes });
+                Ok(())
+            }
+            Command::Download { chat, id } => {
+                let result = self
+                    .download(client, &chat, &id)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                self.out.send(Event::Media { chat, id, result });
+                Ok(())
+            }
+            Command::Subscribe(jid) => {
+                let jid: Jid = jid.parse().context("jid")?;
+                client.presence().subscribe(jid).await.context("presence")?;
+                Ok(())
+            }
+            Command::Available(available) => {
+                let status = if available {
+                    PresenceStatus::Available
+                } else {
+                    PresenceStatus::Unavailable
+                };
+                client.presence().set(status).await.context("presence")?;
+                Ok(())
+            }
+            Command::PairPhone(phone) => {
+                let phone: String = phone.chars().filter(char::is_ascii_digit).collect();
+                let options = PairCodeOptions {
+                    phone_number: phone,
+                    ..Default::default()
+                };
+                match client.pair_with_code(options).await {
+                    Ok(code) => self.out.send(Event::PairCode(code)),
+                    Err(error) => self.out.send(Event::PairFailed(format!("{error}"))),
+                }
+                Ok(())
+            }
+            Command::Logout => {
+                let report = client.logout().await;
+                paths::debug_log(&format!("logout: {report:?}"));
+                Ok(())
+            }
+            // Handled by the connection loop.
+            Command::Shutdown => Ok(()),
+        }
+    }
+
+    /// Wraps text as a reply to a stored message.
+    fn quoting(&self, chat: &str, quoted: &str, message: wa::Message) -> Result<wa::Message> {
+        let (Some(stored), Some(raw)) =
+            (self.db.message(chat, quoted)?, self.db.raw(chat, quoted)?)
+        else {
+            return Ok(message);
+        };
+        let text = message.text_content().unwrap_or_default().to_owned();
+        let mut context = wa::ContextInfo::default();
+        context.stanza_id = Some(stored.id.clone());
+        context.participant = Some(stored.sender.clone());
+        context.quoted_message = MessageField::from_box(raw.prepare_for_quote());
+        Ok(wa::Message::text_with_context(text, context))
+    }
+
+    /// Sends and stores a message, showing it as pending until the server takes it.
+    async fn send(&self, client: &Client, chat: &str, message: wa::Message) -> Result<()> {
+        let jid: Jid = chat.parse().context("chat id")?;
+        let id = client.generate_message_id();
+        let me = me(client);
+        let ts = paths::now_secs();
+        self.db.write(|b| {
+            b.insert_message(&Stored {
+                chat,
+                id: id.as_str(),
+                sender: &me,
+                push_name: None,
+                from_me: true,
+                ts,
+                status: Status::Pending,
+                raw: Some(&message),
+                notice: None,
+            })
+        })?;
+        if let Some(stored) = self.db.message(chat, id.as_str())? {
+            self.out.send(Event::Message(Box::new(stored)));
+        }
+        self.out.send(Event::ChatChanged);
+        let request = SendRequest::new(&jid, message)
+            .with_options(SendOptions::default().with_message_id(id.clone()));
+        let status = match client.send(request).await {
+            Ok(_) => Status::Sent,
+            Err(error) => {
+                paths::debug_log(&format!("send failed: {error}"));
+                Status::Failed
+            }
+        };
+        self.db
+            .write(|b| b.raise_status(chat, id.as_str(), status))?;
+        self.out.send(Event::Changed {
+            chat: chat.to_owned(),
+            id: id.to_string(),
+        });
+        Ok(())
+    }
+
+    async fn upload(&self, client: &Client, path: &Path, caption: String) -> Result<wa::Message> {
+        let data = tokio::fs::read(path)
+            .await
+            .with_context(|| format!("read {}", path.display()))?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_owned());
+        let extension = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let caption = Some(caption).filter(|c| !c.trim().is_empty());
+        let mime = mime_of(&extension);
+        if matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+            let thumbnail = thumbnail(&data);
+            // WhatsApp shows photos as JPEG; convert PNG/WebP so every phone can open them.
+            let data = if extension == "jpg" || extension == "jpeg" {
+                data
+            } else {
+                to_jpeg(&data)?
+            };
+            let upload = client
+                .upload(data, MediaType::Image, Default::default())
+                .await
+                .context("upload")?;
+            let mut options = ImageOptions::default();
+            options.caption = caption;
+            options.mimetype = Some("image/jpeg".to_owned());
+            options.jpeg_thumbnail = thumbnail;
+            return Ok(media::image_message(upload, options));
+        }
+        if extension == "mp4" {
+            let upload = client
+                .upload(data, MediaType::Video, Default::default())
+                .await
+                .context("upload")?;
+            let mut options = VideoOptions::default();
+            options.caption = caption;
+            options.mimetype = Some("video/mp4".to_owned());
+            return Ok(media::video_message(upload, options));
+        }
+        let upload = client
+            .upload(data, MediaType::Document, Default::default())
+            .await
+            .context("upload")?;
+        let mut options = DocumentOptions::default();
+        options.file_name = Some(name.clone());
+        options.title = Some(name);
+        options.mimetype = Some(mime.to_owned());
+        options.caption = caption;
+        Ok(media::document_message(upload, options))
+    }
+
+    async fn download(&self, client: &Client, chat: &str, id: &str) -> Result<PathBuf> {
+        let dir = media_dir();
+        std::fs::create_dir_all(&dir)?;
+        let raw = self.db.raw(chat, id)?.context("message not stored")?;
+        let base = raw.get_base_message();
+        let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let file = |extension: &str| dir.join(format!("{safe}.{extension}"));
+        let (path, preview_side) = if base.image_message.as_option().is_some() {
+            (file("jpg"), Some(480))
+        } else if base.video_message.as_option().is_some() {
+            (file("mp4"), None)
+        } else if base.audio_message.as_option().is_some() {
+            (file("ogg"), None)
+        } else if base.sticker_message.as_option().is_some() {
+            (file("webp"), Some(192))
+        } else if let Some(doc) = base.document_message.as_option() {
+            // Keep the sender's file name so "Open" shows something meaningful.
+            let name = doc
+                .file_name
+                .clone()
+                .or_else(|| doc.title.clone())
+                .unwrap_or_else(|| "file".to_owned());
+            (dir.join(&safe).join(sanitize_file_name(&name)), None)
+        } else {
+            anyhow::bail!("nothing to download");
+        };
+        // Downloaded before (this run or an earlier one): no network.
+        let preview_ready = preview_side.is_none() || preview_path(&path).exists();
+        if path.exists() && preview_ready {
+            return Ok(path);
+        }
+        let limits = DownloadLimits::default();
+        let bytes = if let Some(image) = base.image_message.as_option() {
+            client.download(image, limits).await?
+        } else if let Some(video) = base.video_message.as_option() {
+            client.download(video, limits).await?
+        } else if let Some(audio) = base.audio_message.as_option() {
+            client.download(audio, limits).await?
+        } else if let Some(sticker) = base.sticker_message.as_option() {
+            client.download(sticker, limits).await?
+        } else if let Some(doc) = base.document_message.as_option() {
+            client.download(doc, limits).await?
+        } else {
+            anyhow::bail!("nothing to download");
+        };
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        tokio::fs::write(&path, &bytes).await?;
+        if let Some(side) = preview_side {
+            let preview = preview_path(&path);
+            tokio::task::spawn_blocking(move || write_preview(&bytes, side, &preview)).await??;
+        }
+        Ok(path)
+    }
+
+    async fn avatar(&self, client: &Client, jid: &str) -> Result<Option<Vec<u8>>> {
+        let path = avatar_dir().join(avatar_file(jid));
+        if let Ok(bytes) = std::fs::read(&path) {
+            return Ok(Some(bytes).filter(|b| !b.is_empty()));
+        }
+        let parsed: Jid = jid.parse().context("jid")?;
+        let target = if ChatKind::of(jid) == ChatKind::Group {
+            ProfilePictureTarget::Group(&parsed)
+        } else {
+            ProfilePictureTarget::Contact(&parsed)
+        };
+        let lookup = client
+            .pictures()
+            .lookup(ProfilePictureRequest::new(
+                target,
+                ProfilePictureType::Preview,
+            ))
+            .await?;
+        let bytes = match lookup {
+            ProfilePictureLookup::Found(picture) => {
+                let response = client
+                    .http_client()
+                    .execute(whatsapp_rust::wacore::net::HttpRequest::get(
+                        picture.url.clone(),
+                    ))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                anyhow::ensure!(
+                    response.status_code == 200,
+                    "picture download: HTTP {}",
+                    response.status_code
+                );
+                response.body
+            }
+            _ => Vec::new(),
+        };
+        std::fs::create_dir_all(avatar_dir())?;
+        // An empty file remembers "no picture" so it is not asked again every launch.
+        std::fs::write(&path, &bytes)?;
+        Ok(Some(bytes).filter(|b| !b.is_empty()))
+    }
+}
+
+/// The small copy of a downloaded picture that bubbles draw; the viewer opens the full file.
+pub fn preview_path(path: &Path) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{stem}.preview.png"))
+}
+
+fn write_preview(bytes: &[u8], side: u32, path: &Path) -> Result<()> {
+    let image = image::load_from_memory(bytes).context("decode picture")?;
+    let small = if image.width() > side || image.height() > side {
+        image.thumbnail(side, side)
+    } else {
+        image
+    };
+    small
+        .save_with_format(path, image::ImageFormat::Png)
+        .context("save preview")?;
+    Ok(())
+}
+
+pub fn avatar_file(jid: &str) -> String {
+    let safe: String = jid
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{safe}.jpg")
+}
+
+fn sanitize_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_owned();
+    if cleaned.is_empty() {
+        "file".to_owned()
+    } else {
+        cleaned.chars().take(120).collect()
+    }
+}
+
+/// The edited content inside an edit, whichever wrapper carried it.
+fn edited_message(message: &wa::Message) -> wa::Message {
+    message
+        .get_base_message()
+        .protocol_message
+        .as_option()
+        .and_then(|p| p.edited_message.as_option())
+        .map(|m| m.get_base_message().clone())
+        .unwrap_or_default()
+}
+
+fn message_key(chat: &str, message: &Message) -> wa::MessageKey {
+    let mut key = wa::MessageKey::default();
+    key.remote_jid = Some(chat.to_owned());
+    key.from_me = Some(message.from_me);
+    key.id = Some(message.id.clone());
+    if ChatKind::of(chat) == ChatKind::Group && !message.from_me {
+        key.participant = Some(message.sender.clone());
+    }
+    key
+}
+
+/// Seconds, from a value WhatsApp may give in seconds or milliseconds; -1 for "forever".
+fn normalize_mute(value: i64) -> i64 {
+    if !(0..=100_000_000_000_000).contains(&value) {
+        -1
+    } else if value > 100_000_000_000 {
+        value / 1000
+    } else {
+        value
+    }
+}
+
+fn mime_of(extension: &str) -> &'static str {
+    match extension {
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "txt" => "text/plain",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "mp4" => "video/mp4",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        _ => "application/octet-stream",
+    }
+}
+
+/// A small JPEG preview, like the one phones attach, so the photo shows before it downloads.
+fn thumbnail(data: &[u8]) -> Option<Vec<u8>> {
+    let image = image::load_from_memory(data).ok()?;
+    let small = image.thumbnail(96, 96).to_rgb8();
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 60)
+        .encode_image(&small)
+        .ok()?;
+    Some(out.into_inner())
+}
+
+fn to_jpeg(data: &[u8]) -> Result<Vec<u8>> {
+    let image = image::load_from_memory(data)
+        .context("decode picture")?
+        .to_rgb8();
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88).encode_image(&image)?;
+    Ok(out.into_inner())
+}
+
+/// Stores one history sync chunk. Returns how many messages were new.
+pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usize> {
+    db.write(|b| {
+        for mapping in &history.phone_number_to_lid_mappings {
+            if let (Some(lid), Some(pn)) = (&mapping.lid_jid, &mapping.pn_jid) {
+                b.set_alias(&bare_jid(lid), &bare_jid(pn))?;
+            }
+        }
+        for pushname in &history.pushnames {
+            if let (Some(id), Some(name)) = (&pushname.id, &pushname.pushname)
+                && !name.is_empty()
+            {
+                b.set_push_name(&bare_jid(id), name)?;
+            }
+        }
+        let mut count = 0;
+        for conversation in &history.conversations {
+            let mut chat = bare_jid(&conversation.id);
+            if chat.ends_with("@lid") {
+                if let Some(pn) = conversation.pn_jid.as_deref() {
+                    let pn = bare_jid(pn);
+                    b.set_alias(&chat, &pn)?;
+                    chat = pn;
+                } else if let Some(pn) = b.alias(&chat)? {
+                    chat = pn;
+                }
+            }
+            if chat == "status@broadcast" || chat.is_empty() {
+                continue;
+            }
+            let group = ChatKind::of(&chat) == ChatKind::Group;
+            for item in &conversation.messages {
+                let Some(info) = item.message.as_option() else {
+                    continue;
+                };
+                let Some(key) = info.key.as_option() else {
+                    continue;
+                };
+                let Some(id) = key.id.as_deref() else {
+                    continue;
+                };
+                let from_me = key.from_me.unwrap_or(false);
+                let sender = if from_me {
+                    me.to_owned()
+                } else if group {
+                    bare_jid(
+                        key.participant
+                            .as_deref()
+                            .or(info.participant.as_deref())
+                            .unwrap_or(&chat),
+                    )
+                } else {
+                    chat.clone()
+                };
+                let ts = info.message_timestamp.unwrap_or(0) as i64;
+                let push_name = info.push_name.as_deref().filter(|n| !n.is_empty());
+                if let Some(name) = push_name
+                    && !from_me
+                {
+                    b.set_push_name(&sender, name)?;
+                }
+                let status = if from_me {
+                    convert::history_status(info.status)
+                } else {
+                    Status::None
+                };
+                match info.message.as_option() {
+                    Some(message) => match convert::parse(message) {
+                        Parsed::Content { .. } => {
+                            let stored = Stored {
+                                chat: &chat,
+                                id,
+                                sender: &sender,
+                                push_name,
+                                from_me,
+                                ts,
+                                status,
+                                raw: Some(message.get_base_message()),
+                                notice: None,
+                            };
+                            if b.insert_message(&stored)? {
+                                count += 1;
+                            }
+                        }
+                        Parsed::Reaction { target, emoji } => {
+                            b.set_reaction(&chat, &target, &sender, &emoji)?
+                        }
+                        Parsed::Edit { target, .. } => {
+                            b.set_edit(&chat, &target, &edited_message(message))?;
+                        }
+                        Parsed::Revoke { target } => {
+                            b.set_deleted(&chat, &target)?;
+                        }
+                        Parsed::Ignore => {}
+                    },
+                    None => {
+                        if let Some(notice) = convert::stub_notice(
+                            info.message_stub_type,
+                            &info.message_stub_parameters,
+                            &sender,
+                        ) {
+                            b.insert_message(&Stored {
+                                chat: &chat,
+                                id,
+                                sender: &sender,
+                                push_name: None,
+                                from_me,
+                                ts,
+                                status: Status::None,
+                                raw: None,
+                                notice: Some(&notice),
+                            })?;
+                        }
+                    }
+                }
+                for reaction in &info.reactions {
+                    let Some(rkey) = reaction.key.as_option() else {
+                        continue;
+                    };
+                    let who = if rkey.from_me.unwrap_or(false) {
+                        me.to_owned()
+                    } else {
+                        bare_jid(
+                            rkey.participant
+                                .as_deref()
+                                .or(rkey.remote_jid.as_deref())
+                                .unwrap_or_default(),
+                        )
+                    };
+                    let emoji = reaction.text.clone().unwrap_or_default();
+                    b.set_reaction(&chat, id, &who, &emoji)?;
+                }
+            }
+            // History names a conversation for every contact; one with nothing in it is not a
+            // chat yet (groups are, even empty).
+            if !group && !b.has_messages(&chat)? {
+                continue;
+            }
+            let name = conversation
+                .name
+                .clone()
+                .or_else(|| conversation.display_name.clone())
+                .filter(|n| !n.is_empty());
+            b.upsert_chat(&ChatMeta {
+                id: chat.clone(),
+                name,
+                last_ts: conversation
+                    .conversation_timestamp
+                    .or(conversation.last_msg_timestamp)
+                    .unwrap_or(0) as i64,
+                unread: conversation.unread_count.unwrap_or(0),
+                pinned: conversation.pinned.unwrap_or(0) > 0,
+                archived: conversation.archived.unwrap_or(false),
+                muted_until: conversation
+                    .mute_end_time
+                    .map(|t| normalize_mute(t as i64))
+                    .unwrap_or(0),
+            })?;
+        }
+        b.merge_known_aliases()?;
+        Ok(count)
+    })
+}

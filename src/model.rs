@@ -1,0 +1,358 @@
+//! What the interface draws: chats, messages and people, independent of the protocol types.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+/// A chat's JID as text (`5491112345678@s.whatsapp.net`, `1203...@g.us`, `...@lid`).
+pub type ChatId = String;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatKind {
+    #[default]
+    Direct,
+    Group,
+    Channel,
+    Broadcast,
+}
+
+impl ChatKind {
+    pub fn of(jid: &str) -> Self {
+        match jid.rsplit_once('@').map(|(_, server)| server) {
+            Some("g.us") => ChatKind::Group,
+            Some("newsletter") => ChatKind::Channel,
+            Some("broadcast") => ChatKind::Broadcast,
+            _ => ChatKind::Direct,
+        }
+    }
+
+    pub fn code(self) -> i64 {
+        match self {
+            ChatKind::Direct => 0,
+            ChatKind::Group => 1,
+            ChatKind::Channel => 2,
+            ChatKind::Broadcast => 3,
+        }
+    }
+
+    pub fn from_code(code: i64) -> Self {
+        match code {
+            1 => ChatKind::Group,
+            2 => ChatKind::Channel,
+            3 => ChatKind::Broadcast,
+            _ => ChatKind::Direct,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Chat {
+    pub id: ChatId,
+    /// The group subject, or the saved/pushed name of a direct chat once known.
+    pub name: Option<String>,
+    pub kind: ChatKind,
+    /// Unix seconds of the last message.
+    pub last_ts: i64,
+    pub unread: u32,
+    pub pinned: bool,
+    pub archived: bool,
+    /// Unix seconds; 0 = not muted, -1 = muted forever.
+    pub muted_until: i64,
+    /// One line summary of the last message.
+    pub preview: String,
+    pub preview_from_me: bool,
+    pub preview_status: Status,
+}
+
+impl Chat {
+    pub fn new(id: ChatId) -> Self {
+        let kind = ChatKind::of(&id);
+        Self {
+            id,
+            kind,
+            ..Default::default()
+        }
+    }
+
+    pub fn is_muted(&self, now: i64) -> bool {
+        self.muted_until == -1 || self.muted_until > now
+    }
+}
+
+/// Delivery state of an outgoing message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Status {
+    #[default]
+    None,
+    Pending,
+    Sent,
+    Delivered,
+    Read,
+    Played,
+    Failed,
+}
+
+impl Status {
+    pub fn code(self) -> i64 {
+        match self {
+            Status::None => 0,
+            Status::Pending => 1,
+            Status::Sent => 2,
+            Status::Delivered => 3,
+            Status::Read => 4,
+            Status::Played => 5,
+            Status::Failed => 6,
+        }
+    }
+
+    pub fn from_code(code: i64) -> Self {
+        match code {
+            1 => Status::Pending,
+            2 => Status::Sent,
+            3 => Status::Delivered,
+            4 => Status::Read,
+            5 => Status::Played,
+            6 => Status::Failed,
+            _ => Status::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Body {
+    Text(String),
+    Image {
+        caption: Option<String>,
+        thumb: Option<Arc<[u8]>>,
+        width: u32,
+        height: u32,
+    },
+    Video {
+        caption: Option<String>,
+        thumb: Option<Arc<[u8]>>,
+        seconds: u32,
+        gif: bool,
+    },
+    Audio {
+        seconds: u32,
+        voice: bool,
+    },
+    Document {
+        name: String,
+        size: u64,
+        caption: Option<String>,
+    },
+    Sticker {
+        animated: bool,
+    },
+    Location {
+        latitude: f64,
+        longitude: f64,
+        name: Option<String>,
+    },
+    Contact {
+        name: String,
+    },
+    Poll {
+        question: String,
+        options: Vec<String>,
+    },
+    /// Deleted for everyone.
+    Deleted,
+    /// A group event or other notice drawn centered in the chat.
+    Notice(String),
+    /// Something this client does not draw yet; the text says what it is.
+    Unsupported(String),
+}
+
+impl Body {
+    /// The one-line summary used in the chat list and in quotes.
+    pub fn summary(&self) -> String {
+        match self {
+            Body::Text(text) => first_line(text),
+            Body::Image { caption, .. } => with_caption("📷 Photo", caption),
+            Body::Video { caption, gif, .. } => {
+                with_caption(if *gif { "GIF" } else { "🎥 Video" }, caption)
+            }
+            Body::Audio {
+                voice: true,
+                seconds,
+            } => format!("🎤 Voice message ({})", clock(*seconds)),
+            Body::Audio { .. } => "🎵 Audio".to_owned(),
+            Body::Document { name, .. } => format!("📄 {name}"),
+            Body::Sticker { .. } => "Sticker".to_owned(),
+            Body::Location { name, .. } => with_caption("📍 Location", name),
+            Body::Contact { name } => format!("👤 {name}"),
+            Body::Poll { question, .. } => format!("📊 {question}"),
+            Body::Deleted => "This message was deleted".to_owned(),
+            Body::Notice(text) => text.clone(),
+            Body::Unsupported(what) => what.clone(),
+        }
+    }
+
+    pub fn has_media(&self) -> bool {
+        matches!(
+            self,
+            Body::Image { .. }
+                | Body::Video { .. }
+                | Body::Audio { .. }
+                | Body::Document { .. }
+                | Body::Sticker { .. }
+        )
+    }
+}
+
+fn first_line(text: &str) -> String {
+    text.lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(120)
+        .collect()
+}
+
+fn with_caption(label: &str, caption: &Option<String>) -> String {
+    match caption.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        Some(caption) => format!("{label} · {}", first_line(caption)),
+        None => label.to_owned(),
+    }
+}
+
+pub fn clock(seconds: u32) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quote {
+    pub id: String,
+    pub sender: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reaction {
+    pub sender: String,
+    pub emoji: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub chat: ChatId,
+    pub id: String,
+    /// The author's JID; for our own messages, our own JID.
+    pub sender: String,
+    /// The name the author's phone announced, when the message carried one.
+    pub push_name: Option<String>,
+    pub from_me: bool,
+    /// Unix seconds.
+    pub ts: i64,
+    pub body: Body,
+    pub status: Status,
+    pub quote: Option<Quote>,
+    pub reactions: Vec<Reaction>,
+    pub edited: bool,
+    pub mentions: Vec<String>,
+}
+
+/// The user part of a JID, without the device suffix: `5491112345678` for
+/// `5491112345678:3@s.whatsapp.net`.
+pub fn jid_user(jid: &str) -> &str {
+    let user = jid.split('@').next().unwrap_or(jid);
+    user.split(':').next().unwrap_or(user)
+}
+
+/// The JID without the device part, so all of a person's devices map to one key.
+pub fn bare_jid(jid: &str) -> String {
+    match jid.split_once('@') {
+        Some((user, server)) => format!("{}@{server}", user.split(':').next().unwrap_or(user)),
+        None => jid.to_owned(),
+    }
+}
+
+/// Wraps a JID inside stored notice text ("X added Y"); the window swaps it for the person's name
+/// when it draws, so the text follows contact names as they arrive.
+pub const PERSON: char = '\u{2063}';
+
+pub fn person(jid: &str) -> String {
+    format!("{PERSON}{}{PERSON}", bare_jid(jid))
+}
+
+/// Replaces every [`person`] token with `name(jid)`.
+pub fn resolve_people(text: &str, name: impl Fn(&str) -> String) -> String {
+    if !text.contains(PERSON) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, part) in text.split(PERSON).enumerate() {
+        if i % 2 == 1 {
+            out.push_str(&name(part));
+        } else {
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+/// `+54 9 11 1234-5678`-style text is beyond us without a numbering plan; `+5491112345678` reads fine.
+/// A LID is an account number, not a phone number, so it is never shown as one.
+pub fn phone_label(jid: &str) -> String {
+    let user = jid_user(jid);
+    if jid.ends_with("@s.whatsapp.net") && user.chars().all(|c| c.is_ascii_digit()) {
+        format!("+{user}")
+    } else if jid.ends_with("@lid") {
+        "Unknown contact".to_owned()
+    } else {
+        user.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jids_normalize() {
+        assert_eq!(jid_user("5491112345678:3@s.whatsapp.net"), "5491112345678");
+        assert_eq!(
+            bare_jid("5491112345678:3@s.whatsapp.net"),
+            "5491112345678@s.whatsapp.net"
+        );
+        assert_eq!(bare_jid("1203630@g.us"), "1203630@g.us");
+        assert_eq!(
+            phone_label("5491112345678@s.whatsapp.net"),
+            "+5491112345678"
+        );
+        assert_eq!(phone_label("123456789012345@lid"), "Unknown contact");
+        let text = format!("{} added {}", person("1@s.whatsapp.net"), person("2@lid"));
+        assert_eq!(
+            resolve_people(&text, |jid| jid.split('@').next().unwrap().to_owned()),
+            "1 added 2"
+        );
+        assert_eq!(ChatKind::of("1203630@g.us"), ChatKind::Group);
+        assert_eq!(ChatKind::of("123@newsletter"), ChatKind::Channel);
+        assert_eq!(ChatKind::of("123@lid"), ChatKind::Direct);
+    }
+
+    #[test]
+    fn summaries() {
+        assert_eq!(Body::Text("hola\nmundo".into()).summary(), "hola");
+        assert_eq!(
+            Body::Image {
+                caption: Some("playa".into()),
+                thumb: None,
+                width: 0,
+                height: 0
+            }
+            .summary(),
+            "📷 Photo · playa"
+        );
+        assert_eq!(
+            Body::Audio {
+                seconds: 75,
+                voice: true
+            }
+            .summary(),
+            "🎤 Voice message (1:15)"
+        );
+    }
+}

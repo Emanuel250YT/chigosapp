@@ -1,0 +1,895 @@
+//! The message store: chats, messages, reactions and names, in SQLite next to the session.
+//!
+//! WhatsApp keeps no history on its servers for linked devices beyond the first sync, so this
+//! file is the client's memory. Each message keeps its decrypted protocol bytes, so media can be
+//! downloaded later and better renderers apply to old messages too.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use whatsapp_rust::prelude::ProtoMessage;
+use whatsapp_rust::waproto::whatsapp as wa;
+
+use crate::convert::{Parsed, body_of, parse};
+use crate::model::{Body, Chat, ChatKind, Message, Reaction, Status};
+
+const SCHEMA: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+CREATE TABLE IF NOT EXISTS chats (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    kind INTEGER NOT NULL DEFAULT 0,
+    last_ts INTEGER NOT NULL DEFAULT 0,
+    unread INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    archived INTEGER NOT NULL DEFAULT 0,
+    muted_until INTEGER NOT NULL DEFAULT 0,
+    preview TEXT NOT NULL DEFAULT '',
+    preview_from_me INTEGER NOT NULL DEFAULT 0,
+    preview_id TEXT
+);
+CREATE TABLE IF NOT EXISTS messages (
+    chat TEXT NOT NULL,
+    id TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    push_name TEXT,
+    from_me INTEGER NOT NULL,
+    ts INTEGER NOT NULL,
+    status INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    notice TEXT,
+    raw BLOB,
+    edit BLOB,
+    PRIMARY KEY (chat, id)
+);
+CREATE INDEX IF NOT EXISTS messages_by_time ON messages (chat, ts);
+CREATE TABLE IF NOT EXISTS reactions (
+    chat TEXT NOT NULL,
+    target TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    emoji TEXT NOT NULL,
+    PRIMARY KEY (chat, target, sender)
+);
+CREATE TABLE IF NOT EXISTS contacts (
+    jid TEXT PRIMARY KEY,
+    name TEXT,
+    push_name TEXT
+);
+CREATE TABLE IF NOT EXISTS aliases (
+    lid TEXT PRIMARY KEY,
+    pn TEXT NOT NULL
+);
+";
+
+/// One message as stored: the envelope plus the decrypted protocol message (or a notice).
+pub struct Stored<'a> {
+    pub chat: &'a str,
+    pub id: &'a str,
+    pub sender: &'a str,
+    pub push_name: Option<&'a str>,
+    pub from_me: bool,
+    pub ts: i64,
+    pub status: Status,
+    pub raw: Option<&'a wa::Message>,
+    pub notice: Option<&'a str>,
+}
+
+/// History sync's view of a chat.
+#[derive(Default)]
+pub struct ChatMeta {
+    pub id: String,
+    pub name: Option<String>,
+    pub last_ts: i64,
+    pub unread: u32,
+    pub pinned: bool,
+    pub archived: bool,
+    pub muted_until: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Names {
+    /// Saved contact names and group subjects.
+    pub saved: HashMap<String, String>,
+    /// Names people gave themselves.
+    pub pushed: HashMap<String, String>,
+    /// LID -> phone JID.
+    pub aliases: HashMap<String, String>,
+}
+
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    /// A store that lives only in memory (demo mode and tests).
+    pub fn memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Runs several writes as one transaction (a history sync chunk holds thousands of messages).
+    pub fn batch<T>(&self, work: impl FnOnce(&Batch<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let result = work(&Batch { conn: &tx })?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn chats(&self) -> Result<Vec<Chat>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.name, c.kind, c.last_ts, c.unread, c.pinned, c.archived, c.muted_until,
+                    c.preview, c.preview_from_me, m.status
+             FROM chats c LEFT JOIN messages m ON m.chat = c.id AND m.id = c.preview_id
+             WHERE c.last_ts > 0
+             ORDER BY c.last_ts DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Chat {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                kind: ChatKind::from_code(row.get(2)?),
+                last_ts: row.get(3)?,
+                unread: row.get::<_, i64>(4)?.max(0) as u32,
+                pinned: row.get::<_, i64>(5)? != 0,
+                archived: row.get::<_, i64>(6)? != 0,
+                muted_until: row.get(7)?,
+                preview: row.get(8)?,
+                preview_from_me: row.get::<_, i64>(9)? != 0,
+                preview_status: Status::from_code(row.get::<_, Option<i64>>(10)?.unwrap_or(0)),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn chat(&self, id: &str) -> Result<Option<Chat>> {
+        Ok(self.chats()?.into_iter().find(|c| c.id == id))
+    }
+
+    /// Up to `limit` messages of a chat older than `before` (Unix seconds), oldest first.
+    pub fn messages(&self, chat: &str, before: Option<i64>, limit: usize) -> Result<Vec<Message>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, sender, push_name, from_me, ts, status, deleted, notice, raw, edit
+             FROM messages WHERE chat = ?1 AND ts < ?2 ORDER BY ts DESC, rowid DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![chat, before.unwrap_or(i64::MAX), limit as i64],
+            |row| {
+                Ok(Row {
+                    id: row.get(0)?,
+                    sender: row.get(1)?,
+                    push_name: row.get(2)?,
+                    from_me: row.get::<_, i64>(3)? != 0,
+                    ts: row.get(4)?,
+                    status: Status::from_code(row.get(5)?),
+                    deleted: row.get::<_, i64>(6)? != 0,
+                    notice: row.get(7)?,
+                    raw: row.get(8)?,
+                    edit: row.get(9)?,
+                })
+            },
+        )?;
+        let mut messages: Vec<Message> = rows
+            .filter_map(|row| row.ok())
+            .filter_map(|row| row.into_message(chat))
+            .collect();
+        messages.reverse();
+        if let Some(oldest) = messages.first().map(|m| m.ts) {
+            let mut stmt = conn.prepare(
+                "SELECT r.target, r.sender, r.emoji FROM reactions r
+                 JOIN messages m ON m.chat = r.chat AND m.id = r.target
+                 WHERE r.chat = ?1 AND m.ts >= ?2 AND m.ts < ?3",
+            )?;
+            let mut by_target: HashMap<String, Vec<Reaction>> = HashMap::new();
+            let rows =
+                stmt.query_map(params![chat, oldest, before.unwrap_or(i64::MAX)], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        Reaction {
+                            sender: row.get(1)?,
+                            emoji: row.get(2)?,
+                        },
+                    ))
+                })?;
+            for (target, reaction) in rows.flatten() {
+                by_target.entry(target).or_default().push(reaction);
+            }
+            for message in &mut messages {
+                if let Some(reactions) = by_target.remove(&message.id) {
+                    message.reactions = reactions;
+                }
+            }
+        }
+        Ok(messages)
+    }
+
+    pub fn message(&self, chat: &str, id: &str) -> Result<Option<Message>> {
+        let ts: Option<i64> = self
+            .lock()
+            .query_row(
+                "SELECT ts FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(ts) = ts else { return Ok(None) };
+        // The page ending right after it holds it and its reactions; pick it out.
+        Ok(self
+            .messages(chat, Some(ts + 1), 50)?
+            .into_iter()
+            .rev()
+            .find(|m| m.id == id))
+    }
+
+    /// The decrypted protocol message, for media downloads.
+    pub fn raw(&self, chat: &str, id: &str) -> Result<Option<wa::Message>> {
+        let raw: Option<Vec<u8>> = self
+            .lock()
+            .query_row(
+                "SELECT raw FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw.and_then(|bytes| wa::Message::decode_from_slice(&bytes).ok()))
+    }
+
+    pub fn names(&self) -> Result<Names> {
+        let conn = self.lock();
+        let mut names = Names::default();
+        let mut stmt = conn.prepare("SELECT jid, name, push_name FROM contacts")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for (jid, name, pushed) in rows.flatten() {
+            if let Some(name) = name.filter(|n| !n.is_empty()) {
+                names.saved.insert(jid.clone(), name);
+            }
+            if let Some(pushed) = pushed.filter(|n| !n.is_empty()) {
+                names.pushed.insert(jid, pushed);
+            }
+        }
+        let mut stmt = conn.prepare("SELECT lid, pn FROM aliases")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        names.aliases.extend(rows.flatten());
+        // A name filed under one of a person's two ids counts for the other one too.
+        for (lid, pn) in &names.aliases {
+            for map in [&mut names.saved, &mut names.pushed] {
+                match (map.get(lid).cloned(), map.get(pn).cloned()) {
+                    (Some(name), None) => {
+                        map.insert(pn.clone(), name);
+                    }
+                    (None, Some(name)) => {
+                        map.insert(lid.clone(), name);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// Our own number as stored with the messages we sent, known before the connection is back.
+    pub fn my_jid(&self) -> Option<String> {
+        self.lock()
+            .query_row(
+                "SELECT sender FROM messages WHERE from_me = 1 AND sender <> '' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn alias(&self, lid: &str) -> Option<String> {
+        self.lock()
+            .query_row("SELECT pn FROM aliases WHERE lid = ?1", [lid], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Forgets everything: used when the phone unlinks this device.
+    pub fn wipe(&self) -> Result<()> {
+        self.lock().execute_batch(
+            "DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases;",
+        )?;
+        Ok(())
+    }
+
+    pub fn write<T>(&self, work: impl FnOnce(&Batch<'_>) -> Result<T>) -> Result<T> {
+        self.batch(work)
+    }
+}
+
+struct Row {
+    id: String,
+    sender: String,
+    push_name: Option<String>,
+    from_me: bool,
+    ts: i64,
+    status: Status,
+    deleted: bool,
+    notice: Option<String>,
+    raw: Option<Vec<u8>>,
+    edit: Option<Vec<u8>>,
+}
+
+impl Row {
+    fn into_message(self, chat: &str) -> Option<Message> {
+        let mut quote = None;
+        let mut mentions = Vec::new();
+        let body = if self.deleted {
+            Body::Deleted
+        } else if let Some(notice) = self.notice {
+            Body::Notice(notice)
+        } else {
+            let raw = wa::Message::decode_from_slice(self.raw.as_deref()?).ok()?;
+            match parse(&raw) {
+                Parsed::Content {
+                    body,
+                    quote: q,
+                    mentions: m,
+                } => {
+                    quote = q;
+                    mentions = m;
+                    body
+                }
+                _ => return None,
+            }
+        };
+        let edited = self.edit.is_some() && !self.deleted;
+        let body = match self
+            .edit
+            .as_deref()
+            .and_then(|e| wa::Message::decode_from_slice(e).ok())
+        {
+            Some(edit) if !self.deleted => apply_edit(body, body_of(&edit)),
+            _ => body,
+        };
+        Some(Message {
+            chat: chat.to_owned(),
+            id: self.id,
+            sender: self.sender,
+            push_name: self.push_name,
+            from_me: self.from_me,
+            ts: self.ts,
+            body,
+            status: self.status,
+            quote,
+            reactions: Vec::new(),
+            edited,
+            mentions,
+        })
+    }
+}
+
+/// An edit carries only the new text; media keeps its file and takes it as caption.
+fn apply_edit(original: Body, edit: Body) -> Body {
+    let Body::Text(text) = edit else { return edit };
+    match original {
+        Body::Image {
+            thumb,
+            width,
+            height,
+            ..
+        } => Body::Image {
+            caption: Some(text),
+            thumb,
+            width,
+            height,
+        },
+        Body::Video {
+            thumb,
+            seconds,
+            gif,
+            ..
+        } => Body::Video {
+            caption: Some(text),
+            thumb,
+            seconds,
+            gif,
+        },
+        Body::Document { name, size, .. } => Body::Document {
+            name,
+            size,
+            caption: Some(text),
+        },
+        _ => Body::Text(text),
+    }
+}
+
+/// Writes inside one transaction.
+pub struct Batch<'a> {
+    conn: &'a Connection,
+}
+
+impl Batch<'_> {
+    /// Stores a message; returns false when it was already there.
+    pub fn insert_message(&self, m: &Stored<'_>) -> Result<bool> {
+        let raw = m.raw.map(|raw| raw.encode_to_vec());
+        let inserted = self.conn.execute(
+            "INSERT OR IGNORE INTO messages (chat, id, sender, push_name, from_me, ts, status, notice, raw)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![m.chat, m.id, m.sender, m.push_name, m.from_me as i64, m.ts, m.status.code(), m.notice, raw],
+        )? > 0;
+        if inserted {
+            let preview = match (m.notice, m.raw) {
+                (Some(notice), _) => notice.to_owned(),
+                (None, Some(raw)) => match parse(raw) {
+                    Parsed::Content { body, .. } => body.summary(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+            self.touch_chat(m.chat, m.ts, &preview, m.from_me, m.id)?;
+        }
+        Ok(inserted)
+    }
+
+    /// Makes sure the chat exists and moves its preview to this message when it is the newest.
+    fn touch_chat(
+        &self,
+        chat: &str,
+        ts: i64,
+        preview: &str,
+        from_me: bool,
+        id: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO chats (id, kind) VALUES (?1, ?2) ON CONFLICT(id) DO NOTHING",
+            params![chat, ChatKind::of(chat).code()],
+        )?;
+        self.conn.execute(
+            "UPDATE chats SET last_ts = ?2, preview = ?3, preview_from_me = ?4, preview_id = ?5
+             WHERE id = ?1 AND last_ts <= ?2",
+            params![chat, ts, preview, from_me as i64, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn bump_unread(&self, chat: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE chats SET unread = unread + 1 WHERE id = ?1", [chat])?;
+        Ok(())
+    }
+
+    pub fn clear_unread(&self, chat: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE chats SET unread = 0 WHERE id = ?1", [chat])?;
+        Ok(())
+    }
+
+    pub fn upsert_chat(&self, meta: &ChatMeta) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO chats (id, name, kind, last_ts, unread, pinned, archived, muted_until)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                name = COALESCE(excluded.name, chats.name),
+                last_ts = MAX(chats.last_ts, excluded.last_ts),
+                unread = excluded.unread,
+                pinned = excluded.pinned,
+                archived = excluded.archived,
+                muted_until = excluded.muted_until",
+            params![
+                meta.id,
+                meta.name,
+                ChatKind::of(&meta.id).code(),
+                meta.last_ts,
+                meta.unread,
+                meta.pinned as i64,
+                meta.archived as i64,
+                meta.muted_until
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_name(&self, chat: &str, name: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO chats (id, name, kind) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+            params![chat, name, ChatKind::of(chat).code()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_chat_flag(&self, chat: &str, flag: ChatFlag, value: i64) -> Result<()> {
+        let column = match flag {
+            ChatFlag::Pinned => "pinned",
+            ChatFlag::Archived => "archived",
+            ChatFlag::MutedUntil => "muted_until",
+        };
+        self.conn.execute(
+            &format!("UPDATE chats SET {column} = ?2 WHERE id = ?1"),
+            params![chat, value],
+        )?;
+        Ok(())
+    }
+
+    /// Raises a message's delivery state; receipts can arrive out of order.
+    pub fn raise_status(&self, chat: &str, id: &str, status: Status) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE messages SET status = ?3 WHERE chat = ?1 AND id = ?2 AND status < ?3",
+            params![chat, id, status.code()],
+        )? > 0)
+    }
+
+    pub fn set_reaction(&self, chat: &str, target: &str, sender: &str, emoji: &str) -> Result<()> {
+        if emoji.is_empty() {
+            self.conn.execute(
+                "DELETE FROM reactions WHERE chat = ?1 AND target = ?2 AND sender = ?3",
+                params![chat, target, sender],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO reactions (chat, target, sender, emoji) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(chat, target, sender) DO UPDATE SET emoji = excluded.emoji",
+                params![chat, target, sender, emoji],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn set_edit(&self, chat: &str, target: &str, edit: &wa::Message) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE messages SET edit = ?3 WHERE chat = ?1 AND id = ?2",
+            params![chat, target, edit.encode_to_vec()],
+        )? > 0)
+    }
+
+    pub fn set_deleted(&self, chat: &str, target: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE messages SET deleted = 1 WHERE chat = ?1 AND id = ?2",
+            params![chat, target],
+        )? > 0;
+        if changed {
+            self.conn.execute(
+                "UPDATE chats SET preview = 'This message was deleted' WHERE id = ?1 AND preview_id = ?2",
+                params![chat, target],
+            )?;
+        }
+        Ok(changed)
+    }
+
+    pub fn set_saved_name(&self, jid: &str, name: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO contacts (jid, name) VALUES (?1, ?2) ON CONFLICT(jid) DO UPDATE SET name = excluded.name",
+            params![jid, name],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_push_name(&self, jid: &str, name: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO contacts (jid, push_name) VALUES (?1, ?2)
+             ON CONFLICT(jid) DO UPDATE SET push_name = excluded.push_name",
+            params![jid, name],
+        )?;
+        Ok(())
+    }
+
+    /// Records that a LID is a phone number, and moves a chat stored under the LID to the number.
+    pub fn has_messages(&self, chat: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE chat = ?1 LIMIT 1",
+                [chat],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn alias(&self, lid: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT pn FROM aliases WHERE lid = ?1", [lid], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Notices earlier versions stored that say nothing: group events that named no one
+    /// ("Someone was added") and the encryption notice history sync puts in a conversation for
+    /// every contact, which made each contact show up as a chat. A chat left with no messages
+    /// leaves the list.
+    pub fn drop_nameless_notices(&self) -> Result<usize> {
+        const NAMELESS: &str = "('Someone was added', 'Someone was removed', 'Someone left', \
+             'Someone is now an admin', 'Someone is no longer an admin', \
+             'Messages are end-to-end encrypted')";
+        let chats: Vec<String> = {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT DISTINCT chat FROM messages WHERE raw IS NULL AND notice IN {NAMELESS}"
+            ))?;
+            stmt.query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let dropped = self.conn.execute(
+            &format!("DELETE FROM messages WHERE raw IS NULL AND notice IN {NAMELESS}"),
+            [],
+        )?;
+        for chat in &chats {
+            self.refresh_preview(chat)?;
+        }
+        Ok(dropped)
+    }
+
+    /// Moves chats stored under a LID into their number's chat once the number is known. A
+    /// history chunk can name the pair after (or in another chunk than) the chat itself.
+    pub fn merge_known_aliases(&self) -> Result<usize> {
+        let pairs: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT a.lid, a.pn FROM aliases a JOIN chats c ON c.id = a.lid")?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for (lid, pn) in &pairs {
+            self.set_alias(lid, pn)?;
+        }
+        Ok(pairs.len())
+    }
+
+    pub fn set_alias(&self, lid: &str, pn: &str) -> Result<()> {
+        if lid == pn {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO aliases (lid, pn) VALUES (?1, ?2) ON CONFLICT(lid) DO UPDATE SET pn = excluded.pn",
+            params![lid, pn],
+        )?;
+        let moved: bool = self
+            .conn
+            .query_row("SELECT 1 FROM chats WHERE id = ?1", [lid], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if moved {
+            self.conn.execute(
+                "UPDATE OR IGNORE messages SET chat = ?2 WHERE chat = ?1",
+                params![lid, pn],
+            )?;
+            self.conn
+                .execute("DELETE FROM messages WHERE chat = ?1", [lid])?;
+            self.conn.execute(
+                "UPDATE OR IGNORE reactions SET chat = ?2 WHERE chat = ?1",
+                params![lid, pn],
+            )?;
+            self.conn
+                .execute("DELETE FROM reactions WHERE chat = ?1", [lid])?;
+            let exists: bool = self
+                .conn
+                .query_row("SELECT 1 FROM chats WHERE id = ?1", [pn], |_| Ok(true))
+                .optional()?
+                .unwrap_or(false);
+            if exists {
+                self.conn.execute(
+                    "UPDATE chats SET
+                        unread = unread + (SELECT unread FROM chats WHERE id = ?1),
+                        name = COALESCE(name, (SELECT name FROM chats WHERE id = ?1)),
+                        last_ts = MAX(last_ts, (SELECT last_ts FROM chats WHERE id = ?1)),
+                        pinned = MAX(pinned, (SELECT pinned FROM chats WHERE id = ?1)),
+                        archived = MAX(archived, (SELECT archived FROM chats WHERE id = ?1))
+                     WHERE id = ?2",
+                    params![lid, pn],
+                )?;
+                self.conn
+                    .execute("DELETE FROM chats WHERE id = ?1", [lid])?;
+                self.refresh_preview(pn)?;
+            } else {
+                self.conn
+                    .execute("UPDATE chats SET id = ?2 WHERE id = ?1", params![lid, pn])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Points the chat's preview at its newest message.
+    fn refresh_preview(&self, chat: &str) -> Result<()> {
+        type Newest = (String, i64, i64, i64, Option<String>, Option<Vec<u8>>);
+        let newest: Option<Newest> = self
+            .conn
+            .query_row(
+                "SELECT id, ts, from_me, deleted, notice, raw FROM messages WHERE chat = ?1 ORDER BY ts DESC LIMIT 1",
+                [chat],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let Some((id, ts, from_me, deleted, notice, raw)) = newest else {
+            // Nothing left to show: a person's chat leaves the list (groups stay, like WhatsApp).
+            self.conn.execute(
+                "UPDATE chats SET last_ts = 0, preview = '', preview_id = NULL WHERE id = ?1 AND kind <> ?2",
+                params![chat, ChatKind::Group.code()],
+            )?;
+            return Ok(());
+        };
+        let preview = if deleted != 0 {
+            Body::Deleted.summary()
+        } else if let Some(notice) = notice {
+            notice
+        } else {
+            match raw
+                .as_deref()
+                .and_then(|r| wa::Message::decode_from_slice(r).ok())
+                .map(|m| parse(&m))
+            {
+                Some(Parsed::Content { body, .. }) => body.summary(),
+                _ => String::new(),
+            }
+        };
+        self.conn.execute(
+            "UPDATE chats SET last_ts = ?2, preview_id = ?3, preview_from_me = ?4, preview = ?5 WHERE id = ?1",
+            params![chat, ts, id, from_me, preview],
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ChatFlag {
+    Pinned,
+    Archived,
+    MutedUntil,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whatsapp_rust::prelude::MessageBuilderExt;
+
+    fn store(db: &Db, chat: &str, id: &str, ts: i64, text: &str) {
+        let raw = wa::Message::text(text);
+        db.write(|b| {
+            b.insert_message(&Stored {
+                chat,
+                id,
+                sender: "1@s.whatsapp.net",
+                push_name: Some("Ana"),
+                from_me: false,
+                ts,
+                status: Status::None,
+                raw: Some(&raw),
+                notice: None,
+            })
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn messages_round_trip_with_reactions_edits_and_deletes() {
+        let db = Db::memory().unwrap();
+        store(&db, "1@s.whatsapp.net", "A", 10, "hola");
+        store(&db, "1@s.whatsapp.net", "B", 20, "chau");
+        db.write(|b| {
+            b.set_reaction("1@s.whatsapp.net", "A", "2@s.whatsapp.net", "👍")?;
+            b.set_edit("1@s.whatsapp.net", "B", &wa::Message::text("chau!"))?;
+            Ok(())
+        })
+        .unwrap();
+        let messages = db.messages("1@s.whatsapp.net", None, 10).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].id, "A");
+        assert_eq!(messages[0].reactions.len(), 1);
+        assert_eq!(messages[1].body, Body::Text("chau!".into()));
+        assert!(messages[1].edited);
+        let chats = db.chats().unwrap();
+        assert_eq!(chats[0].preview, "chau");
+        db.write(|b| b.set_deleted("1@s.whatsapp.net", "B"))
+            .unwrap();
+        assert_eq!(
+            db.message("1@s.whatsapp.net", "B").unwrap().unwrap().body,
+            Body::Deleted
+        );
+        assert_eq!(db.chats().unwrap()[0].preview, "This message was deleted");
+    }
+
+    #[test]
+    fn lid_chat_moves_to_phone_number() {
+        let db = Db::memory().unwrap();
+        store(&db, "99@lid", "A", 10, "from lid");
+        store(&db, "1@s.whatsapp.net", "B", 20, "from pn");
+        db.write(|b| b.set_alias("99@lid", "1@s.whatsapp.net"))
+            .unwrap();
+        let chats = db.chats().unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, "1@s.whatsapp.net");
+        assert_eq!(chats[0].last_ts, 20);
+        assert_eq!(db.messages("1@s.whatsapp.net", None, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn chats_stored_after_their_alias_are_merged() {
+        let db = Db::memory().unwrap();
+        // The pair arrives first; the LID chat is stored afterwards, as history sync does.
+        db.write(|b| b.set_alias("99@lid", "1@s.whatsapp.net"))
+            .unwrap();
+        store(&db, "1@s.whatsapp.net", "B", 20, "from pn");
+        store(&db, "99@lid", "A", 30, "from lid");
+        assert_eq!(db.chats().unwrap().len(), 2);
+        assert_eq!(db.write(|b| b.merge_known_aliases()).unwrap(), 1);
+        let chats = db.chats().unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].id, "1@s.whatsapp.net");
+        assert_eq!(chats[0].last_ts, 30);
+        assert_eq!(chats[0].preview, "from lid");
+        assert_eq!(db.messages("1@s.whatsapp.net", None, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn chats_holding_only_the_encryption_notice_leave_the_list() {
+        let db = Db::memory().unwrap();
+        for chat in ["5@s.whatsapp.net", "g@g.us"] {
+            db.write(|b| {
+                b.insert_message(&Stored {
+                    chat,
+                    id: "E2E",
+                    sender: chat,
+                    push_name: None,
+                    from_me: false,
+                    ts: 5,
+                    status: Status::None,
+                    raw: None,
+                    notice: Some("Messages are end-to-end encrypted"),
+                })
+                .map(|_| ())
+            })
+            .unwrap();
+        }
+        store(&db, "6@s.whatsapp.net", "A", 9, "hola");
+        assert_eq!(db.chats().unwrap().len(), 3);
+        assert_eq!(db.write(|b| b.drop_nameless_notices()).unwrap(), 2);
+        let ids: Vec<String> = db.chats().unwrap().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec!["6@s.whatsapp.net", "g@g.us"]);
+    }
+
+    #[test]
+    fn pages_go_backwards() {
+        let db = Db::memory().unwrap();
+        for i in 0..10 {
+            store(&db, "g@g.us", &format!("M{i}"), i, "x");
+        }
+        let last = db.messages("g@g.us", None, 4).unwrap();
+        assert_eq!(
+            last.iter().map(|m| m.ts).collect::<Vec<_>>(),
+            vec![6, 7, 8, 9]
+        );
+        let before = db.messages("g@g.us", Some(6), 4).unwrap();
+        assert_eq!(
+            before.iter().map(|m| m.ts).collect::<Vec<_>>(),
+            vec![2, 3, 4, 5]
+        );
+    }
+}

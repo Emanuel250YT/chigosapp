@@ -1,0 +1,177 @@
+//! Chigosapp: a native WhatsApp client written in Rust.
+//!
+//! The window opens on the chats stored by the last run while the protocol client connects on a
+//! background runtime, so the first frame already has content.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod convert;
+mod db;
+mod demo;
+mod markup;
+mod model;
+mod paths;
+mod session;
+mod theme;
+mod ui;
+
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use whatsapp_rust::prelude::*;
+
+use crate::app::App;
+use crate::db::Db;
+
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Release builds have no console: a panic would close the window without a trace.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        paths::debug_log(&format!("panic: {info}"));
+        default_hook(info);
+    }));
+    paths::install_logger();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("chigosapp-net")
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    if args.iter().any(|a| a == "--probe-qr") {
+        match runtime.block_on(probe_qr()) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                eprintln!("qr probe failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let demo = args.iter().any(|a| a == "--demo");
+    let demo_login = args.iter().any(|a| a == "--demo-login");
+    let screenshot = args
+        .iter()
+        .position(|a| a == "--screenshot")
+        .and_then(|i| args.get(i + 1))
+        .map(std::path::PathBuf::from);
+    let repaint: session::Repaint = Arc::new(OnceLock::new());
+
+    let (db, commands, events, session) = if demo || demo_login {
+        let db = Arc::new(Db::memory().expect("in-memory store"));
+        if demo {
+            demo::fill(&db);
+        }
+        let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+        let (_, events) = std::sync::mpsc::channel();
+        (db, commands, events, None)
+    } else {
+        let path = session::store_path();
+        let writer = match Db::open(&path) {
+            Ok(db) => Arc::new(db),
+            Err(error) => {
+                paths::debug_log(&format!("store: {error:#}"));
+                eprintln!("could not open {}: {error:#}", path.display());
+                std::process::exit(1);
+            }
+        };
+        // A second connection for the window: reads never wait behind a long history write.
+        let reader = Arc::new(Db::open(&path).expect("message store"));
+        let (commands, events, task) = session::start(runtime.handle(), writer, repaint.clone());
+        (reader, commands, events, Some(task))
+    };
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Chigosapp")
+            .with_app_id("chigosapp")
+            .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size([860.0, 540.0])
+            .with_icon(icon())
+            .with_active(screenshot.is_none() && !args.iter().any(|a| a == "--no-focus")),
+        centered: true,
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "Chigosapp",
+        options,
+        Box::new(move |cc| {
+            let _ = repaint.set(cc.egui_ctx.clone());
+            theme::install(&cc.egui_ctx);
+            egui_extras::install_image_loaders(&cc.egui_ctx);
+            let mut app = App::new(commands, events, db);
+            if demo {
+                let chat = args
+                    .iter()
+                    .position(|a| a == "--demo-chat")
+                    .and_then(|i| args.get(i + 1))
+                    .map(String::as_str);
+                demo::enter(&mut app, &cc.egui_ctx, chat);
+            } else if demo_login {
+                app.demo = true;
+                app.auth = app::Auth::LoggedOut;
+                app.qr = Some(demo::QR.to_owned());
+            }
+            app.screenshot = screenshot;
+            Ok(Box::new(app))
+        }),
+    );
+    // The window asked the session to stop (or dropped its sender); let it flush its keys.
+    if let Some(task) = session {
+        let _ =
+            runtime.block_on(async { tokio::time::timeout(Duration::from_secs(8), task).await });
+    }
+    runtime.shutdown_timeout(Duration::from_secs(2));
+    result
+}
+
+/// Opens a throwaway session and waits for WhatsApp's first pairing QR: proves the transport,
+/// the Noise handshake and the store work on this machine without linking anything.
+async fn probe_qr() -> anyhow::Result<()> {
+    let dir = std::env::temp_dir().join(format!("chigosapp-probe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let db = dir.join("probe.db");
+    let store = SqliteStore::open(db.to_string_lossy().as_ref()).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let tx = Arc::new(tx);
+    let bot = Bot::builder()
+        .with_backend(store)
+        .skip_history_sync()
+        .on_qr_code(move |code, _timeout| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(code);
+            }
+        })
+        .build()
+        .await?;
+    let handle = bot.spawn();
+    let result = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+    match result {
+        Ok(Some(code)) => {
+            println!("qr ok: {} chars", code.len());
+            Ok(())
+        }
+        _ => anyhow::bail!("no QR code within 30 s"),
+    }
+}
+
+/// The window and taskbar icon, decoded from the PNG built into the executable.
+pub fn icon() -> egui::IconData {
+    let png = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon.png"));
+    match image::load_from_memory(png) {
+        Ok(image) => {
+            let image = image.into_rgba8();
+            egui::IconData {
+                width: image.width(),
+                height: image.height(),
+                rgba: image.into_raw(),
+            }
+        }
+        Err(_) => egui::IconData::default(),
+    }
+}

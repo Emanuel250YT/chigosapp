@@ -1,0 +1,43 @@
+[package]
+name = "chigosapp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A native WhatsApp client for Windows, written in Rust: no Electron, no browser"
+license = "MIT"
+readme = "README.md"
+keywords = ["whatsapp", "client", "egui", "desktop", "native"]
+categories = ["gui"]
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+egui = { version = "0.38", default-features = false }
+egui_extras = { version = "0.38", default-features = false, features = ["file", "image"] }
+epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+log = "0.4"
+memmap2 = "0.9"
+qrcode = { version = "0.15", default-features = false }
+rfd = "0.18"
+# Same libsqlite3-sys (0.40) as whatsapp-rust's own session store: only one SQLite may be linked.
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+whatsapp-rust = "0.8"
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+
+# Signal crypto, SQLite and image decoding are slow unoptimized; keep dependencies fast in dev builds.
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,72 @@
+# Chigosapp
+
+A native WhatsApp client for Windows, written in Rust. No Electron, no browser engine: one small
+executable drawing its own window with [egui](https://github.com/emilk/egui), talking to WhatsApp
+through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust).
+
+![Chigosapp showing a chat (demo data)](docs/screenshot.png)
+
+> Unofficial client, not affiliated with WhatsApp or Meta. Using it may break Meta's terms of
+> service and could get the account suspended. Messages stay end-to-end encrypted: the Signal keys
+> live on this computer only.
+
+## What works
+
+- Linking as a companion device with a QR code or with a phone number and an 8-character code.
+- History sync: chats, names, unread counts, pins, mutes and archives arrive from the phone and are
+  kept in a local SQLite store, so the next launch opens on your chats before it connects.
+- Text with WhatsApp formatting (`*bold*`, `_italic_`, `~strike~`, ` ```mono``` `) and clickable links.
+- Replies (quotes), reactions, edits and deletions, in both directions.
+- Photos (downloaded automatically, viewer with "Save as"), videos, voice notes, audio, documents,
+  stickers, locations, contacts and polls.
+- Sending text, replies, reactions and files (photos are sent as photos, everything else as a document).
+  Drop files on the window to send them.
+- Delivery ticks, read receipts, "typing…", online and last seen.
+- Profile pictures, group subjects, saved contact names.
+
+## Run
+
+Needs Rust 1.95 or newer and the MSVC toolchain on Windows.
+
+```powershell
+cargo run --release
+```
+
+Data lives in `%LOCALAPPDATA%\Chigosapp`: `session.db` holds the linked-device keys, `messages.db`
+the chats, `media\` the downloads and `debug.log` the client's own log (states and errors, never
+message text).
+
+Logging out (the button next to "Chats") unlinks the device and deletes everything stored there.
+
+### Flags
+
+| Flag | What it does |
+| --- | --- |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice` opens another chat. |
+| `--demo-login` | The link screen with a fake QR code. |
+| `--screenshot <file.png>` | Saves the window after 3 s and exits. |
+| `--no-focus` | Opens the window without taking focus. |
+| `--probe-qr` | Opens a throwaway session and waits for WhatsApp's first QR code: checks the connection without linking anything. |
+
+## Layout
+
+| File | Role |
+| --- | --- |
+| `src/session.rs` | Runs the protocol client, stores what arrives, turns commands from the window into requests. |
+| `src/db.rs` | The message store (SQLite, WAL): chats, messages with their decrypted protocol bytes, reactions, names, LID-to-number aliases. |
+| `src/convert.rs` | Protocol messages into what the window draws. |
+| `src/app.rs` | State between frames and the event pump. |
+| `src/ui.rs`, `src/ui/chat.rs` | The link screen, the chat list and the chat. |
+| `src/markup.rs` | WhatsApp text formatting and links. |
+
+## Checks
+
+```powershell
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## License
+
+MIT for the code. The icon (`assets/icon.png`, `assets/chigosapp.ico`) is artwork by @you_tonnn
+and is not covered by the MIT license.

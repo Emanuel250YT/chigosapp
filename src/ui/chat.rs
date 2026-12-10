@@ -1,0 +1,1261 @@
+//! The open chat: header, message bubbles, composer and the picture viewer.
+
+use chrono::{Datelike, Local, TimeZone};
+use egui::text::{LayoutJob, TextWrapping};
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontId, Frame, Galley, Key, Margin, Modifiers, Rect,
+    RichText, Sense, Stroke, TextEdit, Ui, Vec2, pos2, vec2,
+};
+use std::sync::Arc;
+
+use crate::app::{App, Media, open_file};
+use crate::markup;
+use crate::model::{Body, Chat, ChatKind, Message, clock, phone_label, resolve_people};
+use crate::session::Activity;
+use crate::theme::{self, glyph};
+use crate::ui::{avatar, fill, icon_button, paint_text, ticks};
+
+const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+
+pub fn view(app: &mut App, ui: &mut Ui) {
+    let Some(chat_id) = app.open.clone() else {
+        empty_state(ui);
+        return;
+    };
+    let chat = app
+        .chats
+        .iter()
+        .find(|c| c.id == chat_id)
+        .cloned()
+        .unwrap_or_else(|| Chat::new(chat_id.clone()));
+    let title = app.chat_title(&chat);
+
+    egui::Panel::top("chat-header")
+        .exact_size(60.0)
+        .show_separator_line(false)
+        .frame(fill(theme::BAR))
+        .show(ui, |ui| header(app, ui, &chat, &title));
+    egui::Panel::bottom("composer")
+        .show_separator_line(false)
+        .frame(fill(theme::BAR).inner_margin(Margin {
+            left: 12,
+            right: 12,
+            top: 8,
+            bottom: 10,
+        }))
+        .show(ui, |ui| composer(app, ui, &chat_id));
+    egui::CentralPanel::no_frame()
+        .frame(fill(theme::CHAT))
+        .show(ui, |ui| messages(app, ui, &chat));
+
+    let dropped: Vec<std::path::PathBuf> = ui.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect()
+    });
+    if !dropped.is_empty() {
+        app.attach(dropped);
+    }
+    if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+        let area = ui.max_rect();
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("drop-overlay"),
+        ));
+        painter.rect_filled(area, 0.0, Color32::from_black_alpha(170));
+        painter.text(
+            area.center(),
+            Align2::CENTER_CENTER,
+            format!("Drop to send to {title}"),
+            theme::bold(20.0),
+            theme::BRIGHT,
+        );
+    }
+    viewer(app, &ui.ctx().clone());
+}
+
+fn empty_state(ui: &mut Ui) {
+    let rect = ui.max_rect();
+    ui.painter().rect_filled(rect, 0.0, theme::CHAT);
+    let c = rect.center();
+    ui.painter().text(
+        c - vec2(0.0, 40.0),
+        Align2::CENTER_CENTER,
+        "Chigosapp",
+        theme::bold(30.0),
+        theme::ACCENT,
+    );
+    ui.painter().text(
+        c,
+        Align2::CENTER_CENTER,
+        "Your WhatsApp, native on Windows. Pick a chat to start.",
+        FontId::proportional(15.0),
+        theme::MUTED,
+    );
+    ui.painter().text(
+        pos2(c.x, rect.bottom() - 36.0),
+        Align2::CENTER_CENTER,
+        "🔒 Your personal messages are end-to-end encrypted",
+        FontId::proportional(12.5),
+        theme::FAINT,
+    );
+}
+
+fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
+    let rect = ui.max_rect();
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, theme::LINE),
+    );
+    let y = rect.center().y;
+    avatar(
+        app,
+        ui,
+        Rect::from_center_size(pos2(rect.left() + 36.0, y), vec2(40.0, 40.0)),
+        &chat.id,
+        title,
+    );
+    let left = rect.left() + 68.0;
+    let subtitle = subtitle(app, chat, title);
+    match subtitle {
+        Some((text, color)) => {
+            paint_text(
+                ui,
+                pos2(left, y - 9.0),
+                title,
+                theme::bold(16.0),
+                theme::BRIGHT,
+                rect.width() - 120.0,
+            );
+            paint_text(
+                ui,
+                pos2(left, y + 11.0),
+                &text,
+                FontId::proportional(12.5),
+                color,
+                rect.width() - 120.0,
+            );
+        }
+        None => {
+            paint_text(
+                ui,
+                pos2(left, y),
+                title,
+                theme::bold(16.0),
+                theme::BRIGHT,
+                rect.width() - 120.0,
+            );
+        }
+    }
+}
+
+fn subtitle(app: &App, chat: &Chat, title: &str) -> Option<(String, Color32)> {
+    if let Some((who, activity, _)) = app.typing.get(&chat.id) {
+        let doing = if *activity == Activity::Recording {
+            "recording audio…"
+        } else {
+            "typing…"
+        };
+        let text = if chat.kind == ChatKind::Group {
+            format!("{} is {doing}", app.person_name(who))
+        } else {
+            doing.to_owned()
+        };
+        return Some((text, theme::ACCENT));
+    }
+    match chat.kind {
+        ChatKind::Group => Some(("Group".to_owned(), theme::MUTED)),
+        ChatKind::Channel => Some(("Channel".to_owned(), theme::MUTED)),
+        ChatKind::Broadcast => None,
+        ChatKind::Direct => match app.presence.get(&chat.id) {
+            Some((true, _)) => Some(("online".to_owned(), theme::ACCENT)),
+            Some((false, Some(seen))) if *seen > 0 => {
+                Some((format!("last seen {}", last_seen(*seen)), theme::MUTED))
+            }
+            _ => {
+                let phone = phone_label(&chat.id);
+                (phone != title && chat.id.ends_with("@s.whatsapp.net"))
+                    .then_some((phone, theme::MUTED))
+            }
+        },
+    }
+}
+
+fn last_seen(ts: i64) -> String {
+    let Some(time) = Local.timestamp_opt(ts, 0).single() else {
+        return String::new();
+    };
+    let days = (Local::now().date_naive() - time.date_naive()).num_days();
+    match days {
+        0 => format!("today at {}", time.format("%H:%M")),
+        1 => format!("yesterday at {}", time.format("%H:%M")),
+        _ => time.format("%d/%m/%Y at %H:%M").to_string(),
+    }
+}
+
+fn day_label(ts: i64) -> String {
+    let Some(time) = Local.timestamp_opt(ts, 0).single() else {
+        return String::new();
+    };
+    let today = Local::now().date_naive();
+    let days = (today - time.date_naive()).num_days();
+    match days {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        2..=6 => time.format("%A").to_string(),
+        _ if time.year() == today.year() => time.format("%B %-d").to_string(),
+        _ => time.format("%B %-d, %Y").to_string(),
+    }
+}
+
+fn day_of(ts: i64) -> Option<chrono::NaiveDate> {
+    Local.timestamp_opt(ts, 0).single().map(|t| t.date_naive())
+}
+
+fn messages(app: &mut App, ui: &mut Ui, chat: &Chat) {
+    let group = chat.kind == ChatKind::Group;
+    let scroll = egui::ScrollArea::vertical()
+        .id_salt(("messages", &chat.id))
+        .auto_shrink([false, false])
+        .stick_to_bottom(true);
+    let to_bottom = app.scroll_to_bottom > 0;
+    if to_bottom {
+        app.scroll_to_bottom -= 1;
+        ui.ctx().request_repaint();
+    }
+    scroll.show(ui, |ui| {
+        ui.add_space(10.0);
+        if app.has_older {
+            ui.vertical_centered(|ui| {
+                let button = egui::Button::new(
+                    RichText::new("Load older messages")
+                        .color(theme::MUTED)
+                        .size(13.0),
+                )
+                .fill(theme::BAR)
+                .corner_radius(14.0);
+                if ui.add(button).clicked() {
+                    app.load_older();
+                }
+            });
+            ui.add_space(6.0);
+        }
+        if app.messages.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("No messages here yet").color(theme::MUTED));
+            });
+        }
+        let mut previous: Option<(String, i64, bool)> = None;
+        for index in 0..app.messages.len() {
+            let message = app.messages[index].clone();
+            let day = day_of(message.ts);
+            if previous.as_ref().map(|(_, ts, _)| day_of(*ts)) != Some(day) {
+                day_pill(ui, &day_label(message.ts));
+                previous = None;
+            }
+            if let Body::Notice(text) = &message.body {
+                let text = resolve_people(text, |jid| app.person_name(jid));
+                notice_pill(ui, &text);
+                previous = None;
+                continue;
+            }
+            let first = match &previous {
+                Some((sender, ts, _)) => *sender != message.sender || message.ts - ts > 600,
+                None => true,
+            };
+            ui.add_space(if first { 6.0 } else { 1.0 });
+            bubble(app, ui, &message, group, first);
+            previous = Some((message.sender.clone(), message.ts, message.from_me));
+        }
+        ui.add_space(12.0);
+        if to_bottom {
+            ui.scroll_to_cursor(Some(Align::BOTTOM));
+        }
+    });
+}
+
+fn day_pill(ui: &mut Ui, text: &str) {
+    ui.add_space(10.0);
+    centered_pill(ui, text, 12.0);
+    ui.add_space(4.0);
+}
+
+fn notice_pill(ui: &mut Ui, text: &str) {
+    ui.add_space(4.0);
+    centered_pill(ui, text, 12.5);
+    ui.add_space(4.0);
+}
+
+/// A rounded label centered across the chat (dates, group events).
+fn centered_pill(ui: &mut Ui, text: &str, size: f32) {
+    let width = ui.available_width();
+    let mut job = LayoutJob::simple(
+        text.to_owned(),
+        FontId::proportional(size),
+        theme::MUTED,
+        (width - 80.0).min(520.0),
+    );
+    job.halign = Align::Center;
+    let galley = ui.painter().layout_job(job);
+    let (row, _) = ui.allocate_exact_size(vec2(width, galley.size().y + 8.0), Sense::hover());
+    let pill = Rect::from_center_size(row.center(), galley.size() + vec2(20.0, 8.0));
+    ui.painter().rect_filled(pill, 8.0, theme::BAR);
+    ui.painter()
+        .galley(pos2(row.center().x, pill.top() + 4.0), galley, theme::MUTED);
+}
+
+/// A file-like row inside a bubble (document, audio, location, contact).
+struct Row {
+    glyph: &'static str,
+    title: String,
+    detail: String,
+}
+
+fn single_line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(width.max(10.0));
+    ui.painter().layout_job(job)
+}
+
+fn fit(width: u32, height: u32, max_w: f32, max_h: f32) -> Vec2 {
+    if width == 0 || height == 0 {
+        return vec2(max_w.min(280.0), max_w.min(280.0) * 0.75);
+    }
+    let scale = (max_w / width as f32).min(max_h / height as f32);
+    vec2(
+        (width as f32 * scale).max(120.0),
+        (height as f32 * scale).max(90.0),
+    )
+}
+
+fn size_label(bytes: u64) -> String {
+    match bytes {
+        0 => String::new(),
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{:.0} KB", b as f64 / 1024.0),
+        b => format!("{:.1} MB", b as f64 / 1024.0 / 1024.0),
+    }
+}
+
+fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
+    let outgoing = m.from_me;
+    let available = ui.available_width();
+    let max_w = (available * 0.68).clamp(240.0, 580.0);
+    let pad = vec2(9.0, 6.0);
+    let inner_max = max_w - pad.x * 2.0;
+    let sticker = matches!(m.body, Body::Sticker { .. });
+
+    // ---- Measure ----
+    let name = (group && !outgoing && first).then(|| {
+        single_line(
+            ui,
+            &app.person_name(&m.sender),
+            theme::bold(13.0),
+            theme::name_color(&m.sender),
+            inner_max,
+        )
+    });
+    let quote = m.quote.as_ref().map(|q| {
+        let who = q
+            .sender
+            .as_deref()
+            .map(|s| app.person_name(s))
+            .unwrap_or_else(|| "Message".to_owned());
+        let color = q
+            .sender
+            .as_deref()
+            .map(theme::name_color)
+            .unwrap_or(theme::ACCENT);
+        (
+            single_line(ui, &who, theme::bold(12.5), color, inner_max - 20.0),
+            single_line(
+                ui,
+                &q.summary,
+                FontId::proportional(13.0),
+                theme::MUTED,
+                inner_max - 20.0,
+            ),
+            color,
+        )
+    });
+    let media: Option<Vec2> = match &m.body {
+        Body::Image { width, height, .. } => {
+            Some(fit(*width, *height, inner_max.min(330.0), 330.0))
+        }
+        Body::Video { thumb, .. } => {
+            let (w, h) = thumb
+                .as_deref()
+                .and_then(|t| image::load_from_memory(t).ok())
+                .map_or((16, 9), |i| (i.width(), i.height()));
+            Some(fit(w, h, inner_max.min(330.0), 300.0))
+        }
+        Body::Sticker { .. } => Some(vec2(150.0, 150.0)),
+        _ => None,
+    };
+    let row = match &m.body {
+        Body::Document { name, size, .. } => {
+            let kind = std::path::Path::new(name)
+                .extension()
+                .map(|e| e.to_string_lossy().to_uppercase())
+                .unwrap_or_default();
+            let detail = [size_label(*size), kind]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Some(Row {
+                glyph: glyph::DOCUMENT,
+                title: name.clone(),
+                detail,
+            })
+        }
+        Body::Audio { seconds, voice } => Some(Row {
+            glyph: if *voice { glyph::MIC } else { glyph::PLAY },
+            title: if *voice {
+                "Voice message".to_owned()
+            } else {
+                "Audio".to_owned()
+            },
+            detail: clock(*seconds),
+        }),
+        Body::Location {
+            name,
+            latitude,
+            longitude,
+        } => Some(Row {
+            glyph: glyph::LOCATION,
+            title: name.clone().unwrap_or_else(|| "Location".to_owned()),
+            detail: format!("{latitude:.5}, {longitude:.5}"),
+        }),
+        Body::Contact { name } => Some(Row {
+            glyph: glyph::PERSON,
+            title: name.clone(),
+            detail: "Contact card".to_owned(),
+        }),
+        _ => None,
+    };
+    let (text, text_color, italic) = match &m.body {
+        Body::Text(text) => (Some(text.clone()), theme::TEXT, false),
+        Body::Image { caption, .. }
+        | Body::Video { caption, .. }
+        | Body::Document { caption, .. } => (
+            caption.clone().filter(|c| !c.trim().is_empty()),
+            theme::TEXT,
+            false,
+        ),
+        Body::Deleted => (
+            Some("🚫 This message was deleted".to_owned()),
+            theme::MUTED,
+            true,
+        ),
+        Body::Unsupported(what) => (Some(what.clone()), theme::MUTED, true),
+        Body::Poll { question, options } => {
+            let mut text = format!("📊 *{question}*");
+            for option in options {
+                text.push_str(&format!("\n○ {option}"));
+            }
+            (Some(text), theme::TEXT, false)
+        }
+        _ => (None, theme::TEXT, false),
+    };
+    let rich = text.as_deref().map(|t| {
+        let mut rich = markup::layout(t, 14.5, text_color, inner_max);
+        if italic {
+            for section in &mut rich.job.sections {
+                section.format.italics = true;
+            }
+        }
+        rich
+    });
+    let text_galley = rich
+        .as_ref()
+        .map(|r| ui.painter().layout_job(r.job.clone()));
+    let time = Local
+        .timestamp_opt(m.ts, 0)
+        .single()
+        .map(|t| t.format("%H:%M").to_string())
+        .unwrap_or_default();
+    let footer_text = if m.edited {
+        format!("edited  {time}")
+    } else {
+        time
+    };
+    let footer = single_line(
+        ui,
+        &footer_text,
+        FontId::proportional(11.0),
+        theme::MUTED,
+        200.0,
+    );
+    let tick_w = if outgoing { 20.0 } else { 0.0 };
+    let footer_w = footer.size().x + tick_w;
+
+    let mut width: f32 = 0.0;
+    let mut height = pad.y;
+    if let Some(name) = &name {
+        width = width.max(name.size().x);
+        height += name.size().y + 2.0;
+    }
+    if let Some((who, summary, _)) = &quote {
+        width = width.max(who.size().x.max(summary.size().x) + 20.0);
+        height += 46.0 + 4.0;
+    }
+    if let Some(size) = media {
+        width = width.max(size.x);
+        height += size.y;
+        if text_galley.is_some() {
+            height += 6.0;
+        }
+    }
+    if row.is_some() {
+        width = width.max(inner_max.min(300.0));
+        height += 48.0;
+    }
+    let mut footer_inline = false;
+    if let Some(galley) = &text_galley {
+        width = width.max(galley.size().x);
+        height += galley.size().y;
+        let last_row = galley.rows.last().map(|r| r.rect().width()).unwrap_or(0.0);
+        if last_row + 12.0 + footer_w <= inner_max {
+            footer_inline = true;
+            width = width.max(last_row + 12.0 + footer_w);
+        }
+    }
+    let footer_on_media = text_galley.is_none() && media.is_some();
+    if !footer_inline && !footer_on_media {
+        width = width.max(footer_w);
+        height += footer.size().y + 1.0;
+    }
+    if footer_inline {
+        // The footer shares the last line; keep a hair of room under it.
+        height += 2.0;
+    }
+    height += pad.y;
+    width = width.max(60.0);
+    let bubble_size = vec2(width + pad.x * 2.0, height);
+
+    let has_reactions = !m.reactions.is_empty();
+    let reactions_h = if has_reactions { 20.0 } else { 0.0 };
+    let (row_rect, _) =
+        ui.allocate_exact_size(vec2(available, bubble_size.y + reactions_h), Sense::hover());
+    if !ui.is_rect_visible(row_rect) {
+        return;
+    }
+    let x = if outgoing {
+        row_rect.right() - 16.0 - bubble_size.x
+    } else {
+        row_rect.left() + 16.0
+    };
+    let rect = Rect::from_min_size(pos2(x, row_rect.top()), bubble_size);
+    let response = ui.interact(
+        rect,
+        egui::Id::unique(("bubble", &m.chat, &m.id)),
+        Sense::click(),
+    );
+
+    // ---- Paint ----
+    let corner = if first {
+        if outgoing {
+            CornerRadius {
+                nw: 8,
+                ne: 2,
+                sw: 8,
+                se: 8,
+            }
+        } else {
+            CornerRadius {
+                nw: 2,
+                ne: 8,
+                sw: 8,
+                se: 8,
+            }
+        }
+    } else {
+        CornerRadius::same(8)
+    };
+    if !sticker {
+        let fill = if outgoing {
+            theme::BUBBLE_OUT
+        } else {
+            theme::BUBBLE_IN
+        };
+        ui.painter().rect_filled(rect, corner, fill);
+    }
+    let left = rect.left() + pad.x;
+    let inner_w = rect.width() - pad.x * 2.0;
+    let mut y = rect.top() + pad.y;
+    if let Some(name) = name {
+        let h = name.size().y;
+        ui.painter().galley(pos2(left, y), name, theme::TEXT);
+        y += h + 2.0;
+    }
+    if let Some((who, summary, color)) = quote {
+        let q = Rect::from_min_size(pos2(left, y), vec2(inner_w, 46.0));
+        ui.painter().rect_filled(
+            q,
+            6.0,
+            if outgoing {
+                theme::QUOTE_OUT
+            } else {
+                theme::QUOTE_IN
+            },
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_size(q.min, vec2(4.0, q.height())),
+            CornerRadius {
+                nw: 6,
+                sw: 6,
+                ne: 0,
+                se: 0,
+            },
+            color,
+        );
+        ui.painter()
+            .galley(pos2(q.left() + 12.0, q.top() + 6.0), who, theme::TEXT);
+        ui.painter()
+            .galley(pos2(q.left() + 12.0, q.top() + 25.0), summary, theme::TEXT);
+        y += 46.0 + 4.0;
+    }
+    let mut media_rect = None;
+    if let Some(size) = media {
+        let r = Rect::from_min_size(
+            pos2(
+                if sticker {
+                    left
+                } else {
+                    rect.center().x - size.x / 2.0
+                },
+                y,
+            ),
+            size,
+        );
+        paint_media(app, ui, m, r, &response);
+        media_rect = Some(r);
+        y += size.y + if text_galley.is_some() { 6.0 } else { 0.0 };
+    }
+    if let Some(row) = &row {
+        let r = Rect::from_min_size(pos2(left, y), vec2(inner_w, 44.0));
+        paint_row(app, ui, m, row, r, outgoing);
+        y += 48.0;
+    }
+    if let (Some(galley), Some(rich)) = (text_galley, &rich) {
+        let origin = pos2(left, y);
+        let h = galley.size().y;
+        // Links: a click on one opens it.
+        if response.clicked()
+            && !rich.links.is_empty()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            let cursor = galley.cursor_from_pos(pointer - origin);
+            let byte = char_to_byte(&galley.job.text, cursor.index.0);
+            if let Some((_, url)) = rich.links.iter().find(|(range, _)| range.contains(&byte)) {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+        if response.hovered()
+            && !rich.links.is_empty()
+            && let Some(pointer) = response.hover_pos()
+        {
+            let cursor = galley.cursor_from_pos(pointer - origin);
+            let byte = char_to_byte(&galley.job.text, cursor.index.0);
+            if rich.links.iter().any(|(range, _)| range.contains(&byte)) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+        }
+        ui.painter().galley(origin, galley, theme::TEXT);
+        y += h;
+    }
+    let _ = y;
+    // Footer: time and ticks at the bottom right.
+    let footer_right = rect.right() - pad.x;
+    let footer_y = rect.bottom() - pad.y - footer.size().y / 2.0;
+    if footer_on_media && let Some(media) = media_rect {
+        let pill = Rect::from_min_max(
+            pos2(media.right() - footer_w - 14.0, media.bottom() - 22.0),
+            media.right_bottom() - vec2(4.0, 4.0),
+        );
+        ui.painter()
+            .rect_filled(pill, 9.0, Color32::from_black_alpha(140));
+        let cy = pill.center().y;
+        let mut right = pill.right() - 6.0;
+        if outgoing {
+            ticks(ui, right, cy, m.status, 13.0);
+            right -= tick_w;
+        }
+        ui.painter().galley(
+            pos2(right - footer.size().x, cy - footer.size().y / 2.0),
+            footer,
+            Color32::WHITE,
+        );
+    } else {
+        let mut right = footer_right;
+        if outgoing {
+            ticks(ui, right, footer_y, m.status, 13.0);
+            right -= tick_w;
+        }
+        ui.painter().galley(
+            pos2(right - footer.size().x, footer_y - footer.size().y / 2.0),
+            footer,
+            theme::MUTED,
+        );
+    }
+
+    if has_reactions {
+        reactions_pill(app, ui, m, rect, outgoing);
+    }
+
+    if response.clicked()
+        && let Some(r) = media_rect
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|p| r.contains(p))
+    {
+        match m.body {
+            Body::Image { .. } => app.viewer = Some((m.chat.clone(), m.id.clone())),
+            Body::Video { .. } => app.download(m),
+            _ => {}
+        }
+    }
+    if response.clicked() && row.is_some() {
+        match &m.body {
+            Body::Location {
+                latitude,
+                longitude,
+                ..
+            } => {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                    "https://www.google.com/maps?q={latitude},{longitude}"
+                )));
+            }
+            Body::Document { .. } | Body::Audio { .. } => app.download(m),
+            _ => {}
+        }
+    }
+    if response.hovered() && (row.is_some() || media_rect.is_some()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.context_menu(|ui| message_menu(app, ui, m));
+}
+
+fn char_to_byte(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map_or(text.len(), |(byte, _)| byte)
+}
+
+fn paint_media(app: &mut App, ui: &Ui, m: &Message, rect: Rect, response: &egui::Response) {
+    let key = (m.chat.clone(), m.id.clone());
+    let state = app.media.get(&key).cloned();
+    let auto = matches!(m.body, Body::Image { .. } | Body::Sticker { .. });
+    if auto && state.is_none() && !app.demo {
+        app.download(m);
+    }
+    let radius = CornerRadius::same(6);
+    let ready_preview = match &state {
+        Some(Media::Ready(path)) if auto => Some(crate::session::preview_path(path)),
+        _ => None,
+    };
+    if let Some(preview) = ready_preview.filter(|p| p.exists()) {
+        let uri = format!("file://{}", preview.display());
+        app.loaded_uris.insert(uri.clone());
+        if !matches!(m.body, Body::Sticker { .. }) {
+            ui.painter().rect_filled(rect, radius, theme::SELECTED);
+        }
+        egui::Image::from_uri(uri)
+            .corner_radius(radius)
+            .show_loading_spinner(false)
+            .paint_at(ui, rect);
+    } else {
+        let thumb = match &m.body {
+            Body::Image { thumb, .. } | Body::Video { thumb, .. } => thumb.clone(),
+            _ => None,
+        };
+        match thumb {
+            Some(bytes) => {
+                let uri = format!("bytes://thumb/{}/{}.jpg", m.chat, m.id);
+                app.loaded_uris.insert(uri.clone());
+                egui::Image::from_bytes(uri, egui::load::Bytes::Shared(bytes))
+                    .corner_radius(radius)
+                    .paint_at(ui, rect);
+            }
+            None if !matches!(m.body, Body::Sticker { .. }) => {
+                ui.painter().rect_filled(rect, radius, theme::SELECTED);
+            }
+            None => {}
+        }
+        match &state {
+            Some(Media::Downloading) if auto => {
+                ui.painter()
+                    .circle_filled(rect.center(), 20.0, Color32::from_black_alpha(140));
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "…",
+                    theme::bold(18.0),
+                    Color32::WHITE,
+                );
+            }
+            Some(Media::Failed(_)) if auto => {
+                ui.painter()
+                    .circle_filled(rect.center(), 20.0, Color32::from_black_alpha(140));
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    glyph::DOWNLOAD,
+                    theme::icon(16.0),
+                    Color32::WHITE,
+                );
+            }
+            _ => {}
+        }
+    }
+    if let Body::Video { seconds, gif, .. } = &m.body {
+        ui.painter()
+            .circle_filled(rect.center(), 24.0, Color32::from_black_alpha(150));
+        let glyph = if matches!(state, Some(Media::Downloading)) {
+            "…"
+        } else {
+            glyph::PLAY
+        };
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph,
+            theme::icon(18.0),
+            Color32::WHITE,
+        );
+        let label = if *gif {
+            "GIF".to_owned()
+        } else {
+            clock(*seconds)
+        };
+        let pill = Rect::from_min_size(
+            rect.left_bottom() + vec2(6.0, -24.0),
+            vec2(14.0 + 7.0 * label.len() as f32, 18.0),
+        );
+        ui.painter()
+            .rect_filled(pill, 9.0, Color32::from_black_alpha(140));
+        ui.painter().text(
+            pill.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+    }
+    let _ = response;
+}
+
+fn paint_row(app: &App, ui: &Ui, m: &Message, row: &Row, rect: Rect, outgoing: bool) {
+    ui.painter().rect_filled(
+        rect,
+        6.0,
+        if outgoing {
+            theme::QUOTE_OUT
+        } else {
+            theme::QUOTE_IN
+        },
+    );
+    let icon = Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(32.0, 32.0));
+    ui.painter()
+        .circle_filled(icon.center(), 16.0, theme::ACCENT.gamma_multiply(0.22));
+    let state = app.media.get(&(m.chat.clone(), m.id.clone()));
+    let glyph = match state {
+        Some(Media::Downloading) => "…",
+        _ => row.glyph,
+    };
+    ui.painter().text(
+        icon.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        theme::icon(15.0),
+        theme::ACCENT,
+    );
+    let left = rect.left() + 48.0;
+    let width = rect.right() - left - 8.0;
+    paint_text(
+        ui,
+        pos2(left, rect.center().y - 8.0),
+        &row.title,
+        FontId::proportional(14.0),
+        theme::BRIGHT,
+        width,
+    );
+    let detail = match state {
+        Some(Media::Downloading) => "Downloading…".to_owned(),
+        Some(Media::Failed(_)) => "Download failed, click to retry".to_owned(),
+        _ => row.detail.clone(),
+    };
+    paint_text(
+        ui,
+        pos2(left, rect.center().y + 10.0),
+        &detail,
+        FontId::proportional(12.0),
+        theme::MUTED,
+        width,
+    );
+}
+
+fn reactions_pill(app: &App, ui: &Ui, m: &Message, bubble: Rect, outgoing: bool) {
+    let mut emojis: Vec<&str> = Vec::new();
+    for reaction in &m.reactions {
+        if !emojis.contains(&reaction.emoji.as_str()) {
+            emojis.push(&reaction.emoji);
+        }
+    }
+    emojis.truncate(3);
+    let mut text = emojis.concat();
+    if m.reactions.len() > 1 {
+        text.push_str(&format!(" {}", m.reactions.len()));
+    }
+    let galley = single_line(ui, &text, FontId::proportional(13.0), theme::TEXT, 200.0);
+    let size = galley.size() + vec2(14.0, 6.0);
+    let x = if outgoing {
+        bubble.right() - size.x - 10.0
+    } else {
+        bubble.left() + 10.0
+    };
+    let pill = Rect::from_min_size(pos2(x, bubble.bottom() - 4.0), size);
+    ui.painter().rect(
+        pill,
+        11.0,
+        theme::BAR,
+        Stroke::new(2.0, theme::CHAT),
+        egui::StrokeKind::Outside,
+    );
+    ui.painter()
+        .galley(pill.min + vec2(7.0, 3.0), galley, theme::TEXT);
+    let hover = ui.interact(
+        pill,
+        egui::Id::unique(("reactions", &m.chat, &m.id)),
+        Sense::hover(),
+    );
+    hover.on_hover_ui(|ui| {
+        for reaction in &m.reactions {
+            ui.label(format!(
+                "{} {}",
+                reaction.emoji,
+                app.person_name(&reaction.sender)
+            ));
+        }
+    });
+}
+
+fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
+    if !matches!(m.body, Body::Deleted) {
+        ui.horizontal(|ui| {
+            let mine = m
+                .reactions
+                .iter()
+                .find(|r| app.is_me(&r.sender))
+                .map(|r| r.emoji.clone());
+            for emoji in QUICK_REACTIONS {
+                let selected = mine.as_deref() == Some(emoji);
+                let button = egui::Button::new(RichText::new(emoji).size(18.0))
+                    .selected(selected)
+                    .frame(selected);
+                if ui.add(button).clicked() {
+                    let emoji = if selected {
+                        String::new()
+                    } else {
+                        emoji.to_owned()
+                    };
+                    app.send(crate::session::Command::React {
+                        chat: m.chat.clone(),
+                        target: m.id.clone(),
+                        emoji,
+                    });
+                    ui.close();
+                }
+            }
+        });
+        ui.separator();
+        if ui.button(format!("{}  Reply", glyph::REPLY)).clicked() {
+            app.reply_to = Some(m.clone());
+            app.focus_composer = true;
+            ui.close();
+        }
+    }
+    let text = match &m.body {
+        Body::Text(text) => Some(text.clone()),
+        Body::Image { caption, .. }
+        | Body::Video { caption, .. }
+        | Body::Document { caption, .. } => caption.clone(),
+        _ => None,
+    };
+    if let Some(text) = text.filter(|t| !t.is_empty())
+        && ui.button("Copy text").clicked()
+    {
+        ui.ctx().copy_text(text);
+        ui.close();
+    }
+    if m.body.has_media() {
+        let key = (m.chat.clone(), m.id.clone());
+        if let Some(Media::Ready(path)) = app.media.get(&key).cloned() {
+            if ui.button("Open").clicked() {
+                open_file(&path);
+                ui.close();
+            }
+            if ui.button("Save as…").clicked() {
+                save_as(&path);
+                ui.close();
+            }
+        } else if ui.button("Download").clicked() {
+            app.download(m);
+            ui.close();
+        }
+    }
+    ui.separator();
+    let when = Local
+        .timestamp_opt(m.ts, 0)
+        .single()
+        .map(|t| t.format("%d/%m/%Y %H:%M").to_string())
+        .unwrap_or_default();
+    ui.label(RichText::new(when).size(11.5).color(theme::FAINT));
+}
+
+fn save_as(path: &std::path::Path) {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(target) = rfd::FileDialog::new().set_file_name(name).save_file() {
+        let _ = std::fs::copy(path, target);
+    }
+}
+
+fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
+    if let Some(reply) = app.reply_to.clone() {
+        let mut close = false;
+        Frame::new()
+            .fill(theme::INPUT)
+            .corner_radius(8.0)
+            .inner_margin(Margin {
+                left: 12,
+                right: 8,
+                top: 6,
+                bottom: 6,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        let who = app.person_name(&reply.sender);
+                        ui.label(
+                            RichText::new(format!("Replying to {who}"))
+                                .font(theme::bold(12.5))
+                                .color(theme::name_color(&reply.sender)),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(reply.body.summary())
+                                    .size(13.0)
+                                    .color(theme::MUTED),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, glyph::CLOSE, "Cancel reply", 28.0).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if close || ui.input(|i| i.key_pressed(Key::Escape)) {
+            app.reply_to = None;
+        }
+        ui.add_space(6.0);
+    }
+    let id = egui::Id::unique(("composer", chat_id));
+    let mut send = false;
+    if ui.memory(|m| m.has_focus(id))
+        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+    {
+        send = true;
+    }
+    let mut draft = app.drafts.remove(chat_id).unwrap_or_default();
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        if icon_button(ui, glyph::ATTACH, "Send files", 38.0).clicked()
+            && let Some(files) = rfd::FileDialog::new().set_title("Send files").pick_files()
+        {
+            app.drafts
+                .insert(chat_id.to_owned(), std::mem::take(&mut draft));
+            app.attach(files);
+        }
+        let send_room = 46.0;
+        Frame::new()
+            .fill(theme::INPUT)
+            .corner_radius(20.0)
+            .inner_margin(Margin::symmetric(14, 9))
+            .show(ui, |ui| {
+                let width = ui.available_width() - send_room - 28.0;
+                egui::ScrollArea::vertical()
+                    .max_height(140.0)
+                    .min_scrolled_height(0.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        let response = ui.add(
+                            TextEdit::multiline(&mut draft)
+                                .id(id)
+                                .hint_text("Type a message")
+                                .desired_rows(1)
+                                .desired_width(width)
+                                .frame(Frame::NONE)
+                                .font(FontId::proportional(15.0)),
+                        );
+                        changed = response.changed();
+                        if app.focus_composer {
+                            response.request_focus();
+                            app.focus_composer = false;
+                        }
+                    });
+            });
+        let (rect, response) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
+        let active = !draft.trim().is_empty();
+        ui.painter().circle_filled(
+            rect.center(),
+            20.0,
+            if active { theme::ACCENT } else { theme::INPUT },
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            glyph::SEND,
+            theme::icon(16.0),
+            if active { theme::CHAT } else { theme::MUTED },
+        );
+        if response.clicked() {
+            send = true;
+        }
+    });
+    if !draft.is_empty() {
+        app.drafts.insert(chat_id.to_owned(), draft);
+    }
+    if changed {
+        app.typed();
+    }
+    if send {
+        app.send_draft();
+        app.focus_composer = true;
+    }
+}
+
+fn viewer(app: &mut App, ctx: &egui::Context) {
+    let Some((chat, id)) = app.viewer.clone() else {
+        return;
+    };
+    let Some(message) = app
+        .messages
+        .iter()
+        .find(|m| m.chat == chat && m.id == id)
+        .cloned()
+    else {
+        app.viewer = None;
+        return;
+    };
+    let state = app.media.get(&(chat.clone(), id.clone())).cloned();
+    if state.is_none() {
+        app.download(&message);
+    }
+    let screen = ctx.content_rect();
+    let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+    egui::Area::new(egui::Id::unique("viewer"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let background = ui.allocate_rect(screen, Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(225));
+            let bar = Rect::from_min_size(screen.min, vec2(screen.width(), 56.0));
+            let who = app.person_name(&message.sender);
+            paint_text(
+                ui,
+                pos2(bar.left() + 20.0, bar.center().y),
+                &who,
+                theme::bold(15.0),
+                theme::BRIGHT,
+                400.0,
+            );
+            let area = Rect::from_min_max(
+                pos2(screen.left() + 40.0, bar.bottom() + 10.0),
+                screen.max - vec2(40.0, 30.0),
+            );
+            let image = match &state {
+                Some(Media::Ready(path)) => {
+                    let uri = format!("file://{}", path.display());
+                    app.loaded_uris.insert(uri.clone());
+                    Some(egui::Image::from_uri(uri))
+                }
+                _ => match &message.body {
+                    Body::Image {
+                        thumb: Some(bytes), ..
+                    } => {
+                        let uri = format!("bytes://thumb/{}/{}.jpg", message.chat, message.id);
+                        Some(egui::Image::from_bytes(
+                            uri,
+                            egui::load::Bytes::Shared(bytes.clone()),
+                        ))
+                    }
+                    _ => None,
+                },
+            };
+            let (w, h) = match &message.body {
+                Body::Image { width, height, .. } if *width > 0 && *height > 0 => {
+                    (*width as f32, *height as f32)
+                }
+                _ => (area.width(), area.height()),
+            };
+            let scale = (area.width() / w)
+                .min(area.height() / h)
+                .min(1.0f32.max(if w < 400.0 { 2.0 } else { 1.0 }));
+            let size = vec2(w * scale, h * scale);
+            let picture = Rect::from_center_size(area.center(), size);
+            if let Some(image) = image {
+                image.paint_at(ui, picture);
+            }
+            if matches!(state, Some(Media::Downloading) | None) {
+                ui.painter().text(
+                    picture.center(),
+                    Align2::CENTER_CENTER,
+                    "Downloading…",
+                    theme::bold(16.0),
+                    Color32::WHITE,
+                );
+            }
+            let mut x = bar.right() - 28.0;
+            let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(
+                Rect::from_center_size(pos2(x, bar.center().y), vec2(36.0, 36.0)),
+            ));
+            if icon_button(&mut buttons, glyph::CLOSE, "Close", 36.0).clicked() {
+                close = true;
+            }
+            if let Some(Media::Ready(path)) = &state {
+                x -= 44.0;
+                let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(
+                    Rect::from_center_size(pos2(x, bar.center().y), vec2(36.0, 36.0)),
+                ));
+                if icon_button(&mut buttons, glyph::DOWNLOAD, "Save as…", 36.0).clicked() {
+                    save_as(path);
+                }
+            }
+            if background.clicked()
+                && !picture.contains(background.interact_pointer_pos().unwrap_or_default())
+            {
+                close = true;
+            }
+        });
+    if close {
+        app.viewer = None;
+        // The full picture can be tens of megabytes on the graphics card: let it go now.
+        if let Some(Media::Ready(path)) = &state {
+            ctx.forget_image(&format!("file://{}", path.display()));
+        }
+    }
+}

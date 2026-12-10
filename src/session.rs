@@ -948,7 +948,12 @@ impl Ingest {
         let status = match client.send(request).await {
             Ok(_) => Status::Sent,
             Err(error) => {
-                paths::debug_log(&format!("send failed: {error}"));
+                let kind = if jid.server == whatsapp_rust::Server::Group {
+                    "group"
+                } else {
+                    "direct"
+                };
+                paths::debug_log(&format!("send failed ({kind}): {error:?}"));
                 Status::Failed
             }
         };

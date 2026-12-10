@@ -344,8 +344,11 @@ fn size_label(bytes: u64) -> String {
 
 fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
     let outgoing = m.from_me;
+    // In groups each run of someone's messages carries their picture beside the first bubble;
+    // the rest of the run keeps the same indent.
+    let gutter = if group && !outgoing { 38.0 } else { 0.0 };
     let available = ui.available_width();
-    let max_w = (available * 0.68).clamp(240.0, 580.0);
+    let max_w = ((available - gutter) * 0.68).clamp(240.0, 580.0);
     let pad = vec2(9.0, 6.0);
     let inner_max = max_w - pad.x * 2.0;
     let sticker = matches!(m.body, Body::Sticker { .. });
@@ -549,9 +552,23 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
     let x = if outgoing {
         row_rect.right() - 16.0 - bubble_size.x
     } else {
-        row_rect.left() + 16.0
+        row_rect.left() + 16.0 + gutter
     };
     let rect = Rect::from_min_size(pos2(x, row_rect.top()), bubble_size);
+    if gutter > 0.0 && first {
+        let jid = app
+            .names
+            .aliases
+            .get(&m.sender)
+            .cloned()
+            .unwrap_or_else(|| m.sender.clone());
+        let title = app.person_name(&m.sender);
+        let picture = Rect::from_min_size(
+            pos2(row_rect.left() + 14.0, row_rect.top()),
+            vec2(30.0, 30.0),
+        );
+        avatar(app, ui, picture, &jid, &title);
+    }
     let response = ui.interact(
         rect,
         egui::Id::unique(("bubble", &m.chat, &m.id)),

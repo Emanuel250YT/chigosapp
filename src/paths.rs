@@ -45,12 +45,26 @@ pub fn debug_log(line: &str) {
     }
 }
 
+/// Library parts whose debug lines are kept too: sending, device lists and prekeys, where a
+/// failed group send is decided. The library writes numbers there only as hashes.
+const SEND_TARGETS: &[&str] = &[
+    "whatsapp_rust::send",
+    "whatsapp_rust::usync",
+    "whatsapp_rust::client::device_registry",
+    "whatsapp_rust::prekeys",
+    "whatsapp_rust::features::groups",
+];
+
 /// Sends the protocol library's warnings and errors to `debug.log`.
 pub struct FileLogger;
 
 impl log::Log for FileLogger {
     fn enabled(&self, metadata: &log::Metadata) -> bool {
         metadata.level() <= log::Level::Warn
+            || (metadata.level() <= log::Level::Debug
+                && SEND_TARGETS
+                    .iter()
+                    .any(|t| metadata.target().starts_with(t)))
     }
 
     fn log(&self, record: &log::Record) {
@@ -70,6 +84,6 @@ impl log::Log for FileLogger {
 pub fn install_logger() {
     static LOGGER: FileLogger = FileLogger;
     if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(log::LevelFilter::Warn);
+        log::set_max_level(log::LevelFilter::Debug);
     }
 }

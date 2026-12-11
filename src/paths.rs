@@ -7,7 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `%LOCALAPPDATA%\Chigosapp`: the linked-device session, the message store and settings.
+/// Tests get a folder of their own: they never write to a real session's log or files.
 pub fn data_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join("chigosapp-test");
+    }
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);

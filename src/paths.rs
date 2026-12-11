@@ -1,7 +1,7 @@
 //! Where Chigosapp keeps its files, and the debug log.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,6 +11,20 @@ pub fn data_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("Chigosapp")
+}
+
+/// A `file://` URI that egui's file loader reads back as `path`. On Windows it must be
+/// `file:///C:/dir/name.png`: after `file://` anything not starting with `/` is taken for a
+/// network share, so `file://C:\dir\name.png` never loads.
+pub fn file_uri(path: &Path) -> String {
+    let text = path.display().to_string();
+    #[cfg(windows)]
+    let text = text.replace('\\', "/");
+    if text.starts_with('/') {
+        format!("file://{text}")
+    } else {
+        format!("file:///{text}")
+    }
 }
 
 pub fn now_secs() -> i64 {
@@ -125,10 +139,25 @@ pub fn install_logger() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_make_loadable_file_uris() {
+        let uri = file_uri(Path::new(r"C:\Users\a b\media\x.preview.png"));
+        assert_eq!(uri, "file:///C:/Users/a b/media/x.preview.png");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_paths_make_file_uris() {
+        assert_eq!(file_uri(Path::new("/home/a/x.png")), "file:///home/a/x.png");
+    }
+
     #[test]
     fn long_numbers_are_masked() {
         assert_eq!(
-            super::redact("send to 5491100000000@s.whatsapp.net failed: code=400, 4812 messages"),
+            redact("send to 5491100000000@s.whatsapp.net failed: code=400, 4812 messages"),
             "send to <n>@s.whatsapp.net failed: code=400, 4812 messages"
         );
     }

@@ -69,7 +69,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         painter.text(
             area.center(),
             Align2::CENTER_CENTER,
-            format!("Drop to send to {title}"),
+            format!("Drop to attach to {title}"),
             theme::bold(20.0),
             theme::BRIGHT,
         );
@@ -779,7 +779,7 @@ fn paint_media(app: &mut App, ui: &Ui, m: &Message, rect: Rect, response: &egui:
         _ => None,
     };
     if let Some(preview) = ready_preview.filter(|p| p.exists()) {
-        let uri = format!("file://{}", preview.display());
+        let uri = crate::paths::file_uri(&preview);
         app.loaded_uris.insert(uri.clone());
         if !matches!(m.body, Body::Sticker { .. }) {
             ui.painter().rect_filled(rect, radius, theme::SELECTED);
@@ -1048,6 +1048,8 @@ fn save_as(path: &std::path::Path) {
 }
 
 fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
+    // Escape closes the reply first, and only then the pending files.
+    let replying = app.reply_to.is_some();
     if let Some(reply) = app.reply_to.clone() {
         let mut close = false;
         Frame::new()
@@ -1090,6 +1092,7 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
         }
         ui.add_space(6.0);
     }
+    attachments(app, ui, chat_id, replying);
     let id = egui::Id::unique(("composer", chat_id));
     let mut send = false;
     if ui.memory(|m| m.has_focus(id))
@@ -1098,6 +1101,7 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
         send = true;
     }
     let mut draft = app.drafts.remove(chat_id).unwrap_or_default();
+    let has_files = app.pending.contains_key(chat_id);
     let mut changed = false;
     ui.horizontal(|ui| {
         if icon_button(ui, glyph::ATTACH, "Send files", 38.0).clicked()
@@ -1122,7 +1126,11 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
                         let response = ui.add(
                             TextEdit::multiline(&mut draft)
                                 .id(id)
-                                .hint_text("Type a message")
+                                .hint_text(if has_files {
+                                    "Add a caption"
+                                } else {
+                                    "Type a message"
+                                })
                                 .desired_rows(1)
                                 .desired_width(width)
                                 .frame(Frame::NONE)
@@ -1136,7 +1144,7 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
                     });
             });
         let (rect, response) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
-        let active = !draft.trim().is_empty();
+        let active = has_files || !draft.trim().is_empty();
         ui.painter().circle_filled(
             rect.center(),
             20.0,
@@ -1163,6 +1171,138 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
         app.send_draft();
         app.focus_composer = true;
     }
+}
+
+const PICTURES: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp"];
+/// Bigger pictures show as a file tile: decoding them only for a preview costs too much memory.
+const PREVIEW_MAX_BYTES: u64 = 25 * 1024 * 1024;
+
+/// The files waiting to be sent: a tile each (picture or file name) with a remove button.
+fn attachments(app: &mut App, ui: &mut Ui, chat_id: &str, replying: bool) {
+    let Some(files) = app.pending.get(chat_id).cloned() else {
+        return;
+    };
+    let mut remove = None;
+    let mut clear = false;
+    ui.horizontal(|ui| {
+        let count = files.len();
+        ui.label(
+            RichText::new(if count == 1 {
+                "1 file to send".to_owned()
+            } else {
+                format!("{count} files to send")
+            })
+            .size(13.0)
+            .color(theme::MUTED),
+        );
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            if icon_button(ui, glyph::CLOSE, "Remove all", 24.0).clicked() {
+                clear = true;
+            }
+        });
+    });
+    egui::ScrollArea::horizontal()
+        .id_salt(("pending", chat_id))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (index, path) in files.iter().enumerate() {
+                    if attachment_tile(app, ui, path).clicked() {
+                        remove = Some(index);
+                    }
+                }
+            });
+        });
+    ui.add_space(6.0);
+    if clear || (!replying && ui.input(|i| i.key_pressed(Key::Escape))) {
+        app.pending.remove(chat_id);
+    } else if let Some(index) = remove {
+        app.unattach(chat_id, index);
+    }
+}
+
+/// One pending file; the response is its remove button.
+fn attachment_tile(app: &mut App, ui: &mut Ui, path: &std::path::Path) -> egui::Response {
+    let side = 84.0;
+    let (rect, tile) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+    let radius = CornerRadius::same(8);
+    ui.painter().rect_filled(rect, radius, theme::INPUT);
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= PREVIEW_MAX_BYTES);
+    let mut drawn = false;
+    if PICTURES.contains(&extension.as_str()) && small {
+        let uri = crate::paths::file_uri(path);
+        app.loaded_uris.insert(uri.clone());
+        let image = egui::Image::from_uri(uri)
+            .corner_radius(radius)
+            .show_loading_spinner(false);
+        // Cover the square tile: crop the longer side.
+        if let Ok(poll) = image.load_for_size(ui.ctx(), rect.size())
+            && let Some(size) = poll.size()
+            && size.x > 0.0
+            && size.y > 0.0
+        {
+            let (w, h) = if size.x > size.y {
+                (size.y / size.x, 1.0)
+            } else {
+                (1.0, size.x / size.y)
+            };
+            let uv = Rect::from_center_size(egui::pos2(0.5, 0.5), vec2(w, h));
+            image.uv(uv).paint_at(ui, rect);
+            drawn = true;
+        }
+    }
+    if !drawn {
+        ui.painter().text(
+            rect.center() - vec2(0.0, 12.0),
+            Align2::CENTER_CENTER,
+            glyph::DOCUMENT,
+            theme::icon(24.0),
+            theme::MUTED,
+        );
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let galley =
+            ui.painter()
+                .layout(name, FontId::proportional(11.0), theme::TEXT, side - 10.0);
+        let at = egui::pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y + 6.0,
+        );
+        ui.painter()
+            .with_clip_rect(rect.shrink(4.0))
+            .galley(at, galley, theme::TEXT);
+    }
+    tile.on_hover_text(path.display().to_string());
+    // A bare X in the corner, with a soft shadow so it reads over a picture.
+    let x = Rect::from_center_size(rect.right_top() + vec2(-13.0, 13.0), vec2(22.0, 22.0));
+    let response = ui
+        .interact(x, ui.scope_id().with(("unattach", path)), Sense::click())
+        .on_hover_text("Remove");
+    let color = if response.hovered() {
+        theme::BRIGHT
+    } else {
+        Color32::WHITE
+    };
+    ui.painter().text(
+        x.center() + vec2(1.0, 1.0),
+        Align2::CENTER_CENTER,
+        glyph::CLOSE,
+        theme::icon(12.0),
+        Color32::from_black_alpha(200),
+    );
+    ui.painter().text(
+        x.center(),
+        Align2::CENTER_CENTER,
+        glyph::CLOSE,
+        theme::icon(12.0),
+        color,
+    );
+    response
 }
 
 fn viewer(app: &mut App, ctx: &egui::Context) {
@@ -1207,7 +1347,7 @@ fn viewer(app: &mut App, ctx: &egui::Context) {
             );
             let image = match &state {
                 Some(Media::Ready(path)) => {
-                    let uri = format!("file://{}", path.display());
+                    let uri = crate::paths::file_uri(path);
                     app.loaded_uris.insert(uri.clone());
                     Some(egui::Image::from_uri(uri))
                 }
@@ -1273,7 +1413,7 @@ fn viewer(app: &mut App, ctx: &egui::Context) {
         app.viewer = None;
         // The full picture can be tens of megabytes on the graphics card: let it go now.
         if let Some(Media::Ready(path)) = &state {
-            ctx.forget_image(&format!("file://{}", path.display()));
+            ctx.forget_image(&crate::paths::file_uri(path));
         }
     }
 }

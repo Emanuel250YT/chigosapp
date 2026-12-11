@@ -42,7 +42,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice` opens another chat. |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|attach` opens another chat (`attach`: files waiting to be sent). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
 | `--no-focus` | Opens the window without taking focus. |

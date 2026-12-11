@@ -36,6 +36,8 @@ pub enum Command {
         chat: ChatId,
         path: PathBuf,
         caption: String,
+        /// The message this file answers.
+        quote: Option<String>,
     },
     React {
         chat: ChatId,
@@ -778,8 +780,12 @@ impl Ingest {
                 chat,
                 path,
                 caption,
+                quote,
             } => {
-                let message = self.upload(client, &path, caption).await?;
+                let mut message = self.upload(client, &path, caption).await?;
+                if let Some(quote) = quote {
+                    message = self.quoting(&chat, &quote, message)?;
+                }
                 self.send(client, &chat, message).await
             }
             Command::React {
@@ -905,19 +911,21 @@ impl Ingest {
         }
     }
 
-    /// Wraps text as a reply to a stored message.
+    /// Makes a message (text or a file) a reply to a stored message.
     fn quoting(&self, chat: &str, quoted: &str, message: wa::Message) -> Result<wa::Message> {
         let (Some(stored), Some(raw)) =
             (self.db.message(chat, quoted)?, self.db.raw(chat, quoted)?)
         else {
             return Ok(message);
         };
-        let text = message.text_content().unwrap_or_default().to_owned();
         let mut context = wa::ContextInfo::default();
         context.stanza_id = Some(stored.id.clone());
         context.participant = Some(stored.sender.clone());
         context.quoted_message = MessageField::from_box(raw.prepare_for_quote());
-        Ok(wa::Message::text_with_context(text, context))
+        // Text, photo, video or document: the quote goes on whichever the message carries.
+        let mut message = message;
+        message.set_context_info(context);
+        Ok(message)
     }
 
     /// Sends and stores a message, showing it as pending until the server takes it.

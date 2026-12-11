@@ -3,9 +3,9 @@
 use whatsapp_rust::prelude::{MessageBuilderExt, MessageField};
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::app::{App, Auth, Connection};
+use crate::app::{App, Auth, Connection, Media};
 use crate::db::{ChatMeta, Db, Stored};
-use crate::model::Status;
+use crate::model::{Body, Status};
 use crate::paths;
 use crate::session::Activity;
 
@@ -374,6 +374,9 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         _ => ANA,
     };
     app.open_chat(ctx, open.to_owned());
+    if chat == Some("attach") {
+        attach(app);
+    }
     app.presence.insert(ANA.to_owned(), (true, None));
     app.typing.insert(
         LEO.to_owned(),
@@ -383,4 +386,38 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             std::time::Instant::now() + std::time::Duration::from_secs(3600),
         ),
     );
+}
+
+/// `--demo-chat attach`: files waiting above the composer, and Ana's photo as if downloaded, so
+/// it is drawn from disk through the same file URI as a real download.
+fn attach(app: &mut App) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join("chigosapp-demo");
+    let photo = dir.join("balcony.jpg");
+    let copied = std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::copy(root.join("docs/screenshot.png"), &photo))
+        .and_then(|_| {
+            std::fs::copy(
+                root.join("docs/screenshot.png"),
+                crate::session::preview_path(&photo),
+            )
+        });
+    if copied.is_ok()
+        && let Some(message) = app
+            .messages
+            .iter()
+            .find(|m| matches!(m.body, Body::Image { .. }))
+    {
+        let key = (message.chat.clone(), message.id.clone());
+        app.media.insert(key, Media::Ready(photo));
+    }
+    app.pending.insert(
+        ANA.to_owned(),
+        vec![
+            root.join("assets/icon.png"),
+            root.join("docs/screenshot.png"),
+            root.join("README.md"),
+        ],
+    );
+    app.drafts.insert(ANA.to_owned(), "Mirá estas".to_owned());
 }

@@ -56,6 +56,9 @@ pub enum Media {
 /// How many messages a chat page holds.
 pub const PAGE: usize = 60;
 
+/// WhatsApp sends at most 30 files at once.
+pub const MAX_ATTACHMENTS: usize = 30;
+
 pub struct App {
     pub started: Instant,
     pub commands: UnboundedSender<Command>,
@@ -82,6 +85,8 @@ pub struct App {
     /// Older messages may exist before `messages[0]`.
     pub has_older: bool,
     pub drafts: HashMap<ChatId, String>,
+    /// Files waiting above the composer, per chat.
+    pub pending: HashMap<ChatId, Vec<PathBuf>>,
     pub reply_to: Option<Message>,
     pub search: String,
     pub filter: Filter,
@@ -131,6 +136,7 @@ impl App {
             messages: Vec::new(),
             has_older: false,
             drafts: HashMap::new(),
+            pending: HashMap::new(),
             reply_to: None,
             search: String::new(),
             filter: Filter::All,
@@ -675,36 +681,58 @@ impl App {
         let Some(chat) = self.open.clone() else {
             return;
         };
+        let files = self.pending.remove(&chat).unwrap_or_default();
         let text = self.drafts.remove(&chat).unwrap_or_default();
         let text = text.trim().to_owned();
-        if text.is_empty() {
+        if text.is_empty() && files.is_empty() {
             return;
         }
         let quote = self.reply_to.take().map(|m| m.id);
         self.last_typing_sent = None;
         self.scroll_to_bottom = 3;
-        self.send(Command::SendText { chat, text, quote });
+        if files.is_empty() {
+            self.send(Command::SendText { chat, text, quote });
+            return;
+        }
+        // The text becomes the first file's caption, and the reply quotes that file.
+        for (index, path) in files.into_iter().enumerate() {
+            let first = index == 0;
+            self.send(Command::SendFile {
+                chat: chat.clone(),
+                path,
+                caption: if first { text.clone() } else { String::new() },
+                quote: if first { quote.clone() } else { None },
+            });
+        }
     }
 
+    /// Adds files to the open chat's pending attachments: they wait above the composer, with
+    /// the draft as caption, until the person sends them.
     pub fn attach(&mut self, paths: Vec<PathBuf>) {
         let Some(chat) = self.open.clone() else {
             return;
         };
-        let caption = self.drafts.remove(&chat).unwrap_or_default();
-        for (index, path) in paths.into_iter().enumerate() {
-            // The draft becomes the first file's caption.
-            let caption = if index == 0 {
-                caption.clone()
-            } else {
-                String::new()
-            };
-            self.send(Command::SendFile {
-                chat: chat.clone(),
-                path,
-                caption,
-            });
+        let pending = self.pending.entry(chat).or_default();
+        for path in paths {
+            if pending.len() >= MAX_ATTACHMENTS {
+                break;
+            }
+            if path.is_file() && !pending.contains(&path) {
+                pending.push(path);
+            }
         }
-        self.scroll_to_bottom = 3;
+        self.focus_composer = true;
+    }
+
+    pub fn unattach(&mut self, chat: &str, index: usize) {
+        if let Some(pending) = self.pending.get_mut(chat) {
+            if index < pending.len() {
+                pending.remove(index);
+            }
+            if pending.is_empty() {
+                self.pending.remove(chat);
+            }
+        }
     }
 
     pub fn download(&mut self, message: &Message) {

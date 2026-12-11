@@ -1,13 +1,15 @@
 //! End-to-end checks of the call video: synthetic pictures through Media Foundation's encoders
-//! into WhatsApp's stream format and back through the decoder, the call sink, and (ignored by
-//! default, it reads the real screen) a screen share of the primary monitor.
+//! into WhatsApp's stream format and back through the decoder, the call sink, a stream fed by any
+//! picture source, and (ignored by default: they read the real screen and the real webcam) a
+//! screen share of the primary monitor and the camera.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use whatsapp_rust::voip::{KeyframeUrgency, VideoFrame, VideoSink, VideoSource};
 
-use crate::video::call::{CallVideoSink, ScreenShareSource};
+use crate::video::call::{CallVideoSink, StreamSource};
+use crate::video::camera::cameras;
 use crate::video::capture::monitors;
 use crate::video::color::rgba_to_nv12;
 use crate::video::decoder::H264Decoder;
@@ -16,7 +18,7 @@ use crate::video::nal::{
     NAL_AUD, NAL_IDR, NAL_PPS, NAL_SEI, NAL_SLICE, NAL_SPS, PROFILE_BASELINE, has_idr, nal_ref_idc,
     nal_type, nal_units, parse_sps,
 };
-use crate::video::share::ShareSettings;
+use crate::video::share::{EncodedFrame, MAX_FPS, Pictures, ShareSettings, VideoStream};
 
 /// Quadrant colors of the test picture: red, green, blue, light grey.
 const QUADRANTS: [[u8; 3]; 4] = [[200, 40, 40], [40, 180, 60], [40, 60, 200], [190, 190, 190]];
@@ -336,7 +338,7 @@ fn screen_share_of_the_primary_monitor() {
     let primary = all.iter().find(|m| m.primary).expect("a primary monitor");
     let (cpu_before, (memory_before, _)) = (cpu_time(), memory());
     let started = Instant::now();
-    let source = ScreenShareSource::start(
+    let source = StreamSource::screen(
         primary,
         ShareSettings {
             fps: 20,
@@ -414,5 +416,232 @@ fn screen_share_of_the_primary_monitor() {
         memory_before as f64 / 1e6,
         memory_after as f64 / 1e6,
         private as f64 / 1e6,
+    );
+}
+
+/// The test picture as a stream's source, the square moving every frame; fails from frame
+/// `fail_at` on, when set.
+struct Moving {
+    size: (u32, u32),
+    frame: u32,
+    nv12: Vec<u8>,
+    fail_at: Option<u32>,
+}
+
+impl Moving {
+    fn new(size: (u32, u32), fail_at: Option<u32>) -> Self {
+        Self {
+            size,
+            frame: 0,
+            nv12: Vec::new(),
+            fail_at,
+        }
+    }
+}
+
+impl Pictures for Moving {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    fn picture(&mut self) -> anyhow::Result<&[u8]> {
+        if self.fail_at.is_some_and(|at| self.frame >= at) {
+            anyhow::bail!("the test source ran dry");
+        }
+        let (width, height) = self.size;
+        self.nv12 = rgba_to_nv12(&picture(width, height, self.frame), width, height);
+        self.frame += 1;
+        Ok(&self.nv12)
+    }
+}
+
+fn software(fps: u32) -> ShareSettings {
+    ShareSettings {
+        fps,
+        encoder: EncoderChoice::Software,
+        ..ShareSettings::default()
+    }
+}
+
+/// Waits for `count` access units, or panics after a few seconds.
+fn receive(frames: &async_channel::Receiver<EncodedFrame>, count: usize) -> Vec<EncodedFrame> {
+    let begin = Instant::now();
+    let mut received = Vec::new();
+    while received.len() < count {
+        match frames.try_recv() {
+            Ok(frame) => received.push(frame),
+            Err(_) => {
+                assert!(begin.elapsed() < Duration::from_secs(10), "no access units");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    received
+}
+
+#[test]
+fn a_stream_encodes_any_picture_source() {
+    let size = (320, 240);
+    let (tx, rx) = async_channel::bounded(8);
+    let stream = VideoStream::start_with(
+        "test stream",
+        move || Ok(Moving::new(size, None)),
+        software(MAX_FPS),
+        tx,
+    )
+    .expect("the stream starts");
+    assert_eq!((stream.info().width, stream.info().height), size);
+    assert_eq!(stream.info().fps, MAX_FPS);
+    let control = stream.control();
+    let frames = receive(&rx, 6);
+    control.request_keyframe();
+    let later = receive(&rx, 4);
+    stream.stop();
+    assert!(!control.is_running());
+    assert!(control.error().is_none(), "{:?}", control.error());
+
+    assert!(frames[0].keyframe, "starts with a keyframe");
+    assert!(
+        later.iter().any(|f| f.keyframe),
+        "the requested keyframe came out"
+    );
+    let steps: Vec<u32> = frames
+        .windows(2)
+        .map(|pair| pair[1].timestamp.wrapping_sub(pair[0].timestamp))
+        .collect();
+    assert!(
+        steps.iter().all(|&s| s > 0 && s < 0x8000_0000),
+        "timestamps move forward: {steps:?}"
+    );
+    let mut decoder = H264Decoder::new().expect("an H.264 decoder");
+    let mut last = None;
+    for frame in frames.iter().chain(&later) {
+        last = decoder.decode(&frame.data).or(last);
+    }
+    let last = last.expect("pictures came out");
+    assert_eq!((last.width, last.height), size);
+    assert_quadrants(&last.rgba, size);
+}
+
+#[test]
+fn a_source_that_fails_ends_its_stream_with_why() {
+    let (tx, rx) = async_channel::bounded(8);
+    let stream = VideoStream::start_with(
+        "test stream",
+        || Ok(Moving::new((320, 240), Some(3))),
+        software(MAX_FPS),
+        tx,
+    )
+    .expect("the stream starts");
+    let control = stream.control();
+    let begin = Instant::now();
+    while control.is_running() {
+        assert!(begin.elapsed() < Duration::from_secs(10), "still running");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let error = control.error().expect("an error");
+    assert!(error.contains("ran dry"), "{error}");
+    assert_eq!(receive(&rx, 3).len(), 3, "the pictures before it went out");
+}
+
+#[test]
+fn a_source_that_cannot_open_fails_the_start() {
+    let (tx, _rx) = async_channel::bounded::<EncodedFrame>(8);
+    let error = VideoStream::start_with(
+        "test stream",
+        || -> anyhow::Result<Moving> { anyhow::bail!("no such source") },
+        software(MAX_FPS),
+        tx,
+    )
+    .err()
+    .expect("the start fails");
+    assert!(format!("{error:#}").contains("no such source"), "{error:#}");
+}
+
+/// Turns on the real webcam for about a second and a half through the call's video source, as a
+/// call does, then checks only sizes and that pictures are not empty. Ignored by default: it uses
+/// the camera. Nothing it captures is kept, shown or printed.
+#[test]
+#[ignore = "turns on the real webcam"]
+fn the_webcam_feeds_a_call() {
+    let found = cameras().expect("the cameras are listed");
+    assert!(!found.is_empty(), "no camera");
+    let started = Instant::now();
+    let source = StreamSource::camera(
+        None,
+        ShareSettings {
+            fps: MAX_FPS,
+            ..ShareSettings::default()
+        },
+        || {},
+    )
+    .expect("the camera starts");
+    let opened_in = started.elapsed();
+    let info = source.info().clone();
+    assert!(info.width <= 1280 && info.height <= 720, "{info:?}");
+    assert!(
+        info.width.is_multiple_of(16) && info.height.is_multiple_of(8),
+        "{info:?}"
+    );
+    assert_eq!(source.rtp_timestamp_stride(), 4500);
+    let control = source.control();
+    let preview = source.preview().expect("a camera has a preview");
+    let frames = source.timed_frames().expect("timed frames");
+
+    let begin = Instant::now();
+    let mut units = Vec::new();
+    while begin.elapsed() < Duration::from_millis(1500) {
+        units.push(frames.recv_blocking().expect("the camera runs").data);
+    }
+    let elapsed = begin.elapsed().as_secs_f64();
+    assert!(control.is_running(), "{:?}", control.error());
+    let own = preview.latest(&None).expect("a preview picture");
+    assert!(
+        own.width > 0 && own.width <= 320 && own.height > 0,
+        "preview {}x{}",
+        own.width,
+        own.height
+    );
+    assert_eq!(own.rgba.len(), (own.width * own.height * 4) as usize);
+    assert!(
+        own.rgba.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]),
+        "the preview is all black (is the camera covered?)"
+    );
+
+    // Let go of it: the stream's thread ends only once the camera released the device.
+    let released = Instant::now();
+    drop(frames);
+    drop(source);
+    while control.is_running() {
+        assert!(
+            released.elapsed() < Duration::from_secs(4),
+            "the camera is still held"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let released_in = released.elapsed();
+    assert!(preview.latest(&None).is_none(), "the preview is cleared");
+
+    assert!(has_idr(&units[0]), "starts with a keyframe");
+    let mut decoder = H264Decoder::new().expect("an H.264 decoder");
+    let mut decoded = None;
+    for data in &units {
+        decoded = decoder.decode(data).or(decoded);
+    }
+    let decoded = decoded.expect("the camera's stream decodes");
+    assert_eq!((decoded.width, decoded.height), (info.width, info.height));
+    assert_eq!(decoded.rgba.len(), (info.width * info.height * 4) as usize);
+    println!(
+        "camera: {} found, encoder=\"{}\" hardware={} picture={}x{} opened in {:.0} ms; {} \
+         frames in {elapsed:.2} s ({:.1} fps); released in {:.0} ms",
+        found.len(),
+        info.encoder,
+        info.hardware,
+        info.width,
+        info.height,
+        opened_in.as_secs_f64() * 1000.0,
+        units.len(),
+        units.len() as f64 / elapsed,
+        released_in.as_secs_f64() * 1000.0,
     );
 }

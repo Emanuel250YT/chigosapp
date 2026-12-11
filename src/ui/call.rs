@@ -1,5 +1,6 @@
-//! Calls on screen: the call button in the chat header, the ringing card, and the call card
-//! (who is in it, who is talking, a volume each, mute, screen sharing, hang up).
+//! Calls on screen: the call buttons in the chat header (voice and video), the ringing card, and
+//! the call card (who is in it, who is talking, a volume each, their picture and ours, mute, the
+//! camera, screen sharing, hang up).
 
 use std::time::Duration;
 
@@ -14,48 +15,94 @@ use crate::theme::{self, glyph};
 use crate::ui::avatar;
 
 const CARD_WIDTH: f32 = 300.0;
+/// The self-preview's width over the other side's picture.
+const INSET_WIDTH: f32 = 88.0;
 
-/// The phone button at the right end of the chat header.
+/// The video and voice call buttons at the right end of the chat header.
 pub fn header_button(app: &mut App, ui: &mut Ui, chat: &Chat, header: Rect) {
     if !matches!(chat.kind, ChatKind::Direct | ChatKind::Group) || app.is_me(&chat.id) {
         return;
     }
-    let rect = Rect::from_center_size(
-        pos2(header.right() - 30.0, header.center().y),
-        vec2(36.0, 36.0),
-    );
+    let group = chat.kind == ChatKind::Group;
     let busy = app.call.is_some();
-    let tip = if busy {
-        "You are on a call"
-    } else if chat.kind == ChatKind::Group {
-        "Group voice call"
-    } else {
-        "Voice call"
-    };
-    let response = ui
-        .interact(rect, ui.scope_id().with("call-button"), Sense::click())
-        .on_hover_text(tip);
-    let color = if busy {
-        theme::FAINT
-    } else if response.hovered() {
-        theme::BRIGHT
-    } else {
-        theme::MUTED
-    };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
+    let y = header.center().y;
+    // Buttons from the right: voice, then (with a camera to send) video.
+    let mut buttons = vec![(
         glyph::PHONE,
-        theme::icon(18.0),
-        color,
-    );
-    if response.clicked() && !busy {
-        app.send(Command::Call(CallCommand::Start {
-            chat: chat.id.clone(),
-            group: chat.kind == ChatKind::Group,
-        }));
-        app.call_placed(chat);
+        if group {
+            "Group voice call"
+        } else {
+            "Voice call"
+        },
+        false,
+    )];
+    if cfg!(windows) {
+        buttons.push((
+            glyph::VIDEO,
+            if group {
+                "Group video call"
+            } else {
+                "Video call"
+            },
+            true,
+        ));
     }
+    let left = header.right() - 12.0 - 40.0 * buttons.len() as f32;
+    cover_title(ui, header, left);
+    for (index, (icon, tip, video)) in buttons.into_iter().enumerate() {
+        let rect = Rect::from_center_size(
+            pos2(header.right() - 30.0 - 40.0 * index as f32, y),
+            vec2(36.0, 36.0),
+        );
+        let tip = if busy { "You are on a call" } else { tip };
+        let response = ui
+            .interact(
+                rect,
+                ui.scope_id().with(("call-button", video)),
+                Sense::click(),
+            )
+            .on_hover_text(tip);
+        let color = if busy {
+            theme::FAINT
+        } else if response.hovered() {
+            theme::BRIGHT
+        } else {
+            theme::MUTED
+        };
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            icon,
+            theme::icon(if video { 19.0 } else { 18.0 }),
+            color,
+        );
+        if response.clicked() && !busy {
+            app.send(Command::Call(CallCommand::Start {
+                chat: chat.id.clone(),
+                group,
+                video,
+            }));
+            app.call_placed(chat, video);
+        }
+    }
+}
+
+/// A long chat title runs under the call buttons: fade it out before them.
+fn cover_title(ui: &Ui, header: Rect, left: f32) {
+    // Above the header's bottom line, which stays.
+    let (top, bottom) = (header.top(), header.bottom() - 1.0);
+    let fade = 24.0;
+    let solid = Rect::from_min_max(pos2(left, top), pos2(header.right(), bottom));
+    ui.painter().rect_filled(solid, 0.0, theme::BAR);
+    let mut mesh = egui::Mesh::default();
+    let clear = Color32::TRANSPARENT;
+    mesh.colored_vertex(pos2(left - fade, top), clear);
+    mesh.colored_vertex(pos2(left, top), theme::BAR);
+    mesh.colored_vertex(pos2(left, bottom), theme::BAR);
+    mesh.colored_vertex(pos2(left - fade, bottom), clear);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 /// The ringing card or the call card, over everything else.
@@ -85,10 +132,17 @@ fn ringing(app: &mut App, ctx: &egui::Context) {
     );
     let title = app.chat_title_for(&chat);
     let subtitle = match (group, video) {
-        (true, _) => match &caller {
-            Some(caller) => format!("Group call from {}", app.person_name(caller)),
-            None => "Group call".to_owned(),
-        },
+        (true, _) => {
+            let kind = if video {
+                "Group video call"
+            } else {
+                "Group call"
+            };
+            match &caller {
+                Some(caller) => format!("{kind} from {}", app.person_name(caller)),
+                None => kind.to_owned(),
+            }
+        }
         (false, true) => "Incoming video call".to_owned(),
         (false, false) => "Incoming voice call".to_owned(),
     };
@@ -110,27 +164,45 @@ fn ringing(app: &mut App, ctx: &egui::Context) {
                     );
                     ui.label(egui::RichText::new(subtitle).size(13.0).color(theme::MUTED));
                     ui.add_space(14.0);
+                    // A video call can be answered with the camera on, or with voice only.
+                    let with_video = video && cfg!(windows);
+                    let (count, gap) = if with_video { (3.0, 36.0) } else { (2.0, 60.0) };
                     ui.horizontal(|ui| {
-                        ui.add_space((CARD_WIDTH - 2.0 * 56.0 - 60.0) / 2.0);
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space((CARD_WIDTH - count * 56.0 - (count - 1.0) * gap) / 2.0);
                         if round_button(ui, glyph::HANG_UP, theme::RED, "Decline").clicked() {
-                            answer = Some(false);
+                            answer = Some(Answer::Decline);
                         }
-                        ui.add_space(60.0);
-                        if round_button(ui, glyph::PHONE, theme::ACCENT, "Answer").clicked() {
-                            answer = Some(true);
+                        ui.add_space(gap);
+                        let voice = if with_video {
+                            "Answer without video"
+                        } else {
+                            "Answer"
+                        };
+                        if round_button(ui, glyph::PHONE, theme::ACCENT, voice).clicked() {
+                            answer = Some(Answer::Voice);
+                        }
+                        if with_video {
+                            ui.add_space(gap);
+                            if round_button(ui, glyph::VIDEO, theme::ACCENT, "Answer with video")
+                                .clicked()
+                            {
+                                answer = Some(Answer::Video);
+                            }
                         }
                     });
                 });
             });
         });
     match answer {
-        Some(true) => {
-            app.send(Command::Call(CallCommand::Accept));
+        Some(Answer::Voice | Answer::Video) => {
+            let video = answer == Some(Answer::Video);
+            app.send(Command::Call(CallCommand::Accept { video }));
             if let Some(call) = app.call.as_mut() {
                 call.phase = CallPhase::Connecting;
             }
         }
-        Some(false) => {
+        Some(Answer::Decline) => {
             app.send(Command::Call(CallCommand::Decline));
             app.call = None;
         }
@@ -138,9 +210,16 @@ fn ringing(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Decline,
+    Voice,
+    Video,
+}
+
 fn card(app: &mut App, ctx: &egui::Context) {
     #[cfg(windows)]
-    update_picture(app, ctx);
+    update_pictures(app, ctx);
     let Some(call) = app.call.as_ref() else {
         return;
     };
@@ -176,7 +255,14 @@ fn card(app: &mut App, ctx: &egui::Context) {
     let mixer = call.mixer.clone();
     let muted = call.muted;
     let sharing = call.sharing;
+    let camera = call.camera;
     let picture = call.picture.as_ref().map(|(_, texture)| texture.clone());
+    // Our own picture, while the camera is on.
+    let own = call
+        .own_picture
+        .as_ref()
+        .filter(|_| camera)
+        .map(|(_, texture)| texture.clone());
     let peer_muted = call.peer_muted.clone();
     let group = call.group;
     let mut action: Option<CallCommand> = None;
@@ -208,6 +294,17 @@ fn card(app: &mut App, ctx: &egui::Context) {
                     if response.clicked() {
                         toggle_big = true;
                     }
+                    if let Some(own) = &own {
+                        inset(ui, response.rect, own, INSET_WIDTH);
+                    }
+                } else if let Some(own) = &own {
+                    // Nothing from the other side yet: our camera fills the picture.
+                    ui.add_space(8.0);
+                    let size = own.resolution_vec2();
+                    let height = (CARD_WIDTH * size.y / size.x.max(1.0)).min(200.0);
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(CARD_WIDTH, height), Sense::hover());
+                    mirrored(own, 8.0).paint_at(ui, rect);
                 }
                 ui.add_space(10.0);
                 if people.is_empty() {
@@ -275,6 +372,7 @@ fn card(app: &mut App, ctx: &egui::Context) {
                     if response.clicked() {
                         action = Some(CallCommand::Mute(!muted));
                     }
+                    camera_button(ui, camera, &mut action);
                     share_button(ui, sharing, &mut action);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if round_button(ui, glyph::HANG_UP, theme::RED, "Hang up").clicked() {
@@ -330,6 +428,41 @@ fn share_button(ui: &mut Ui, sharing: bool, action: &mut Option<CallCommand>) {
 #[cfg(not(windows))]
 fn share_button(_: &mut Ui, _: bool, _: &mut Option<CallCommand>) {}
 
+#[cfg(windows)]
+fn camera_button(ui: &mut Ui, on: bool, action: &mut Option<CallCommand>) {
+    let (fill, tip) = if on {
+        (theme::ACCENT, "Turn off camera")
+    } else {
+        (theme::INPUT, "Turn on camera")
+    };
+    if round_button(ui, glyph::VIDEO, fill, tip).clicked() {
+        *action = Some(CallCommand::Camera(!on));
+    }
+}
+
+#[cfg(not(windows))]
+fn camera_button(_: &mut Ui, _: bool, _: &mut Option<CallCommand>) {}
+
+/// Our camera as we see it: mirrored, like a mirror.
+fn mirrored(texture: &egui::TextureHandle, corner: f32) -> egui::Image<'_> {
+    egui::Image::new(texture)
+        .uv(Rect::from_min_max(pos2(1.0, 0.0), pos2(0.0, 1.0)))
+        .corner_radius(corner)
+}
+
+/// Our camera, small, in the bottom right corner of the other side's picture at `over`.
+fn inset(ui: &Ui, over: Rect, own: &egui::TextureHandle, width: f32) {
+    let size = own.resolution_vec2();
+    let height = width * size.y / size.x.max(1.0);
+    let margin = 8.0;
+    let rect = Rect::from_min_size(
+        over.right_bottom() - vec2(width + margin, height + margin),
+        vec2(width, height),
+    );
+    ui.painter().rect_filled(rect.expand(1.5), 7.5, theme::BAR);
+    mirrored(own, 6.0).paint_at(ui, rect);
+}
+
 /// The other side's picture, large, over the chat; a click closes it.
 fn big_picture(app: &mut App, ctx: &egui::Context) {
     let Some(call) = app.call.as_ref() else {
@@ -339,6 +472,11 @@ fn big_picture(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let texture = texture.clone();
+    let own = call
+        .own_picture
+        .as_ref()
+        .filter(|_| call.camera)
+        .map(|(_, texture)| texture.clone());
     let screen = ctx.content_rect();
     let size = texture.resolution_vec2();
     let scale = (screen.width() * 0.8 / size.x).min(screen.height() * 0.8 / size.y);
@@ -356,27 +494,44 @@ fn big_picture(app: &mut App, ctx: &egui::Context) {
             if response.clicked() {
                 close = true;
             }
+            if let Some(own) = &own {
+                inset(
+                    ui,
+                    response.rect,
+                    own,
+                    (response.rect.width() * 0.22).max(120.0),
+                );
+            }
         });
     if close && let Some(call) = app.call.as_mut() {
         call.big_picture = false;
     }
 }
 
-/// Uploads the newest picture from the other side when it changed.
+/// Uploads the newest pictures (the other side's, and our camera's) when they changed.
 #[cfg(windows)]
-fn update_picture(app: &mut App, ctx: &egui::Context) {
+fn update_pictures(app: &mut App, ctx: &egui::Context) {
     let Some(call) = app.call.as_mut() else {
         return;
     };
-    let Some(frames) = &call.frames else {
-        return;
-    };
+    if let Some(frames) = &call.frames {
+        upload(ctx, frames, &mut call.picture, "call-picture");
+    }
+    if let Some(frames) = &call.own_frames {
+        upload(ctx, frames, &mut call.own_picture, "call-own-picture");
+    }
+}
+
+/// Puts the newest picture in `frames` into `slot`'s texture, unless it is there already.
+#[cfg(windows)]
+fn upload(
+    ctx: &egui::Context,
+    frames: &crate::video::call::PeerFrames,
+    slot: &mut Option<(u64, egui::TextureHandle)>,
+    name: &str,
+) {
     let serial = frames.serial();
-    if call
-        .picture
-        .as_ref()
-        .is_some_and(|(seen, _)| *seen == serial)
-    {
+    if slot.as_ref().is_some_and(|(seen, _)| *seen == serial) {
         return;
     }
     let Some((_, frame)) = frames.all().into_iter().max_by_key(|(_, f)| f.serial) else {
@@ -387,14 +542,14 @@ fn update_picture(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &frame.rgba);
-    match &mut call.picture {
+    match slot {
         Some((seen, texture)) => {
             texture.set(image, egui::TextureOptions::LINEAR);
             *seen = serial;
         }
         None => {
-            let texture = ctx.load_texture("call-picture", image, egui::TextureOptions::LINEAR);
-            call.picture = Some((serial, texture));
+            let texture = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
+            *slot = Some((serial, texture));
         }
     }
 }

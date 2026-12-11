@@ -538,7 +538,8 @@ pub fn fill(db: &Db) {
 
 /// Puts the window in the state screenshots show: linked, a chat open, someone typing.
 /// `chat` picks the open chat: `group`, `docs`, `voice` or `media`; anything else opens Ana.
-/// `attach` adds files waiting to be sent, `call` a group call going on, `ring` a call ringing.
+/// `attach` adds files waiting to be sent, `call` a group call going on, `ring` a call ringing,
+/// `video` a video call going on and `video-ring` a video call ringing.
 pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.demo = true;
     // Screenshots at the normal size, unless CHIGOSAPP_DEMO_ZOOM asks for another.
@@ -571,6 +572,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             call.caller = Some(ANA.to_owned());
             app.call = Some(call);
         }
+        Some(scene @ ("video" | "video-ring")) => video_call(app, scene == "video-ring"),
         _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));
@@ -755,6 +757,80 @@ fn group_call(app: &mut App) {
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
+}
+
+/// `--demo-chat video`: a video call with Ana going on for two minutes, her picture with ours in
+/// the corner (both drawn here, no camera is used); `video-ring`: Ana's video call ringing.
+fn video_call(app: &mut App, ringing: bool) {
+    let phase = if ringing {
+        CallPhase::Ringing
+    } else {
+        CallPhase::Live
+    };
+    let mut call = CallView::new("demo".to_owned(), ANA.to_owned(), false, phase);
+    call.video = true;
+    if ringing {
+        call.caller = Some(ANA.to_owned());
+        app.call = Some(call);
+        return;
+    }
+    call.since = Instant::now().checked_sub(Duration::from_secs(125));
+    call.mixer = Some(Arc::new(Mixer::default()));
+    call.camera = true;
+    #[cfg(windows)]
+    {
+        use crate::video::call::PeerFrames;
+        let peer = PeerFrames::default();
+        let (width, height) = (640, 360);
+        peer.publish(
+            None,
+            width,
+            height,
+            portrait(width, height, [70, 96, 120], [196, 92, 74]),
+            0,
+        );
+        call.frames = Some(peer);
+        let own = PeerFrames::default();
+        let (width, height) = (320, 180);
+        own.publish(
+            None,
+            width,
+            height,
+            portrait(width, height, [96, 84, 70], [52, 120, 160]),
+            0,
+        );
+        call.own_frames = Some(own);
+    }
+    app.call = Some(call);
+}
+
+/// A made-up camera picture, RGBA: a soft backdrop and a head-and-shoulders silhouette.
+fn portrait(width: u32, height: u32, backdrop: [u8; 3], shirt: [u8; 3]) -> Vec<u8> {
+    let (w, h) = (width as f32, height as f32);
+    let (head_x, head_y, head_r) = (w * 0.5, h * 0.42, h * 0.17);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let head = ((fx - head_x) / head_r).powi(2) + ((fy - head_y) / (head_r * 1.15)).powi(2);
+            let body = ((fx - head_x) / (h * 0.42)).powi(2) + ((fy - h * 1.02) / (h * 0.4)).powi(2);
+            let color = if head <= 1.0 {
+                if fy < head_y - head_r * 0.55 {
+                    [58, 42, 34]
+                } else {
+                    [222, 176, 146]
+                }
+            } else if body <= 1.0 {
+                shirt
+            } else {
+                // Lighter towards the top, like a lit room.
+                let light = 1.25 - 0.45 * (fy / h);
+                backdrop.map(|c| (f32::from(c) * light).min(255.0) as u8)
+            };
+            rgba.extend_from_slice(&[color[0], color[1], color[2], 255]);
+        }
+    }
+    rgba
 }
 
 /// Files for the media chat's messages, from the folder in `CHIGOSAPP_DEMO_MEDIA`: `gif.mp4`,

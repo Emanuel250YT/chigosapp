@@ -23,6 +23,8 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   Drop files on the window to send them.
 - Delivery ticks, read receipts, "typing…", online and last seen.
 - Profile pictures, group subjects, saved contact names.
+- Voice and video calls, direct and in groups: the webcam with a self-preview, screen sharing, a
+  volume per person.
 - Contact and group info (click the chat's name): the full number, About or description, members
   with their admins, and the chat's media, docs and links.
 - Communities: their groups sit inside one folder row in the chat list.
@@ -48,7 +50,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|profile\|group-info\|shared\|folders` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |

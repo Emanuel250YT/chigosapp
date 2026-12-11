@@ -1,5 +1,7 @@
 //! `--demo`: made-up chats in an in-memory store, for screenshots and UI work without an account.
 
+pub mod docs;
+
 use whatsapp_rust::prelude::{MessageBuilderExt, MessageField};
 use whatsapp_rust::waproto::whatsapp as wa;
 
@@ -374,7 +376,21 @@ pub fn fill(db: &Db) {
             TRABAJO,
             JUAN,
             minutes(150),
-            document("Roadmap Q1.pdf", 2_400_000),
+            document(docs::ROADMAP, 2_400_000),
+            Status::None,
+        )?;
+        put(
+            TRABAJO,
+            NICO,
+            minutes(146),
+            document(docs::NOTES, 1_480),
+            Status::None,
+        )?;
+        put(
+            TRABAJO,
+            LEO,
+            minutes(144),
+            document(docs::BUDGET, 18_400),
             Status::None,
         )?;
         put(
@@ -540,7 +556,8 @@ pub fn fill(db: &Db) {
 /// Puts the window in the state screenshots show: linked, a chat open, someone typing.
 /// `chat` picks the open chat: `group`, `docs`, `voice` or `media`; anything else opens Ana.
 /// `attach` adds files waiting to be sent, `call` a group call going on, `ring` a call ringing,
-/// `video` a video call going on and `video-ring` a video call ringing.
+/// `video` a video call going on and `video-ring` a video call ringing; `pdf`, `pdf-broken`,
+/// `textfile` and `file` open one of the docs chat's documents in the viewer.
 pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.demo = true;
     // Screenshots at the normal size, unless CHIGOSAPP_DEMO_ZOOM asks for another.
@@ -556,7 +573,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     attach_media_files(app);
     let open = match chat {
         Some("group") => FUTBOL,
-        Some("docs") => TRABAJO,
+        Some("docs" | "pdf" | "pdf-broken" | "textfile" | "file") => TRABAJO,
         Some("voice") => MAMA,
         Some("media") => CAMI,
         Some("call") => FUTBOL,
@@ -574,6 +591,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             app.call = Some(call);
         }
         Some(scene @ ("video" | "video-ring")) => video_call(app, scene == "video-ring"),
+        Some(scene @ ("pdf" | "pdf-broken" | "textfile" | "file")) => docs::open(app, scene),
         _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));

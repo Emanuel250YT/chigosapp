@@ -19,6 +19,10 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
 - Replies (quotes), reactions, edits and deletions, in both directions.
 - Photos (downloaded automatically, viewer with "Save as"), videos, voice notes, audio, documents,
   stickers, locations, contacts and polls.
+- Documents open inside the app: PDFs page by page with Windows' own renderer (zoom with Ctrl +
+  wheel, the bar's buttons or Ctrl + plus/minus, fit width, a page counter), text and source files
+  as selectable text, and a card with "Open in another app", "Show in folder" and "Save as…" for
+  everything else. Programs and scripts never open from the app; they are shown in their folder.
 - Sending text, replies, reactions and files (photos are sent as photos, everything else as a document).
   Drop files on the window to send them.
 - Delivery ticks, read receipts, "typing…", online and last seen.
@@ -50,7 +54,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders\|pdf\|pdf-broken\|textfile\|file` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
@@ -76,6 +80,7 @@ and sound frames played when a player closes.
 | `src/markup.rs` | WhatsApp text formatting and links. |
 | `src/playback.rs`, `src/playback/` | Videos, GIFs and animated stickers: Media Foundation decoding, sound through `cpal`, frame pacing. |
 | `src/ui/player.rs` | The viewer's play, seek and volume controls. |
+| `src/docview.rs`, `src/docview/`, `src/ui/docview.rs` | The document viewer: what kind a file is, PDF pages rendered by `Windows.Data.Pdf` on their own thread in tiles, text decoding, and the viewer over the chat. |
 
 ## Checks
 

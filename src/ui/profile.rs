@@ -70,7 +70,10 @@ pub fn panel(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
                 }
                 app.viewer = Some((message.chat.clone(), message.id.clone()));
             }
-            Action::OpenDoc(message) => app.download(&message),
+            Action::OpenDoc(message) => {
+                app.download(&message);
+                app.viewer = Some((message.chat.clone(), message.id.clone()));
+            }
             Action::OpenChat(jid) => app.open_chat(&ctx, jid),
         }
     }

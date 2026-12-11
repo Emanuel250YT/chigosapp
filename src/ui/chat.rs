@@ -1,4 +1,5 @@
-//! The open chat: header, message bubbles, composer and the picture viewer.
+//! The open chat: header, message bubbles, composer and the picture viewer (documents go to
+//! `crate::ui::docview`).
 
 use chrono::{Datelike, Local, TimeZone};
 use egui::text::{LayoutJob, TextWrapping};
@@ -795,7 +796,11 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
                     "https://www.google.com/maps?q={latitude},{longitude}"
                 )));
             }
-            Body::Document { .. } => app.download(m),
+            Body::Document { .. } => {
+                // Downloads (again, after a failure) and shows in the document viewer.
+                app.download(m);
+                app.viewer = Some((m.chat.clone(), m.id.clone()));
+            }
             _ => {}
         }
     }
@@ -1264,7 +1269,7 @@ fn copy_image(ctx: &egui::Context, path: &std::path::Path) {
     }
 }
 
-fn save_as(path: &std::path::Path) {
+pub(super) fn save_as(path: &std::path::Path) {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1550,6 +1555,10 @@ fn viewer(app: &mut App, ctx: &egui::Context) {
     let state = app.media.get(&(chat.clone(), id.clone())).cloned();
     if state.is_none() {
         app.download(&message);
+    }
+    if matches!(message.body, Body::Document { .. }) {
+        crate::ui::docview::show(app, ctx, &message, state.as_ref());
+        return;
     }
     let video = matches!(message.body, Body::Video { .. });
     let screen = ctx.content_rect();

@@ -621,6 +621,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "bytes",
  "chrono",
  "cpal",
  "eframe",
@@ -631,6 +632,7 @@ dependencies = [
  "image",
  "log",
  "memmap2",
+ "opus",
  "qrcode",
  "rfd",
  "rusqlite",

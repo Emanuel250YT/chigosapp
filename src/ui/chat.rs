@@ -152,6 +152,7 @@ fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
             );
         }
     }
+    crate::ui::call::header_button(app, ui, chat, rect);
 }
 
 fn subtitle(app: &App, chat: &Chat, title: &str) -> Option<(String, Color32)> {
@@ -665,7 +666,11 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
     }
     if let Some(row) = &row {
         let r = Rect::from_min_size(pos2(left, y), vec2(inner_w, 44.0));
-        paint_row(app, ui, m, row, r, outgoing);
+        if matches!(m.body, Body::Audio { .. }) {
+            audio_row(app, ui, m, row, r, outgoing, &response);
+        } else {
+            paint_row(app, ui, m, row, r, outgoing);
+        }
         y += 48.0;
     }
     if let (Some(galley), Some(rich)) = (text_galley, &rich) {
@@ -761,7 +766,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
                     "https://www.google.com/maps?q={latitude},{longitude}"
                 )));
             }
-            Body::Document { .. } | Body::Audio { .. } => app.download(m),
+            Body::Document { .. } => app.download(m),
             _ => {}
         }
     }
@@ -984,6 +989,106 @@ fn paint_row(app: &App, ui: &Ui, m: &Message, row: &Row, rect: Rect, outgoing: b
         theme::MUTED,
         width,
     );
+}
+
+/// An audio message: play and pause in the bubble, a bar to jump around, the time.
+fn audio_row(
+    app: &mut App,
+    ui: &Ui,
+    m: &Message,
+    row: &Row,
+    rect: Rect,
+    outgoing: bool,
+    response: &egui::Response,
+) {
+    let key = (m.chat.clone(), m.id.clone());
+    let state = app.media.get(&key).cloned();
+    // Voice notes download by themselves, like on the phone.
+    if matches!(m.body, Body::Audio { voice: true, .. }) && state.is_none() && !app.demo {
+        app.download(m);
+    }
+    let current = app
+        .voice
+        .as_ref()
+        .filter(|v| v.chat == m.chat && v.id == m.id)
+        .map(|v| &v.player);
+    let playing = current.is_some_and(|p| p.playing());
+    let progress = current.map_or(0.0, |p| p.progress());
+    let times = current.map(|p| p.times());
+    let error = current.and_then(|p| p.error());
+    let loading = current.is_some_and(|p| !p.loaded() && p.error().is_none())
+        || (app.play_when_ready.as_ref() == Some(&key));
+    if playing {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    ui.painter().rect_filled(
+        rect,
+        6.0,
+        if outgoing {
+            theme::QUOTE_OUT
+        } else {
+            theme::QUOTE_IN
+        },
+    );
+    let button = pos2(rect.left() + 24.0, rect.center().y);
+    ui.painter()
+        .circle_filled(button, 16.0, theme::ACCENT.gamma_multiply(0.22));
+    let glyph = if loading || matches!(state, Some(Media::Downloading)) {
+        "…"
+    } else if playing {
+        glyph::PAUSE
+    } else {
+        glyph::PLAY
+    };
+    ui.painter().text(
+        button,
+        Align2::CENTER_CENTER,
+        glyph,
+        theme::icon(15.0),
+        theme::ACCENT,
+    );
+    let (left, right) = (rect.left() + 48.0, rect.right() - 14.0);
+    let y = rect.center().y - 7.0;
+    ui.painter().line_segment(
+        [pos2(left, y), pos2(right, y)],
+        Stroke::new(3.0, theme::MUTED.gamma_multiply(0.35)),
+    );
+    let at = left + (right - left) * progress;
+    ui.painter().line_segment(
+        [pos2(left, y), pos2(at, y)],
+        Stroke::new(3.0, theme::ACCENT),
+    );
+    ui.painter().circle_filled(pos2(at, y), 6.0, theme::ACCENT);
+    let detail = match (&state, &error, times) {
+        (Some(Media::Downloading), ..) => "Downloading…".to_owned(),
+        (Some(Media::Failed(_)), ..) => "Download failed, click to retry".to_owned(),
+        (_, Some(error), _) => error.clone(),
+        (_, _, Some((played, total))) if total > 0.0 => {
+            format!("{} / {}", clock(played as u32), clock(total.round() as u32))
+        }
+        _ => row.detail.clone(),
+    };
+    paint_text(
+        ui,
+        pos2(left, rect.center().y + 11.0),
+        &detail,
+        FontId::proportional(12.0),
+        theme::MUTED,
+        right - left,
+    );
+    if response.clicked()
+        && let Some(pointer) = response.interact_pointer_pos()
+        && rect.contains(pointer)
+    {
+        let on_bar = pointer.x >= left - 4.0 && (pointer.y - y).abs() <= 10.0;
+        match current {
+            Some(player) if on_bar && player.loaded() => {
+                player.seek((pointer.x - left) / (right - left));
+            }
+            _ => app.toggle_audio(ui.ctx(), m),
+        }
+    }
 }
 
 fn reactions_pill(app: &App, ui: &Ui, m: &Message, bubble: Rect, outgoing: bool) {

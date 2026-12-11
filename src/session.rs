@@ -62,6 +62,7 @@ pub enum Command {
     Available(bool),
     PairPhone(String),
     Logout,
+    Call(crate::call::CallCommand),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -127,6 +128,7 @@ pub enum Event {
         result: Result<PathBuf, String>,
     },
     Notice(String),
+    Call(crate::call::CallUpdate),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,9 +294,21 @@ async fn connect_once(
     let store = SqliteStore::open(path.to_string_lossy().as_ref())
         .await
         .context("open session store")?;
+    let calls = {
+        let (notify, repaint) = (out.clone(), out.repaint.clone());
+        crate::call::Calls::new(
+            Arc::new(move |update| notify.send(Event::Call(update))),
+            Arc::new(move || {
+                if let Some(ctx) = repaint.get() {
+                    ctx.request_repaint();
+                }
+            }),
+        )
+    };
     let ingest = Arc::new(Ingest {
         db: db.clone(),
         out: out.clone(),
+        calls,
     });
     let (logged_out_tx, mut logged_out) = tokio::sync::watch::channel(false);
     let (live_tx, live_rx) = unbounded_channel();
@@ -348,6 +362,7 @@ async fn connect_once(
             }
         }
     };
+    ingest.calls.end_all().await;
     if !matches!(ended, Ended::Stopped) {
         let report = handle.shutdown().await;
         paths::debug_log(&format!("session: shut down: {:?}", report.run));
@@ -401,6 +416,7 @@ use whatsapp_rust::prelude::Event as Event_;
 struct Ingest {
     db: Arc<Db>,
     out: Out,
+    calls: Arc<crate::call::Calls>,
 }
 
 fn me(client: &Client) -> String {
@@ -414,6 +430,20 @@ impl Ingest {
     async fn handle(self: &Arc<Self>, event: &Event_, client: &Arc<Client>) {
         match event {
             Event_::PairingQrCode(qr) => self.out.send(Event::Qr(qr.code.clone())),
+            Event_::IncomingCall(call) => {
+                use whatsapp_rust::wacore::types::call::CallAction;
+                // The caller's chat is their number's, even when the call names their LID.
+                let who = match &call.action {
+                    CallAction::Offer {
+                        caller_pn: Some(pn),
+                        ..
+                    } => pn.clone(),
+                    CallAction::Offer { call_creator, .. } => call_creator.clone(),
+                    _ => call.from.clone(),
+                };
+                let chat = self.chat_key(client, &who).await;
+                self.calls.incoming(client, call, chat).await;
+            }
             Event_::PairingCode(code) => self.out.send(Event::PairCode(code.code.clone())),
             Event_::PairingCodeError(error) => {
                 self.out.send(Event::PairFailed(format!("{error:?}")))
@@ -776,6 +806,7 @@ impl Ingest {
                 }
                 self.send(client, &chat, message).await
             }
+            Command::Call(call) => self.calls.command(client, call).await,
             Command::SendFile {
                 chat,
                 path,

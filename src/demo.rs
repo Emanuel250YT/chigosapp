@@ -3,12 +3,17 @@
 use whatsapp_rust::prelude::{MessageBuilderExt, MessageField};
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use crate::app::{App, Auth, Connection, Media};
+use crate::app::{App, Auth, CallPhase, CallView, Connection, Media, VoiceNote};
+use crate::call::Participant;
+use crate::call::mixer::Mixer;
 use crate::db::{ChatMeta, Db, Stored};
 use crate::model::{Body, Status};
 use crate::paths;
+use crate::playback::voice::Voice;
 use crate::session::Activity;
 
 pub const ME: &str = "5491100000000@s.whatsapp.net";
@@ -448,6 +453,7 @@ pub fn fill(db: &Db) {
 
 /// Puts the window in the state screenshots show: linked, a chat open, someone typing.
 /// `chat` picks the open chat: `group`, `docs`, `voice` or `media`; anything else opens Ana.
+/// `attach` adds files waiting to be sent, `call` a group call going on, `ring` a call ringing.
 pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.demo = true;
     app.auth = Auth::LoggedIn;
@@ -461,11 +467,21 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         Some("docs") => TRABAJO,
         Some("voice") => MAMA,
         Some("media") => CAMI,
+        Some("call") => FUTBOL,
         _ => ANA,
     };
     app.open_chat(ctx, open.to_owned());
-    if chat == Some("attach") {
-        attach(app);
+    match chat {
+        Some("attach") => attach(app),
+        Some("voice") => voice_note(app, ctx),
+        Some("call") => group_call(app),
+        Some("ring") => {
+            let mut call =
+                CallView::new("demo".to_owned(), ANA.to_owned(), false, CallPhase::Ringing);
+            call.caller = Some(ANA.to_owned());
+            app.call = Some(call);
+        }
+        _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));
     app.typing.insert(
@@ -510,6 +526,74 @@ fn attach(app: &mut App) {
         ],
     );
     app.drafts.insert(ANA.to_owned(), "Mirá estas".to_owned());
+}
+
+/// `--demo-chat voice`: Mamá's voice note downloaded (a one-second tone) and paused part way.
+fn voice_note(app: &mut App, ctx: &egui::Context) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join("chigosapp-demo");
+    let path = dir.join("voice.ogg");
+    let copied = std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::copy(root.join("tests/fixtures/voice.ogg"), &path));
+    let Some(message) = app
+        .messages
+        .iter()
+        .find(|m| matches!(m.body, Body::Audio { .. }))
+    else {
+        return;
+    };
+    if copied.is_err() {
+        return;
+    }
+    let key = (message.chat.clone(), message.id.clone());
+    app.media.insert(key.clone(), Media::Ready(path.clone()));
+    let player = Voice::open(ctx, &path);
+    player.pause();
+    let ready = Instant::now() + Duration::from_secs(2);
+    while !player.loaded() && player.error().is_none() && Instant::now() < ready {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    player.seek(0.4);
+    app.voice = Some(VoiceNote {
+        chat: key.0,
+        id: key.1,
+        player,
+    });
+}
+
+/// `--demo-chat call`: a group call in Fútbol going on for a while, Leo talking, Sofi muted.
+fn group_call(app: &mut App) {
+    let mixer = Arc::new(Mixer::default());
+    mixer.set_volume(SOFI, 0.6);
+    let mut call = CallView::new("demo".to_owned(), FUTBOL.to_owned(), true, CallPhase::Live);
+    call.since = Instant::now().checked_sub(Duration::from_secs(83));
+    call.participants = [ME, LEO, SOFI, JUAN]
+        .iter()
+        .map(|jid| Participant {
+            jid: (*jid).to_owned(),
+            pn: None,
+            state: "connected".to_owned(),
+        })
+        .collect();
+    call.peer_muted.insert(SOFI.to_owned());
+    call.mixer = Some(mixer.clone());
+    app.call = Some(call);
+    // Leo keeps talking while the call is on screen.
+    let mixer = Arc::downgrade(&mixer);
+    let _ = std::thread::Builder::new()
+        .name("demo-call".into())
+        .spawn(move || {
+            let tone: Vec<i16> = (0..1600)
+                .map(|i| ((i as f32 * 0.2).sin() * 6_000.0) as i16)
+                .collect();
+            let mut out = vec![0.0f32; tone.len()];
+            while let Some(mixer) = mixer.upgrade() {
+                mixer.push(LEO, &tone);
+                mixer.mix(&mut out);
+                drop(mixer);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
 }
 
 /// Files for the media chat's messages, from the folder in `CHIGOSAPP_DEMO_MEDIA`: `gif.mp4`,

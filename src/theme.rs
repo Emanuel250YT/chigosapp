@@ -74,6 +74,9 @@ pub mod glyph {
     pub const VOLUME: &str = "\u{E767}";
     pub const OPEN_OUTSIDE: &str = "\u{E8A7}";
     pub const MIC: &str = "\u{E720}";
+    pub const PHONE: &str = "\u{E717}";
+    pub const HANG_UP: &str = "\u{E778}";
+    pub const SCREEN: &str = "\u{E7F4}";
     pub const DOWNLOAD: &str = "\u{E896}";
     pub const LOCATION: &str = "\u{E81D}";
     pub const PEOPLE: &str = "\u{E716}";

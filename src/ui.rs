@@ -12,6 +12,7 @@ use crate::model::{Chat, ChatKind, Status, resolve_people};
 use crate::session::{Activity, Command};
 use crate::theme::{self, glyph};
 
+mod call;
 mod chat;
 mod player;
 
@@ -39,6 +40,7 @@ impl eframe::App for App {
             Auth::Unknown => splash(self, ui),
         }
         confirm_logout(self, &ui.ctx().clone());
+        call::show(self, &ui.ctx().clone());
         notice(self, ui);
         // GIFs, stickers and the viewer's video that were not drawn this frame stop here.
         self.playback.end_frame();

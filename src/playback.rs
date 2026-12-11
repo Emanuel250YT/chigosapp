@@ -67,6 +67,7 @@ pub mod picture;
 mod sound;
 mod sticker;
 mod video;
+pub mod voice;
 
 use std::collections::HashMap;
 use std::path::Path;

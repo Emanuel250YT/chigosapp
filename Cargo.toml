@@ -14,6 +14,8 @@ publish = false
 anyhow = "1"
 # The call ports (`whatsapp_rust::voip::VideoSource`/`VideoSink`) are async-channel endpoints.
 async-channel = "2"
+# Coded call audio travels as `bytes::Bytes`.
+bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Video sound and calls through the speakers and microphone (WASAPI on Windows).
 cpal = "0.18"
@@ -24,6 +26,8 @@ epaint = { version = "0.38", default-features = false, features = ["color_fonts"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 log = "0.4"
 memmap2 = "0.9"
+# Voice notes (Ogg Opus) play inside the app; the same libopus the calls already build.
+opus = "0.4"
 qrcode = { version = "0.15", default-features = false }
 rfd = "0.18"
 # Same libsqlite3-sys (0.40) as whatsapp-rust's own session store: only one SQLite may be linked.

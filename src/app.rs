@@ -9,10 +9,14 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::call::mixer::Mixer;
+use crate::call::{CallUpdate, Participant};
 use crate::db::{Db, Names};
+use crate::model::clock;
 use crate::model::{Body, Chat, ChatId, ChatKind, Message, jid_user, mention_tokens, phone_label};
 use crate::paths;
 use crate::playback::Playback;
+use crate::playback::voice::Voice;
 use crate::session::{Activity, Command, Event};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,6 +116,76 @@ pub struct App {
     pub loaded_uris: HashSet<String>,
     /// GIFs, animated stickers and the viewer's video, playing while on screen.
     pub playback: Playback,
+    /// The call ringing or going on.
+    pub call: Option<CallView>,
+    /// The voice note or audio playing inside its bubble.
+    pub voice: Option<VoiceNote>,
+    /// An audio message to play as soon as its download finishes.
+    pub play_when_ready: Option<(ChatId, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallPhase {
+    /// Someone is calling us.
+    Ringing,
+    /// We are calling; nobody answered yet.
+    Calling,
+    Connecting,
+    Live,
+}
+
+/// What the window shows of a call.
+pub struct CallView {
+    /// Empty until the session confirms a call we placed.
+    pub id: String,
+    pub chat: ChatId,
+    /// Who rang, for an incoming call.
+    pub caller: Option<String>,
+    pub group: bool,
+    /// The call was offered as a video call.
+    pub video: bool,
+    pub phase: CallPhase,
+    pub since: Option<Instant>,
+    pub mixer: Option<Arc<Mixer>>,
+    pub participants: Vec<Participant>,
+    pub peer_muted: HashSet<String>,
+    pub muted: bool,
+    pub sharing: bool,
+    #[cfg(windows)]
+    pub frames: Option<crate::video::call::PeerFrames>,
+    /// The other side's newest picture (its serial, its texture).
+    pub picture: Option<(u64, egui::TextureHandle)>,
+    pub big_picture: bool,
+}
+
+impl CallView {
+    pub fn new(id: String, chat: ChatId, group: bool, phase: CallPhase) -> Self {
+        Self {
+            id,
+            chat,
+            caller: None,
+            group,
+            video: false,
+            phase,
+            since: None,
+            mixer: None,
+            participants: Vec::new(),
+            peer_muted: HashSet::new(),
+            muted: false,
+            sharing: false,
+            #[cfg(windows)]
+            frames: None,
+            picture: None,
+            big_picture: false,
+        }
+    }
+}
+
+/// An audio message playing inside its bubble.
+pub struct VoiceNote {
+    pub chat: ChatId,
+    pub id: String,
+    pub player: Voice,
 }
 
 impl App {
@@ -159,6 +233,9 @@ impl App {
             reload_due: None,
             loaded_uris: HashSet::new(),
             playback: Playback::default(),
+            call: None,
+            voice: None,
+            play_when_ready: None,
         };
         app.reload();
         app.me = app.db.my_jid();
@@ -274,6 +351,8 @@ impl App {
                 self.media.clear();
                 self.viewer = None;
                 self.playback.clear();
+                self.voice = None;
+                self.call = None;
                 self.names = Names::default();
                 self.qr = None;
                 self.pair_code = None;
@@ -345,6 +424,18 @@ impl App {
                         if open_now {
                             open_file(&path);
                         }
+                        if self
+                            .play_when_ready
+                            .as_ref()
+                            .is_some_and(|(c, i)| *c == chat && *i == id)
+                        {
+                            self.play_when_ready = None;
+                            self.voice = Some(VoiceNote {
+                                chat: chat.clone(),
+                                id: id.clone(),
+                                player: Voice::open(ctx, &path),
+                            });
+                        }
                         Media::Ready(path)
                     }
                     Err(error) => {
@@ -355,6 +446,7 @@ impl App {
                 self.media.insert((chat, id), state);
             }
             Event::Notice(text) => self.notify(text),
+            Event::Call(update) => self.apply_call(ctx, update),
         }
     }
 
@@ -395,6 +487,154 @@ impl App {
         self.reload_soon();
     }
 
+    fn apply_call(&mut self, ctx: &egui::Context, update: CallUpdate) {
+        if matches!(
+            update,
+            CallUpdate::Ringing { .. } | CallUpdate::Started { .. }
+        ) && let Some(voice) = &self.voice
+        {
+            voice.player.pause();
+        }
+        match update {
+            CallUpdate::Ringing {
+                id,
+                chat,
+                caller,
+                group,
+                video,
+            } => {
+                if self.call.is_none() {
+                    let mut call = CallView::new(id, chat, group, CallPhase::Ringing);
+                    call.caller = Some(caller);
+                    call.video = video;
+                    self.call = Some(call);
+                    // Flash the taskbar; the window does not take the focus.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Critical,
+                    ));
+                }
+            }
+            CallUpdate::Started {
+                id,
+                chat,
+                group,
+                outgoing,
+                mixer,
+            } => {
+                let phase = if outgoing {
+                    CallPhase::Calling
+                } else {
+                    CallPhase::Connecting
+                };
+                let call = self
+                    .call
+                    .get_or_insert_with(|| CallView::new(id.clone(), chat.clone(), group, phase));
+                call.id = id;
+                call.chat = chat;
+                call.group = group;
+                call.mixer = Some(mixer);
+                if call.phase != CallPhase::Live {
+                    call.phase = phase;
+                }
+            }
+            CallUpdate::Connected => {
+                if let Some(call) = self.call.as_mut()
+                    && call.phase != CallPhase::Live
+                {
+                    call.phase = CallPhase::Live;
+                    call.since = Some(Instant::now());
+                }
+            }
+            CallUpdate::Participants(people) => {
+                if let Some(call) = self.call.as_mut() {
+                    call.participants = people;
+                }
+            }
+            CallUpdate::PeerMuted { jid, muted } => {
+                if let Some(call) = self.call.as_mut() {
+                    if muted {
+                        call.peer_muted.insert(jid);
+                    } else {
+                        call.peer_muted.remove(&jid);
+                    }
+                }
+            }
+            #[cfg(windows)]
+            CallUpdate::Video(frames) => {
+                if let Some(call) = self.call.as_mut() {
+                    call.frames = Some(frames);
+                }
+            }
+            CallUpdate::Sharing(on) => {
+                if let Some(call) = self.call.as_mut() {
+                    call.sharing = on;
+                }
+            }
+            CallUpdate::Problem(text) => self.notify(text),
+            CallUpdate::Ended { id, reason } => {
+                let ours = self.call.as_ref().is_some_and(|call| call.id == id);
+                if ours {
+                    let lasted = self
+                        .call
+                        .as_ref()
+                        .and_then(|call| call.since)
+                        .map(|since| since.elapsed().as_secs());
+                    self.call = None;
+                    self.notify(match lasted {
+                        Some(seconds) => format!("{reason} · {}", clock(seconds as u32)),
+                        None => reason,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Shows the call card right away while the session places the call.
+    pub fn call_placed(&mut self, chat: &Chat) {
+        self.call = Some(CallView::new(
+            String::new(),
+            chat.id.clone(),
+            chat.kind == ChatKind::Group,
+            CallPhase::Calling,
+        ));
+    }
+
+    /// The title of the chat with this id: the group's name or the person's.
+    pub fn chat_title_for(&self, chat: &str) -> String {
+        match self.chats.iter().find(|c| c.id == chat) {
+            Some(found) => self.chat_title(found),
+            None => self.person_name(chat),
+        }
+    }
+
+    /// Plays or pauses an audio message inside its bubble, downloading it first if needed.
+    pub fn toggle_audio(&mut self, ctx: &egui::Context, message: &Message) {
+        if let Some(voice) = self
+            .voice
+            .as_ref()
+            .filter(|v| v.chat == message.chat && v.id == message.id)
+        {
+            voice.player.toggle();
+            return;
+        }
+        let key = (message.chat.clone(), message.id.clone());
+        match self.media.get(&key) {
+            Some(Media::Ready(path)) if path.exists() => {
+                let player = Voice::open(ctx, path);
+                self.voice = Some(VoiceNote {
+                    chat: key.0,
+                    id: key.1,
+                    player,
+                });
+            }
+            Some(Media::Downloading) => self.play_when_ready = Some(key),
+            _ => {
+                self.play_when_ready = Some(key);
+                self.download(message);
+            }
+        }
+    }
+
     pub fn notify(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now()));
     }
@@ -416,6 +656,8 @@ impl App {
             ctx.forget_image(&uri);
         }
         self.playback.clear();
+        self.voice = None;
+        self.play_when_ready = None;
         self.open = Some(chat.clone());
         self.reply_to = None;
         self.viewer = None;
@@ -792,7 +1034,7 @@ impl App {
 pub fn plays_inside(body: &Body) -> bool {
     matches!(
         body,
-        Body::Image { .. } | Body::Sticker { .. } | Body::Video { .. }
+        Body::Image { .. } | Body::Sticker { .. } | Body::Video { .. } | Body::Audio { .. }
     )
 }
 

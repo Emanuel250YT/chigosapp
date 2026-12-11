@@ -13,9 +13,21 @@ use crate::session::{Activity, Command};
 use crate::theme::{self, glyph};
 
 mod chat;
+mod player;
 
 /// The widest and tallest texture (see Chigocord): keeps egui's font atlas from growing huge.
 pub const MAX_TEXTURE_SIDE: usize = 2048;
+
+/// The `file://` address egui's loader reads `path` from. On Windows it must be
+/// `file:///C:/…`: egui_extras takes `file://C:\…` for a network path (`\\C:\…`) and fails.
+pub fn file_uri(path: &std::path::Path) -> String {
+    let path = path.display().to_string();
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    }
+}
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -39,6 +51,8 @@ impl eframe::App for App {
         }
         confirm_logout(self, &ui.ctx().clone());
         notice(self, ui);
+        // GIFs, stickers and the viewer's video that were not drawn this frame stop here.
+        self.playback.end_frame();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -822,5 +836,13 @@ mod tests {
         assert_eq!(initials("~leo"), "L");
         assert_eq!(initials("+5491112345678"), "5");
         assert_eq!(initials("Fútbol de los jueves"), "FJ");
+    }
+
+    #[test]
+    fn file_uris_name_local_files() {
+        let windows = std::path::Path::new(r"C:\Users\ana\media\photo.jpg");
+        assert_eq!(file_uri(windows), r"file:///C:\Users\ana\media\photo.jpg");
+        let unix = std::path::Path::new("/home/ana/photo.jpg");
+        assert_eq!(file_uri(unix), "file:///home/ana/photo.jpg");
     }
 }

@@ -3,9 +3,11 @@
 use whatsapp_rust::prelude::{MessageBuilderExt, MessageField};
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::app::{App, Auth, Connection};
+use std::path::PathBuf;
+
+use crate::app::{App, Auth, Connection, Media};
 use crate::db::{ChatMeta, Db, Stored};
-use crate::model::Status;
+use crate::model::{Body, Status};
 use crate::paths;
 use crate::session::Activity;
 
@@ -20,6 +22,7 @@ const MAMA: &str = "5491133333333@s.whatsapp.net";
 const SOFI: &str = "5491144444444@s.whatsapp.net";
 const NICO: &str = "5491155555555@s.whatsapp.net";
 const JUAN: &str = "5491166666666@s.whatsapp.net";
+const CAMI: &str = "5491177777777@s.whatsapp.net";
 const FUTBOL: &str = "120363000000000001@g.us";
 const TRABAJO: &str = "120363000000000002@g.us";
 const VIAJE: &str = "120363000000000003@g.us";
@@ -45,6 +48,33 @@ fn photo(caption: Option<&str>) -> wa::Message {
         image.height = Some(1200);
         image.jpeg_thumbnail = Some(sunset());
         image
+    });
+    message
+}
+
+fn video(seconds: u32, gif: bool, caption: Option<&str>) -> wa::Message {
+    let mut message = wa::Message::default();
+    message.video_message = MessageField::some({
+        let mut video = wa::message::VideoMessage::default();
+        video.caption = caption.map(str::to_owned);
+        video.seconds = Some(seconds);
+        video.gif_playback = Some(gif);
+        video.jpeg_thumbnail = Some(if gif {
+            gradient(160, 120, [120, 60, 200], [240, 120, 160])
+        } else {
+            gradient(160, 90, [20, 90, 110], [60, 200, 160])
+        });
+        video
+    });
+    message
+}
+
+fn sticker(animated: bool) -> wa::Message {
+    let mut message = wa::Message::default();
+    message.sticker_message = MessageField::some({
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.is_animated = Some(animated);
+        sticker
     });
     message
 }
@@ -108,8 +138,26 @@ fn sunset() -> Vec<u8> {
         let b = (90.0 + t * 80.0) as u8;
         image::Rgb([r, g, b])
     });
+    jpeg(&image)
+}
+
+/// A diagonal blend between two colors, standing in for a video's thumbnail.
+fn gradient(w: u32, h: u32, from: [u8; 3], to: [u8; 3]) -> Vec<u8> {
+    let image = image::RgbImage::from_fn(w, h, |x, y| {
+        let t = (x as f32 / w as f32 + y as f32 / h as f32) / 2.0;
+        let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t) as u8;
+        image::Rgb([
+            mix(from[0], to[0]),
+            mix(from[1], to[1]),
+            mix(from[2], to[2]),
+        ])
+    });
+    jpeg(&image)
+}
+
+fn jpeg(image: &image::RgbImage) -> Vec<u8> {
     let mut out = std::io::Cursor::new(Vec::new());
-    let _ = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(&image);
+    let _ = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(image);
     out.into_inner()
 }
 
@@ -147,6 +195,7 @@ pub fn fill(db: &Db) {
             (SOFI, "Sofi"),
             (NICO, "Nico Gómez"),
             (JUAN, "Juan"),
+            (CAMI, "Cami"),
         ] {
             b.set_saved_name(jid, name)?;
         }
@@ -324,6 +373,45 @@ pub fn fill(db: &Db) {
             Status::None,
         )?;
 
+        // Cami: media that plays in the window (`--demo-chat media`).
+        let day = 60 * 24;
+        put(CAMI, ME, minutes(day * 2 + 40), photo(None), Status::Read)?;
+        put(
+            CAMI,
+            CAMI,
+            minutes(day * 2 + 30),
+            text("Mirá lo que encontré 😂"),
+            Status::None,
+        )?;
+        put(
+            CAMI,
+            CAMI,
+            minutes(day * 2 + 29),
+            video(3, true, None),
+            Status::None,
+        )?;
+        put(
+            CAMI,
+            ME,
+            minutes(day * 2 + 27),
+            text("JAJAJA"),
+            Status::Read,
+        )?;
+        put(
+            CAMI,
+            CAMI,
+            minutes(day * 2 + 21),
+            sticker(true),
+            Status::None,
+        )?;
+        put(
+            CAMI,
+            CAMI,
+            minutes(day * 2 + 20),
+            video(6, false, Some("El video del finde 🎉")),
+            Status::None,
+        )?;
+
         for (chat, unread, pinned, muted) in [
             (FUTBOL, 2, false, 0),
             (TRABAJO, 12, false, -1),
@@ -346,7 +434,7 @@ pub fn fill(db: &Db) {
 }
 
 /// Puts the window in the state screenshots show: linked, a chat open, someone typing.
-/// `chat` picks the open chat: `group`, `docs` or `voice`; anything else opens Ana.
+/// `chat` picks the open chat: `group`, `docs`, `voice` or `media`; anything else opens Ana.
 pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.demo = true;
     app.auth = Auth::LoggedIn;
@@ -354,10 +442,12 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.me = Some(ME.to_owned());
     app.my_name = "Alex".to_owned();
     app.reload();
+    attach_media_files(app);
     let open = match chat {
         Some("group") => FUTBOL,
         Some("docs") => TRABAJO,
         Some("voice") => MAMA,
+        Some("media") => CAMI,
         _ => ANA,
     };
     app.open_chat(ctx, open.to_owned());
@@ -370,4 +460,44 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             std::time::Instant::now() + std::time::Duration::from_secs(3600),
         ),
     );
+}
+
+/// Files for the media chat's messages, from the folder in `CHIGOSAPP_DEMO_MEDIA`: `gif.mp4`,
+/// `video.mp4`, `sticker.webp` and `photo.jpg` (with `*.preview.png` previews for the photo and
+/// the sticker). Without it, bubbles show their thumbnails as before a download.
+fn attach_media_files(app: &mut App) {
+    let Some(dir) = std::env::var_os("CHIGOSAPP_DEMO_MEDIA").map(PathBuf::from) else {
+        return;
+    };
+    let Ok(messages) = app.db.messages(CAMI, None, crate::app::PAGE) else {
+        return;
+    };
+    for message in messages {
+        let file = match message.body {
+            Body::Video { gif: true, .. } => "gif.mp4",
+            Body::Video { gif: false, .. } => "video.mp4",
+            Body::Sticker { .. } => "sticker.webp",
+            Body::Image { .. } => "photo.jpg",
+            _ => continue,
+        };
+        let path = dir.join(file);
+        if path.exists() {
+            app.media
+                .insert((message.chat, message.id), Media::Ready(path));
+        }
+    }
+}
+
+/// `--demo-viewer [video|gif|photo]`: opens the open chat's first such message in the viewer.
+/// Videos start muted (the sound still plays through, silently, to the speakers).
+pub fn open_viewer(app: &mut App, kind: Option<&str>) {
+    app.playback.volume = 0.0;
+    let found = app.messages.iter().find(|m| match kind {
+        Some("gif") => matches!(m.body, Body::Video { gif: true, .. }),
+        Some("photo") => matches!(m.body, Body::Image { .. }),
+        _ => matches!(m.body, Body::Video { gif: false, .. }),
+    });
+    if let Some(message) = found {
+        app.viewer = Some((message.chat.clone(), message.id.clone()));
+    }
 }

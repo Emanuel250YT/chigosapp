@@ -13,6 +13,8 @@ publish = false
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Video sound to the speakers (WASAPI on Windows).
+cpal = "0.18"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 egui = { version = "0.38", default-features = false }
 egui_extras = { version = "0.38", default-features = false, features = ["file", "image"] }
@@ -28,6 +30,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
 whatsapp-rust = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+# Media Foundation: Windows' own video and sound decoders (H.264, AAC) for videos and GIFs.
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
 
 [build-dependencies]
 embed-resource = "3"

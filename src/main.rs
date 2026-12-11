@@ -11,6 +11,7 @@ mod demo;
 mod markup;
 mod model;
 mod paths;
+mod playback;
 mod session;
 mod theme;
 mod ui;
@@ -25,6 +26,11 @@ use crate::db::Db;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let demo = args.iter().any(|a| a == "--demo");
+    let demo_login = args.iter().any(|a| a == "--demo-login");
+    if demo || demo_login {
+        paths::log_to_temp();
+    }
     // Release builds have no console: a panic would close the window without a trace.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -50,8 +56,6 @@ fn main() -> eframe::Result {
         }
     }
 
-    let demo = args.iter().any(|a| a == "--demo");
-    let demo_login = args.iter().any(|a| a == "--demo-login");
     let screenshot = args
         .iter()
         .position(|a| a == "--screenshot")
@@ -109,6 +113,10 @@ fn main() -> eframe::Result {
                     .and_then(|i| args.get(i + 1))
                     .map(String::as_str);
                 demo::enter(&mut app, &cc.egui_ctx, chat);
+                if let Some(i) = args.iter().position(|a| a == "--demo-viewer") {
+                    let kind = args.get(i + 1).map(String::as_str);
+                    demo::open_viewer(&mut app, kind);
+                }
             } else if demo_login {
                 app.demo = true;
                 app.auth = app::Auth::LoggedOut;

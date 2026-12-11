@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::app::{App, Media, open_file};
 use crate::markup;
 use crate::model::{Body, Chat, ChatKind, Message, clock, phone_label, resolve_people};
+use crate::playback::picture;
 use crate::session::Activity;
 use crate::theme::{self, glyph};
 use crate::ui::{avatar, fill, icon_button, paint_text, ticks};
@@ -333,6 +334,15 @@ fn fit(width: u32, height: u32, max_w: f32, max_h: f32) -> Vec2 {
     )
 }
 
+/// A thumbnail's width and height, read from its header (bubbles ask every frame).
+fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
 fn size_label(bytes: u64) -> String {
     match bytes {
         0 => String::new(),
@@ -388,10 +398,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
             Some(fit(*width, *height, inner_max.min(330.0), 330.0))
         }
         Body::Video { thumb, .. } => {
-            let (w, h) = thumb
-                .as_deref()
-                .and_then(|t| image::load_from_memory(t).ok())
-                .map_or((16, 9), |i| (i.width(), i.height()));
+            let (w, h) = thumb.as_deref().and_then(picture_size).unwrap_or((16, 9));
             Some(fit(w, h, inner_max.min(330.0), 300.0))
         }
         Body::Sticker { .. } => Some(vec2(150.0, 150.0)),
@@ -717,7 +724,11 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
     {
         match m.body {
             Body::Image { .. } => app.viewer = Some((m.chat.clone(), m.id.clone())),
-            Body::Video { .. } => app.download(m),
+            Body::Video { .. } => {
+                // Downloads (again, after a failure) and plays in the viewer when it is ready.
+                app.download(m);
+                app.viewer = Some((m.chat.clone(), m.id.clone()));
+            }
             _ => {}
         }
     }
@@ -751,17 +762,22 @@ fn char_to_byte(text: &str, char_index: usize) -> usize {
 fn paint_media(app: &mut App, ui: &Ui, m: &Message, rect: Rect, response: &egui::Response) {
     let key = (m.chat.clone(), m.id.clone());
     let state = app.media.get(&key).cloned();
-    let auto = matches!(m.body, Body::Image { .. } | Body::Sticker { .. });
+    let gif = matches!(m.body, Body::Video { gif: true, .. });
+    // Photos, stickers and GIFs download by themselves, like on the phone.
+    let auto = matches!(m.body, Body::Image { .. } | Body::Sticker { .. }) || gif;
     if auto && state.is_none() && !app.demo {
         app.download(m);
     }
     let radius = CornerRadius::same(6);
+    if paint_moving(app, ui, m, &key, state.as_ref(), rect) {
+        return;
+    }
     let ready_preview = match &state {
         Some(Media::Ready(path)) if auto => Some(crate::session::preview_path(path)),
         _ => None,
     };
     if let Some(preview) = ready_preview.filter(|p| p.exists()) {
-        let uri = format!("file://{}", preview.display());
+        let uri = crate::ui::file_uri(&preview);
         app.loaded_uris.insert(uri.clone());
         if !matches!(m.body, Body::Sticker { .. }) {
             ui.painter().rect_filled(rect, radius, theme::SELECTED);
@@ -834,21 +850,72 @@ fn paint_media(app: &mut App, ui: &Ui, m: &Message, rect: Rect, response: &egui:
         } else {
             clock(*seconds)
         };
-        let pill = Rect::from_min_size(
-            rect.left_bottom() + vec2(6.0, -24.0),
-            vec2(14.0 + 7.0 * label.len() as f32, 18.0),
-        );
-        ui.painter()
-            .rect_filled(pill, 9.0, Color32::from_black_alpha(140));
-        ui.painter().text(
-            pill.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(11.0),
-            Color32::WHITE,
-        );
+        corner_label(ui, rect, &label);
     }
     let _ = response;
+}
+
+/// A small dark label at the media's bottom left ("GIF", a video's length).
+fn corner_label(ui: &Ui, rect: Rect, label: &str) {
+    let pill = Rect::from_min_size(
+        rect.left_bottom() + vec2(6.0, -24.0),
+        vec2(14.0 + 7.0 * label.len() as f32, 18.0),
+    );
+    ui.painter()
+        .rect_filled(pill, 9.0, Color32::from_black_alpha(140));
+    ui.painter().text(
+        pill.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(11.0),
+        Color32::WHITE,
+    );
+}
+
+/// Plays an animated sticker or a GIF in its bubble once downloaded; `false` when there is no
+/// frame to show yet (the still preview or the thumbnail is drawn instead).
+fn paint_moving(
+    app: &mut App,
+    ui: &Ui,
+    m: &Message,
+    key: &(String, String),
+    state: Option<&Media>,
+    rect: Rect,
+) -> bool {
+    let Some(Media::Ready(path)) = state else {
+        return false;
+    };
+    let ctx = ui.ctx().clone();
+    match &m.body {
+        Body::Sticker { animated: true } => {
+            let Some(texture) = app.playback.sticker(&ctx, key, path) else {
+                return false;
+            };
+            let size = picture::contain(texture.size, rect.size(), f32::INFINITY);
+            egui::Image::from_texture(texture)
+                .paint_at(ui, Rect::from_center_size(rect.center(), size));
+            true
+        }
+        // Not under the viewer: it covers the chat, and the cap is better spent there.
+        Body::Video { gif: true, .. } if app.viewer.is_none() => {
+            let scale = ctx.pixels_per_point();
+            let pixels = [
+                (rect.width() * scale).round() as u32,
+                (rect.height() * scale).round() as u32,
+            ];
+            let Some(texture) = app.playback.gif(&ctx, key, path, pixels) else {
+                return false;
+            };
+            ui.painter().rect_filled(rect, 6.0, theme::SELECTED);
+            egui::Image::from_texture(texture)
+                .uv(picture::cover_uv(texture.size, rect.size()))
+                .corner_radius(CornerRadius::same(6))
+                .paint_at(ui, rect);
+            corner_label(ui, rect, "GIF");
+            true
+        }
+        _ => false,
+    }
 }
 
 fn paint_row(app: &App, ui: &Ui, m: &Message, row: &Row, rect: Rect, outgoing: bool) {
@@ -997,7 +1064,12 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
     if m.body.has_media() {
         let key = (m.chat.clone(), m.id.clone());
         if let Some(Media::Ready(path)) = app.media.get(&key).cloned() {
-            if ui.button("Open").clicked() {
+            let open = if crate::app::plays_inside(&m.body) {
+                "Open in another app"
+            } else {
+                "Open"
+            };
+            if ui.button(open).clicked() {
                 open_file(&path);
                 ui.close();
             }
@@ -1164,6 +1236,7 @@ fn viewer(app: &mut App, ctx: &egui::Context) {
     if state.is_none() {
         app.download(&message);
     }
+    let video = matches!(message.body, Body::Video { .. });
     let screen = ctx.content_rect();
     let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
     egui::Area::new(egui::Id::unique("viewer"))
@@ -1183,52 +1256,21 @@ fn viewer(app: &mut App, ctx: &egui::Context) {
                 theme::BRIGHT,
                 400.0,
             );
+            let controls = if video {
+                crate::ui::player::HEIGHT + 16.0
+            } else {
+                0.0
+            };
             let area = Rect::from_min_max(
                 pos2(screen.left() + 40.0, bar.bottom() + 10.0),
-                screen.max - vec2(40.0, 30.0),
+                screen.max - vec2(40.0, 30.0 + controls),
             );
-            let image = match &state {
-                Some(Media::Ready(path)) => {
-                    let uri = format!("file://{}", path.display());
-                    app.loaded_uris.insert(uri.clone());
-                    Some(egui::Image::from_uri(uri))
-                }
-                _ => match &message.body {
-                    Body::Image {
-                        thumb: Some(bytes), ..
-                    } => {
-                        let uri = format!("bytes://thumb/{}/{}.jpg", message.chat, message.id);
-                        Some(egui::Image::from_bytes(
-                            uri,
-                            egui::load::Bytes::Shared(bytes.clone()),
-                        ))
-                    }
-                    _ => None,
-                },
+            // Clicks here do not close the viewer.
+            let keep = if video {
+                show_video(app, ui, &message, state.as_ref(), area)
+            } else {
+                vec![show_picture(app, ui, &message, state.as_ref(), area)]
             };
-            let (w, h) = match &message.body {
-                Body::Image { width, height, .. } if *width > 0 && *height > 0 => {
-                    (*width as f32, *height as f32)
-                }
-                _ => (area.width(), area.height()),
-            };
-            let scale = (area.width() / w)
-                .min(area.height() / h)
-                .min(1.0f32.max(if w < 400.0 { 2.0 } else { 1.0 }));
-            let size = vec2(w * scale, h * scale);
-            let picture = Rect::from_center_size(area.center(), size);
-            if let Some(image) = image {
-                image.paint_at(ui, picture);
-            }
-            if matches!(state, Some(Media::Downloading) | None) {
-                ui.painter().text(
-                    picture.center(),
-                    Align2::CENTER_CENTER,
-                    "Downloading…",
-                    theme::bold(16.0),
-                    Color32::WHITE,
-                );
-            }
             let mut x = bar.right() - 28.0;
             let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(
                 Rect::from_center_size(pos2(x, bar.center().y), vec2(36.0, 36.0)),
@@ -1244,18 +1286,207 @@ fn viewer(app: &mut App, ctx: &egui::Context) {
                 if icon_button(&mut buttons, glyph::DOWNLOAD, "Save as…", 36.0).clicked() {
                     save_as(path);
                 }
+                x -= 44.0;
+                let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(
+                    Rect::from_center_size(pos2(x, bar.center().y), vec2(36.0, 36.0)),
+                ));
+                if icon_button(
+                    &mut buttons,
+                    glyph::OPEN_OUTSIDE,
+                    "Open in another app",
+                    36.0,
+                )
+                .clicked()
+                {
+                    app.playback.pause_viewer();
+                    open_file(path);
+                }
             }
-            if background.clicked()
-                && !picture.contains(background.interact_pointer_pos().unwrap_or_default())
-            {
-                close = true;
+            if background.clicked() {
+                let pointer = background.interact_pointer_pos().unwrap_or_default();
+                if !keep.iter().any(|rect| rect.contains(pointer)) {
+                    close = true;
+                }
             }
         });
     if close {
         app.viewer = None;
+        // A playing video stops and frees its decoder, frames and speakers now.
+        app.playback.close_viewer();
         // The full picture can be tens of megabytes on the graphics card: let it go now.
-        if let Some(Media::Ready(path)) = &state {
-            ctx.forget_image(&format!("file://{}", path.display()));
+        if let Some(Media::Ready(path)) = &state
+            && !video
+        {
+            ctx.forget_image(&crate::ui::file_uri(path));
         }
     }
+}
+
+/// A photo, as big as fits; returns where it is drawn.
+fn show_picture(
+    app: &mut App,
+    ui: &Ui,
+    message: &Message,
+    state: Option<&Media>,
+    area: Rect,
+) -> Rect {
+    let image = match state {
+        Some(Media::Ready(path)) => {
+            let uri = crate::ui::file_uri(path);
+            app.loaded_uris.insert(uri.clone());
+            Some(egui::Image::from_uri(uri))
+        }
+        _ => match &message.body {
+            Body::Image {
+                thumb: Some(bytes), ..
+            } => {
+                let uri = format!("bytes://thumb/{}/{}.jpg", message.chat, message.id);
+                Some(egui::Image::from_bytes(
+                    uri,
+                    egui::load::Bytes::Shared(bytes.clone()),
+                ))
+            }
+            _ => None,
+        },
+    };
+    let (w, h) = match &message.body {
+        Body::Image { width, height, .. } if *width > 0 && *height > 0 => {
+            (*width as f32, *height as f32)
+        }
+        _ => (area.width(), area.height()),
+    };
+    let scale = (area.width() / w)
+        .min(area.height() / h)
+        .min(1.0f32.max(if w < 400.0 { 2.0 } else { 1.0 }));
+    let size = vec2(w * scale, h * scale);
+    let picture = Rect::from_center_size(area.center(), size);
+    if let Some(image) = image {
+        image.paint_at(ui, picture);
+    }
+    if matches!(state, Some(Media::Downloading) | None) {
+        ui.painter().text(
+            picture.center(),
+            Align2::CENTER_CENTER,
+            "Downloading…",
+            theme::bold(16.0),
+            Color32::WHITE,
+        );
+    }
+    picture
+}
+
+/// A video (or a GIF, looping and silent) playing in the viewer with its controls under it;
+/// returns where they are drawn.
+fn show_video(
+    app: &mut App,
+    ui: &mut Ui,
+    message: &Message,
+    state: Option<&Media>,
+    area: Rect,
+) -> Vec<Rect> {
+    let Body::Video { thumb, gif, .. } = &message.body else {
+        return Vec::new();
+    };
+    let gif = *gif;
+    let ctx = ui.ctx().clone();
+    let key = (message.chat.clone(), message.id.clone());
+    let player = match state {
+        Some(Media::Ready(path)) => {
+            // Never decoded bigger than the screen can show (nor than a texture can hold).
+            let limit = crate::ui::MAX_TEXTURE_SIDE as f32;
+            let screen = ctx
+                .input(|i| i.viewport().monitor_size)
+                .map_or(vec2(limit, limit), |size| size * ctx.pixels_per_point());
+            let max_size = [
+                screen.x.min(limit).max(64.0) as u32,
+                screen.y.min(limit).max(64.0) as u32,
+            ];
+            Some(app.playback.viewer(&ctx, &key, path, gif, max_size))
+        }
+        _ => None,
+    };
+    let thumb_size = thumb
+        .as_deref()
+        .and_then(picture_size)
+        .map(|(w, h)| vec2(w as f32, h as f32));
+    let size = player
+        .as_ref()
+        .and_then(|p| p.size())
+        .or(thumb_size)
+        .unwrap_or(vec2(16.0, 9.0));
+    let rect = Rect::from_center_size(area.center(), picture::contain(size, area.size(), 3.0));
+    match player.as_ref().and_then(|p| p.texture()) {
+        Some(texture) => egui::Image::from_texture(texture).paint_at(ui, rect),
+        None => match thumb {
+            Some(bytes) => {
+                let uri = format!("bytes://thumb/{}/{}.jpg", message.chat, message.id);
+                egui::Image::from_bytes(uri, egui::load::Bytes::Shared(bytes.clone()))
+                    .paint_at(ui, rect);
+            }
+            None => {
+                ui.painter().rect_filled(rect, 0.0, theme::SELECTED);
+            }
+        },
+    }
+    let status = match (state, player.as_ref()) {
+        (Some(Media::Failed(_)), _) => Some("Download failed"),
+        (Some(Media::Ready(_)), Some(p)) if p.error().is_some() => {
+            Some("This video can't play here. Try “Open in another app”.")
+        }
+        (Some(Media::Ready(_)), Some(p)) if p.texture().is_none() => Some("Loading…"),
+        (Some(Media::Ready(_)), _) => None,
+        _ => Some("Downloading…"),
+    };
+    if let Some(text) = status {
+        let galley =
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), theme::bold(15.0), Color32::WHITE);
+        let pill = Rect::from_center_size(rect.center(), galley.size() + vec2(28.0, 16.0));
+        ui.painter()
+            .rect_filled(pill, 10.0, Color32::from_black_alpha(170));
+        ui.painter()
+            .galley(pill.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    }
+    let mut keep = vec![rect];
+    let mut volume = None;
+    if let Some(player) = player
+        && player.error().is_none()
+    {
+        let click = ui.interact(rect, egui::Id::unique("viewer-video"), Sense::click());
+        if click.clicked() {
+            player.toggle();
+        }
+        if click.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if !player.playing() && player.texture().is_some() {
+            ui.painter()
+                .circle_filled(rect.center(), 32.0, Color32::from_black_alpha(150));
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                if player.ended() {
+                    glyph::REPLAY
+                } else {
+                    glyph::PLAY
+                },
+                theme::icon(24.0),
+                Color32::WHITE,
+            );
+        }
+        let width = rect.width().max(440.0).min(area.width());
+        let bar = Rect::from_center_size(
+            pos2(
+                area.center().x,
+                area.bottom() + 16.0 + crate::ui::player::HEIGHT / 2.0,
+            ),
+            vec2(width, crate::ui::player::HEIGHT),
+        );
+        volume = crate::ui::player::controls(ui, bar, player, !gif && player.has_sound());
+        keep.push(bar);
+    }
+    if let Some(volume) = volume {
+        app.playback.volume = volume;
+    }
+    keep
 }

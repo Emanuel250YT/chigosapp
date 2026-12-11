@@ -42,11 +42,17 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice` opens another chat. |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media` opens another chat. |
+| `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
 | `--no-focus` | Opens the window without taking focus. |
 | `--probe-qr` | Opens a throwaway session and waits for WhatsApp's first QR code: checks the connection without linking anything. |
+
+In demo runs, `CHIGOSAPP_DEMO_MEDIA=<folder>` gives the media chat real files (`gif.mp4`,
+`video.mp4`, `sticker.webp`, `photo.jpg`, plus `photo.preview.png` for the bubble); without it the
+bubbles show their thumbnails. `CHIGOSAPP_PLAYER_STATS=1` prints frames decoded, dropped and shown
+and sound frames played when a player closes.
 
 ## Layout
 
@@ -58,6 +64,8 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 | `src/app.rs` | State between frames and the event pump. |
 | `src/ui.rs`, `src/ui/chat.rs` | The link screen, the chat list and the chat. |
 | `src/markup.rs` | WhatsApp text formatting and links. |
+| `src/playback.rs`, `src/playback/` | Videos, GIFs and animated stickers: Media Foundation decoding, sound through `cpal`, frame pacing. |
+| `src/ui/player.rs` | The viewer's play, seek and volume controls. |
 
 ## Checks
 

@@ -204,7 +204,8 @@ fn speakers(ctx: egui::Context, shared: Arc<Mutex<State>>) -> Result<cpal::Strea
     Ok(stream)
 }
 
-fn decode(path: &Path) -> Result<Vec<i16>> {
+/// Any audio file as [`RATE`] mono samples: Ogg Opus here, the rest through Media Foundation.
+pub(crate) fn decode(path: &Path) -> Result<Vec<i16>> {
     let size = std::fs::metadata(path).context("audio file")?.len();
     if size > MAX_FILE {
         bail!("audio file too big ({size} bytes)");
@@ -223,7 +224,7 @@ fn decode(path: &Path) -> Result<Vec<i16>> {
 }
 
 /// Decodes the first Opus stream of an Ogg file to [`RATE`] mono.
-fn ogg_opus(data: &[u8]) -> Result<Vec<i16>> {
+pub(crate) fn ogg_opus(data: &[u8]) -> Result<Vec<i16>> {
     let mut packets = OggPackets::new(data);
     let head = packets.next().context("empty audio file")?;
     if !head.starts_with(b"OpusHead") || head.len() < 19 {

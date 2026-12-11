@@ -142,6 +142,8 @@ pub struct App {
     pub expanded: HashSet<String>,
     /// The paperclip's menu and its contact and location dialogs.
     pub attach_menu: crate::ui::attach::AttachMenu,
+    /// The stickers tab's lists, the sticker maker and the sounds of sound stickers.
+    pub stickers: crate::ui::stickers::StickerPanel,
 }
 
 /// The interface can shrink to half and grow to double.
@@ -312,6 +314,7 @@ impl App {
             announcement_groups: HashMap::new(),
             expanded: HashSet::new(),
             attach_menu: Default::default(),
+            stickers: Default::default(),
         };
         app.reload();
         app.me = app.db.my_jid();
@@ -544,6 +547,11 @@ impl App {
                 self.media.insert((chat, id), state);
             }
             Event::Notice(text) => self.notify(text),
+            Event::Stickers => self.stickers.changed(),
+            Event::StickerFile { hash, ok } => self.stickers.file_arrived(hash, ok),
+            Event::StickerSound { chat, id, result } => {
+                crate::ui::stickers::sound_arrived(self, ctx, chat, id, result)
+            }
             Event::Call(update) => self.apply_call(ctx, update),
         }
     }

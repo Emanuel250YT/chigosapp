@@ -22,6 +22,7 @@ mod me;
 mod photo;
 mod player;
 mod profile;
+pub mod stickers;
 
 /// The widest and tallest texture (see Chigocord): keeps egui's font atlas from growing huge.
 pub const MAX_TEXTURE_SIDE: usize = 2048;

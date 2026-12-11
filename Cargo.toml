@@ -11,11 +11,15 @@ categories = ["gui"]
 publish = false
 
 [dependencies]
+# Sticker captions: glyphs from a Windows font, drawn into the picture.
+ab_glyph = "0.2"
 anyhow = "1"
 # Ctrl+V reads the clipboard itself: copied files and pictures become attachments.
 arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 # The call ports (`whatsapp_rust::voip::VideoSource`/`VideoSink`) are async-channel endpoints.
 async-channel = "2"
+# Sticker file hashes, as WhatsApp keys favorites (base64 of the SHA-256).
+base64 = "0.22"
 # Coded call audio travels as `bytes::Bytes`.
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -28,7 +32,7 @@ egui = { version = "0.38", default-features = false }
 egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "links"] }
 egui_extras = { version = "0.38", default-features = false, features = ["file", "image"] }
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 log = "0.4"
 memmap2 = "0.9"
 # Voice notes (Ogg Opus) play inside the app; the same libopus the calls already build.
@@ -39,7 +43,11 @@ rfd = "0.18"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+# Stickers are lossy WebP (still at most 100 KB, animated at most 500 KB): `image` only writes
+# lossless WebP, so libwebp (built from C with `cc`) encodes them.
+webp = { version = "0.3", default-features = false }
 # The 0.8.0 release fails group sends since WhatsApp's 2026-12-07 server change (upstream #2233,
 # #2256); main carries the fixes until 0.9 is published.
 # `voip` brings calls: the media engine, the relay transport and Opus (libopus, built with CMake).

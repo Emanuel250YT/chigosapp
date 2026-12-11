@@ -716,7 +716,7 @@ fn distance(meters: f64) -> String {
 }
 
 /// A dialog in the middle of the dimmed window, like the log out confirmation.
-fn modal(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn modal(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) {
     egui::Area::new(egui::Id::unique((id, "dim")))
         .order(egui::Order::Foreground)
         .fixed_pos(Pos2::ZERO)
@@ -745,7 +745,7 @@ fn modal(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) {
 }
 
 /// Like the call card: raised over the chat.
-fn card_frame() -> Frame {
+pub(crate) fn card_frame() -> Frame {
     Frame::new()
         .fill(theme::BAR)
         .corner_radius(14.0)
@@ -759,7 +759,7 @@ fn card_frame() -> Frame {
 }
 
 /// A dialog's title with a bare X at its right; `true` when the X was clicked.
-fn title(ui: &mut Ui, text: &str) -> bool {
+pub(crate) fn title(ui: &mut Ui, text: &str) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
         ui.label(
@@ -801,7 +801,7 @@ fn search_field(ui: &mut Ui, query: &mut String, focus: &mut bool) {
         });
 }
 
-fn send_button(ui: &mut Ui, enabled: bool) -> egui::Response {
+pub(crate) fn send_button(ui: &mut Ui, enabled: bool) -> egui::Response {
     ui.add_enabled(
         enabled,
         egui::Button::new(
@@ -815,7 +815,7 @@ fn send_button(ui: &mut Ui, enabled: bool) -> egui::Response {
     )
 }
 
-fn small_button(ui: &mut Ui, text: &str) -> egui::Response {
+pub(crate) fn small_button(ui: &mut Ui, text: &str) -> egui::Response {
     ui.add(
         egui::Button::new(RichText::new(text).size(13.0).color(theme::TEXT))
             .fill(theme::BAR)
@@ -825,7 +825,7 @@ fn small_button(ui: &mut Ui, text: &str) -> egui::Response {
     )
 }
 
-fn caption(ui: &mut Ui, text: &str) {
+pub(crate) fn caption(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(12.5).color(theme::MUTED));
     ui.add_space(2.0);
 }
@@ -838,7 +838,7 @@ fn strong(ui: &mut Ui, text: &str) {
     );
 }
 
-fn muted(ui: &mut Ui, text: &str) {
+pub(crate) fn muted(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(12.5).color(theme::MUTED));
 }
 

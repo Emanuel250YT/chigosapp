@@ -47,6 +47,21 @@ pub fn log_to_temp() {
     DEMO_LOG.store(true, Ordering::Relaxed);
 }
 
+/// A demo run (`--demo`, `--demo-login`): nothing is written to the real data folder.
+pub fn demo_run() -> bool {
+    DEMO_LOG.load(Ordering::Relaxed)
+}
+
+/// Stickers made here and the ones downloaded for the stickers tab. Demo runs keep theirs in the
+/// temporary folder.
+pub fn stickers_dir() -> PathBuf {
+    if demo_run() {
+        std::env::temp_dir().join("chigosapp-demo").join("stickers")
+    } else {
+        data_dir().join("stickers")
+    }
+}
+
 /// Appends one line to `debug.log`. Never message text or phone numbers: only states and errors.
 pub fn debug_log(line: &str) {
     let _guard = LOG.lock();

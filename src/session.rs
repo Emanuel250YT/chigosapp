@@ -27,6 +27,9 @@ use crate::model::{ChatId, ChatKind, Member, Message, MyProfile, ProfileInfo, St
 use crate::paths;
 use crate::share::{Card, Place};
 
+mod stickers;
+pub use stickers::delete_files as delete_sticker_files;
+
 #[derive(Debug)]
 pub enum Command {
     SendText {
@@ -82,6 +85,27 @@ pub enum Command {
     Profile(ChatId),
     /// Our own name, About and big picture, for the profile settings.
     MyProfile,
+    /// Sends a sticker of the store (by its file hash). Its file is uploaded again, never
+    /// forwarded by an old media reference.
+    SendSticker {
+        chat: ChatId,
+        hash: String,
+        quote: Option<String>,
+    },
+    /// Adds a sticker to the favorites or takes it out, here and on the phone.
+    FavoriteSticker {
+        hash: String,
+        favorite: bool,
+    },
+    /// Downloads a sticker of the store that is not on this computer yet.
+    FetchSticker(String),
+    /// Deletes a sticker made here.
+    DeleteSticker(String),
+    /// Downloads the sound of a sound sticker in a chat.
+    StickerSound {
+        chat: ChatId,
+        id: String,
+    },
     /// Changes our own profile.
     EditProfile(ProfileEdit),
     /// The window is closing: flush the session and stop.
@@ -99,6 +123,7 @@ impl Command {
                 | Command::MarkRead { .. }
                 | Command::Profile(_)
                 | Command::MyProfile
+                | Command::FetchSticker(_)
         )
     }
 }
@@ -181,6 +206,19 @@ pub enum Event {
         what: &'static str,
         result: Result<(), String>,
     },
+    /// The stickers store changed (a favorite synced, a sticker sent or deleted).
+    Stickers,
+    /// A [`Command::FetchSticker`] ended.
+    StickerFile {
+        hash: String,
+        ok: bool,
+    },
+    /// Answer to [`Command::StickerSound`]: the sound file, or why there is none.
+    StickerSound {
+        chat: ChatId,
+        id: String,
+        result: Result<PathBuf, String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,6 +296,10 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
     if !contacts_marker().exists() && db.chats().map(|c| c.is_empty()).unwrap_or(true) {
         mark_contacts_repaired();
     }
+    // The same for favorite stickers: a new link gets them with the first sync.
+    if !stickers::synced() && db.chats().map(|c| c.is_empty()).unwrap_or(true) {
+        stickers::mark_synced();
+    }
     loop {
         match connect_once(&db, &out, &mut commands).await {
             Ok(Ended::LoggedOut) => {
@@ -266,7 +308,9 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
                 remove_session_files(&session_path());
                 let _ = std::fs::remove_dir_all(media_dir());
                 let _ = std::fs::remove_dir_all(avatar_dir());
+                let _ = std::fs::remove_dir_all(paths::stickers_dir());
                 mark_contacts_repaired();
+                stickers::mark_synced();
                 out.send(Event::LoggedOut);
             }
             Ok(Ended::Closed) => return,
@@ -293,7 +337,7 @@ fn mark_contacts_repaired() {
 }
 
 /// Rebuilds the app-state collections (contact names, pins, mutes, archives) from the server's
-/// snapshot, which replays them as events into the store.
+/// snapshot, which replays them as events into the store. It replays favorite stickers too.
 async fn repair_contacts(client: &Client) {
     let collections = [
         WAPatchName::CriticalUnblockLow,
@@ -309,6 +353,7 @@ async fn repair_contacts(client: &Client) {
         Ok(report) if report.all_synced() => {
             paths::debug_log("contacts: repaired from the server snapshot");
             mark_contacts_repaired();
+            stickers::mark_synced();
         }
         Ok(report) => paths::debug_log(&format!(
             "contacts: repair incomplete: {:?}",
@@ -519,6 +564,9 @@ impl Ingest {
                     if !contacts_marker().exists() {
                         repair_contacts(&client).await;
                     }
+                    if !stickers::synced() {
+                        stickers::sync_favorites(&client).await;
+                    }
                 });
             }
             Event_::PairSuccess(_) => {
@@ -652,8 +700,46 @@ impl Ingest {
             }
             Event_::MarkChatAsReadUpdate(update) if update.action.read.unwrap_or(false) => {
                 let chat = self.chat_key(client, &update.jid).await;
-                let _ = self.db.write(|b| b.clear_unread(&chat));
-                self.out.send(Event::ChatChanged);
+                // A replayed snapshot (the favorite stickers' one-time replay shares this
+                // collection) may carry a read mark older than messages that came after it.
+                let marked = update
+                    .action_timestamp
+                    .unwrap_or(update.timestamp)
+                    .as_secs();
+                let newer = update.from_full_sync
+                    && self
+                        .db
+                        .chat(&chat)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|c| c.unread > 0 && c.last_ts > marked);
+                if !newer {
+                    let _ = self.db.write(|b| b.clear_unread(&chat));
+                    self.out.send(Event::ChatChanged);
+                }
+            }
+            Event_::FavoriteStickerUpdate(update) => {
+                let mut sticker = crate::stickers::of_favorite(&update.filehash, &update.action);
+                sticker.favorite_ts = update
+                    .action_timestamp
+                    .unwrap_or(update.timestamp)
+                    .as_secs();
+                let (favorite, ts) = (sticker.favorite, sticker.favorite_ts);
+                let stored = self.db.write(|b| {
+                    b.add_sticker(sticker)?;
+                    b.set_sticker_favorite(&update.filehash, favorite, ts)
+                });
+                if let Err(error) = stored {
+                    paths::debug_log(&format!("stickers: favorite not stored: {error:#}"));
+                }
+                self.out.send(Event::Stickers);
+            }
+            Event_::RemoveRecentStickerUpdate(update) => {
+                let sent = update.action.last_sticker_sent_ts;
+                let _ = self
+                    .db
+                    .write(|b| b.forget_recent_sticker(&update.filehash, sent));
+                self.out.send(Event::Stickers);
             }
             Event_::GroupUpdate(update) => {
                 if let whatsapp_rust::wacore::stanza::groups::GroupNotificationAction::Subject {
@@ -1136,6 +1222,25 @@ impl Ingest {
                 paths::debug_log(&format!("logout: {report:?}"));
                 Ok(())
             }
+            Command::SendSticker { chat, hash, quote } => {
+                self.send_sticker(client, &chat, &hash, quote).await
+            }
+            Command::FavoriteSticker { hash, favorite } => {
+                self.favorite_sticker(client, &hash, favorite).await
+            }
+            Command::FetchSticker(hash) => self.fetch_sticker(client, &hash).await,
+            Command::DeleteSticker(hash) => self.delete_sticker(client, &hash).await,
+            Command::StickerSound { chat, id } => {
+                let result = self
+                    .sticker_sound(client, &chat, &id)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                if let Err(error) = &result {
+                    paths::debug_log(&format!("stickers: sound not downloaded: {error}"));
+                }
+                self.out.send(Event::StickerSound { chat, id, result });
+                Ok(())
+            }
             // Handled by the connection loop.
             Command::Shutdown => Ok(()),
         }
@@ -1590,7 +1695,7 @@ pub fn preview_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{stem}.preview.png"))
 }
 
-fn write_preview(bytes: &[u8], side: u32, path: &Path) -> Result<()> {
+pub(crate) fn write_preview(bytes: &[u8], side: u32, path: &Path) -> Result<()> {
     let image = image::load_from_memory(bytes).context("decode picture")?;
     let small = if image.width() > side || image.height() > side {
         image.thumbnail(side, side)

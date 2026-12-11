@@ -21,6 +21,7 @@ const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "�
 
 pub fn view(app: &mut App, ui: &mut Ui) {
     crate::ui::attach::show(app, &ui.ctx().clone());
+    crate::ui::stickers::show(app, &ui.ctx().clone());
     let Some(chat_id) = app.open.clone() else {
         empty_state(ui);
         return;
@@ -683,6 +684,9 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
             size,
         );
         paint_media(app, ui, m, r, &response);
+        if matches!(m.body, Body::Sticker { sound: true, .. }) {
+            crate::ui::stickers::sound_badge(app, ui, m, r);
+        }
         media_rect = Some(r);
         y += size.y + if text_galley.is_some() { 6.0 } else { 0.0 };
     }
@@ -780,6 +784,10 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
                 // Downloads (again, after a failure) and plays in the viewer when it is ready.
                 app.download(m);
                 app.viewer = Some((m.chat.clone(), m.id.clone()));
+            }
+            // A sound sticker plays its sound once.
+            Body::Sticker { sound: true, .. } => {
+                crate::ui::stickers::play_sound(app, &ui.ctx().clone(), m)
             }
             _ => {}
         }
@@ -943,7 +951,7 @@ fn paint_moving(
     };
     let ctx = ui.ctx().clone();
     match &m.body {
-        Body::Sticker { animated: true } => {
+        Body::Sticker { animated: true, .. } => {
             let Some(texture) = app.playback.sticker(&ctx, key, path) else {
                 return false;
             };
@@ -1244,6 +1252,7 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
             ui.close();
         }
     }
+    crate::ui::stickers::menu_entry(app, ui, m);
     ui.separator();
     let when = Local
         .timestamp_opt(m.ts, 0)
@@ -1279,6 +1288,10 @@ pub(super) fn save_as(path: &std::path::Path) {
 }
 
 fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
+    // TEMP host until the expressions panel lands
+    if app.stickers.host_open {
+        crate::ui::stickers::temp_host(app, ui, chat_id);
+    }
     // Escape closes the reply first, and only then the pending files.
     let replying = app.reply_to.is_some();
     if let Some(reply) = app.reply_to.clone() {
@@ -1336,6 +1349,7 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
     let mut changed = false;
     ui.horizontal(|ui| {
         crate::ui::attach::button(app, ui);
+        crate::ui::stickers::temp_host_button(app, ui); // TEMP host until the expressions panel lands
         let send_room = 46.0;
         Frame::new()
             .fill(theme::INPUT)

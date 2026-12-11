@@ -14,10 +14,13 @@ use whatsapp_rust::prelude::ProtoMessage;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::convert::{Parsed, body_of, parse};
+
+mod stickers;
 use crate::model::{
     Body, Chat, ChatKind, Message, Reaction, ReceiptCounts, Shared, Status, bare_jid,
     is_masked_number,
 };
+pub use stickers::Section;
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -86,6 +89,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
         Ok(names.flatten().any(|name| name == column))
     };
+    // The stickers table came later: a store from before gets the stickers its messages hold.
+    let new_stickers = !has("stickers", "hash")?;
+    conn.execute_batch(stickers::SCHEMA)?;
+    if new_stickers {
+        stickers::backfill(conn)?;
+    }
     if !has("chats", "community")? {
         conn.execute_batch("ALTER TABLE chats ADD COLUMN community TEXT")?;
     }
@@ -508,7 +517,7 @@ impl Db {
     /// Forgets everything: used when the phone unlinks this device.
     pub fn wipe(&self) -> Result<()> {
         self.lock().execute_batch(
-            "DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities;",
+            "DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities; DELETE FROM stickers;",
         )?;
         Ok(())
     }
@@ -639,6 +648,9 @@ impl Batch<'_> {
             params![m.chat, m.id, m.sender, m.push_name, m.from_me as i64, m.ts, m.status.code(), m.notice, raw, shared.code()],
         )? > 0;
         if inserted {
+            if let Some(raw) = m.raw {
+                self.note_sticker(raw, m.ts)?;
+            }
             let preview = match (m.notice, m.raw) {
                 (Some(notice), _) => notice.to_owned(),
                 (None, Some(raw)) => match parse(raw) {

@@ -30,6 +30,12 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   documents), contacts (one or several cards from the people you have a number for) and a location
   (where Windows location services say you are, or a pasted Google Maps link or "lat, long"; no
   maps or address lookups leave the computer).
+- Stickers: a stickers tab with your favorites (synced with the phone both ways), the stickers
+  sent and received lately and the ones made here; a click sends one (its file is uploaded again,
+  never forwarded). The sticker maker turns a picture or a GIF (opened or pasted) into a 512×512
+  WebP, fit or filled, with an optional meme caption at the top or the bottom and an optional
+  sound (a clip of up to 10 seconds from an MP3, M4A, WAV or Ogg file). Sound stickers show a
+  speaker; a click plays the sound once.
 - Delivery ticks, read receipts, "typing…", online and last seen.
 - Profile pictures, group subjects, saved contact names.
 - Voice and video calls, direct and in groups: the webcam with a self-preview, screen sharing, a
@@ -51,8 +57,8 @@ cargo run --release
 ```
 
 Data lives in `%LOCALAPPDATA%\Chigosapp`: `session.db` holds the linked-device keys, `messages.db`
-the chats, `media\` the downloads and `debug.log` the client's own log (states and errors, never
-message text).
+the chats, `media\` the downloads, `stickers\` the stickers made here and the ones the stickers tab
+downloaded, and `debug.log` the client's own log (states and errors, never message text).
 
 Logging out (the button next to "Chats") unlinks the device and deletes everything stored there.
 
@@ -60,7 +66,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file\|stickers\|sticker-maker` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card; `stickers`: the stickers tab with drawn favorites, recent stickers (one with a sound) and made ones, and a sound sticker in the chat; `sticker-maker`: the sticker maker with a drawn picture, a caption and a sound). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
@@ -89,6 +95,9 @@ and sound frames played when a player closes.
 | `src/ui/player.rs` | The viewer's play, seek and volume controls. |
 | `src/ui/attach.rs` | The paperclip's menu and its contact and location dialogs. |
 | `src/share.rs` | Contact cards (vCards) and locations to send, and reading map links and coordinates. |
+| `src/stickers.rs`, `src/stickers/` | Stickers to send: file hashes, the sticker and sound-sticker messages, favorites' app-state values; the maker's 512×512 framing, meme captions, lossy WebP fitted to 100 KB (500 KB animated) with the sticker-pack EXIF, and Ogg Opus sounds. |
+| `src/db/stickers.rs`, `src/session/stickers.rs` | The stickers store (favorites, recent, made here) and stickers on the wire: sending, favorites to and from the phone, downloads. |
+| `src/ui/stickers.rs` | The stickers tab, the sticker maker and sound stickers in chats. |
 | `src/locate.rs` | Where this computer is, from Windows location services. |
 | `src/docview.rs`, `src/docview/`, `src/ui/docview.rs` | The document viewer: what kind a file is, PDF pages rendered by `Windows.Data.Pdf` on their own thread in tiles, text decoding, and the viewer over the chat. |
 

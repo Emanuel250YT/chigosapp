@@ -19,6 +19,7 @@ mod playback;
 mod profile;
 mod session;
 mod share;
+mod stickers;
 mod theme;
 mod ui;
 mod video;

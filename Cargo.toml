@@ -27,7 +27,9 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
-whatsapp-rust = "0.8"
+# The 0.8.0 release fails group sends since WhatsApp's 2026-12-07 server change (upstream #2233,
+# #2256); main carries the fixes until 0.9 is published.
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "70fd9c61d1caabebb55ebb62a09fb43af7546d93" }
 
 [build-dependencies]
 embed-resource = "3"

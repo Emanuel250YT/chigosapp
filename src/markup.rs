@@ -131,7 +131,8 @@ pub struct Rich {
     pub links: Vec<(Range<usize>, String)>,
 }
 
-pub fn layout(text: &str, size: f32, color: Color32, wrap: f32) -> Rich {
+/// `mentions` are `@Name` strings to color wherever they appear.
+pub fn layout(text: &str, size: f32, color: Color32, wrap: f32, mentions: &[String]) -> Rich {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     let mut plain = String::new();
@@ -157,14 +158,22 @@ pub fn layout(text: &str, size: f32, color: Color32, wrap: f32) -> Rich {
         plain.push_str(&span.text);
         job.append(&span.text, 0.0, format);
     }
-    // Color the links in place (sections are split where a link starts or ends).
+    // Color links and mentions in place (sections are split where one starts or ends).
     let found = links(&plain);
-    if !found.is_empty() {
+    let mut tagged: Vec<std::ops::Range<usize>> = Vec::new();
+    for name in mentions.iter().filter(|n| !n.is_empty()) {
+        tagged.extend(
+            plain
+                .match_indices(name.as_str())
+                .map(|(at, n)| at..at + n.len()),
+        );
+    }
+    if !found.is_empty() || !tagged.is_empty() {
         let mut sections = Vec::new();
         for section in job.sections.drain(..) {
             let (start, end) = (section.byte_range.start.0, section.byte_range.end.0);
             let mut cuts: Vec<usize> = vec![start, end];
-            for (range, _) in &found {
+            for range in found.iter().map(|(r, _)| r).chain(&tagged) {
                 for edge in [range.start, range.end] {
                     if edge > start && edge < end {
                         cuts.push(edge);
@@ -182,6 +191,11 @@ pub fn layout(text: &str, size: f32, color: Color32, wrap: f32) -> Rich {
                 {
                     piece.format.color = theme::LINK;
                     piece.format.underline = Stroke::new(1.0, theme::LINK.gamma_multiply(0.6));
+                } else if tagged
+                    .iter()
+                    .any(|range| range.start <= pair[0] && pair[1] <= range.end)
+                {
+                    piece.format.color = theme::LINK;
                 }
                 sections.push(piece);
             }

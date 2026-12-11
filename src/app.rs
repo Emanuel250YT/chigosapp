@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::db::{Db, Names};
-use crate::model::{Body, Chat, ChatId, ChatKind, Message, phone_label};
+use crate::model::{Body, Chat, ChatId, ChatKind, Message, jid_user, mention_tokens, phone_label};
 use crate::paths;
 use crate::session::{Activity, Command, Event};
 
@@ -499,6 +499,19 @@ impl App {
         if self.is_me(jid) {
             return "You".to_owned();
         }
+        self.known_name(jid).unwrap_or_else(|| {
+            phone_label(
+                self.names
+                    .aliases
+                    .get(jid)
+                    .map(String::as_str)
+                    .unwrap_or(jid),
+            )
+        })
+    }
+
+    /// The saved contact name, the chat's name or `~` and the profile name, when one is known.
+    fn known_name(&self, jid: &str) -> Option<String> {
         let pn = self
             .names
             .aliases
@@ -511,7 +524,7 @@ impl App {
             .get(pn)
             .or_else(|| self.names.saved.get(jid))
         {
-            return name.clone();
+            return Some(name.clone());
         }
         if let Some(name) = self
             .chats
@@ -519,17 +532,53 @@ impl App {
             .find(|c| c.id == pn)
             .and_then(|c| c.name.clone())
         {
-            return name;
+            return Some(name);
         }
-        if let Some(name) = self
-            .names
+        self.names
             .pushed
             .get(pn)
             .or_else(|| self.names.pushed.get(jid))
-        {
-            return format!("~{name}");
+            .map(|name| format!("~{name}"))
+    }
+
+    /// Text with each `@number` mention of a known person written `@Name`, plus the `@Name`s put
+    /// in (the bubble colors them). `mentioned` are the JIDs the message says it mentions; other
+    /// numbers are looked up as phone numbers and LIDs.
+    pub fn with_mentions(&self, text: &str, mentioned: &[String]) -> (String, Vec<String>) {
+        let tokens = mention_tokens(text);
+        if tokens.is_empty() {
+            return (text.to_owned(), Vec::new());
         }
-        phone_label(pn)
+        let mut out = String::with_capacity(text.len());
+        let mut names = Vec::new();
+        let mut last = 0;
+        for (range, user) in tokens {
+            let candidates = mentioned
+                .iter()
+                .filter(|jid| jid_user(jid) == user)
+                .cloned()
+                .chain([format!("{user}@s.whatsapp.net"), format!("{user}@lid")]);
+            let name = candidates.into_iter().find_map(|jid| {
+                if self.is_me(&jid) {
+                    Some(if self.my_name.is_empty() {
+                        "You".to_owned()
+                    } else {
+                        self.my_name.clone()
+                    })
+                } else {
+                    self.known_name(&jid)
+                }
+            });
+            if let Some(name) = name {
+                out.push_str(&text[last..range.start]);
+                let shown = format!("@{}", name.trim_start_matches('~'));
+                out.push_str(&shown);
+                names.push(shown);
+                last = range.end;
+            }
+        }
+        out.push_str(&text[last..]);
+        (out, names)
     }
 
     pub fn chat_title(&self, chat: &Chat) -> String {

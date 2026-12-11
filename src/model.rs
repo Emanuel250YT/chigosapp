@@ -269,6 +269,29 @@ pub fn bare_jid(jid: &str) -> String {
     }
 }
 
+/// Mentions as WhatsApp writes them in text: `@` and the person's number (or LID digits), not
+/// glued to a word before it (so `name@123.com` is left alone). Returns each token's byte range
+/// and its digits.
+pub fn mention_tokens(text: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    let mut found = Vec::new();
+    for (at, _) in text.match_indices('@') {
+        if text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric())
+        {
+            continue;
+        }
+        let digits = text[at + 1..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(&text[at + 1..], |end| &text[at + 1..at + 1 + end]);
+        if digits.len() >= 5 {
+            found.push((at..at + 1 + digits.len(), digits));
+        }
+    }
+    found
+}
+
 /// Wraps a JID inside stored notice text ("X added Y"); the window swaps it for the person's name
 /// when it draws, so the text follows contact names as they arrive.
 pub const PERSON: char = '\u{2063}';
@@ -323,6 +346,9 @@ mod tests {
             "+5491112345678"
         );
         assert_eq!(phone_label("123456789012345@lid"), "Unknown contact");
+        let tokens = mention_tokens("hola @5491112345678, mail a@1234567.com y @123");
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].1, "5491112345678");
         let text = format!("{} added {}", person("1@s.whatsapp.net"), person("2@lid"));
         assert_eq!(
             resolve_people(&text, |jid| jid.split('@').next().unwrap().to_owned()),

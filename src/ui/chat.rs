@@ -378,7 +378,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
             single_line(ui, &who, theme::bold(12.5), color, inner_max - 20.0),
             single_line(
                 ui,
-                &q.summary,
+                &app.with_mentions(&q.summary, &[]).0,
                 FontId::proportional(13.0),
                 theme::MUTED,
                 inner_max - 20.0,
@@ -467,7 +467,8 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
         _ => (None, theme::TEXT, false),
     };
     let rich = text.as_deref().map(|t| {
-        let mut rich = markup::layout(t, 14.5, text_color, inner_max);
+        let (t, names) = app.with_mentions(t, &m.mentions);
+        let mut rich = markup::layout(&t, 14.5, text_color, inner_max, &names);
         if italic {
             for section in &mut rich.job.sections {
                 section.format.italics = true;

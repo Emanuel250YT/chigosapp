@@ -36,6 +36,12 @@ fn reply(body: &str, quoted_id: &str, quoted_sender: &str, quoted_text: &str) ->
     wa::Message::text_with_context(body, context)
 }
 
+fn mention(body: &str, people: &[&str]) -> wa::Message {
+    let mut context = wa::ContextInfo::default();
+    context.mentioned_jid = people.iter().map(|p| (*p).to_owned()).collect();
+    wa::Message::text_with_context(body, context)
+}
+
 fn photo(caption: Option<&str>) -> wa::Message {
     let mut message = wa::Message::default();
     message.image_message = MessageField::some({
@@ -258,6 +264,13 @@ pub fn fill(db: &Db) {
         b.set_reaction(FUTBOL, &cancha, JUAN, "👍")?;
         b.set_reaction(FUTBOL, &cancha, LEO, "👍")?;
         b.set_reaction(FUTBOL, &cancha, ME, "🙏")?;
+        put(
+            FUTBOL,
+            JUAN,
+            minutes(9),
+            mention("@5491122222222 ¿traés los conos?", &[LEO]),
+            Status::None,
+        )?;
         put(
             FUTBOL,
             JUAN,

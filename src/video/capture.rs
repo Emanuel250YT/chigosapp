@@ -1,0 +1,826 @@
+//! Screen capture with DXGI Desktop Duplication, scaled into one NV12 picture for the encoder,
+//! with the mouse pointer drawn in (duplication leaves it out). Ported from Chigocord's screen
+//! sharing (same author, MIT).
+//!
+//! Full-screen games are captured too: entering or leaving full screen (or a mode change, a UAC
+//! prompt) invalidates the duplication, which is then made again, and anything else that goes
+//! wrong on the way is logged and retried instead of ending the share.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, anyhow, bail};
+use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter1,
+    IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo};
+use windows::core::Interface;
+
+use crate::video::color::{chroma, luma, nv12_len};
+
+/// A monitor that can be shared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Monitor {
+    /// Stable within a run: adapter and output order.
+    pub id: (u32, u32),
+    /// "Screen 1", "Screen 2": Windows' own display numbers.
+    pub name: String,
+    pub primary: bool,
+    /// Where it sits on the desktop, in pixels.
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Every monitor attached to the desktop, the primary one first.
+pub fn monitors() -> Vec<Monitor> {
+    let mut found = Vec::new();
+    // SAFETY: DXGI enumeration; every interface is owned by this function.
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return found;
+    };
+    for adapter_index in 0.. {
+        // SAFETY: as above.
+        let adapter = match unsafe { factory.EnumAdapters1(adapter_index) } {
+            Ok(adapter) => adapter,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(_) => continue,
+        };
+        for output_index in 0.. {
+            // SAFETY: as above.
+            let Ok(output) = (unsafe { adapter.EnumOutputs(output_index) }) else {
+                break;
+            };
+            // SAFETY: as above.
+            let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                continue;
+            };
+            if !desc.AttachedToDesktop.as_bool() {
+                continue;
+            }
+            let RECT {
+                left,
+                top,
+                right,
+                bottom,
+            } = desc.DesktopCoordinates;
+            let device = String::from_utf16_lossy(&desc.DeviceName);
+            let number = device
+                .trim_end_matches('\0')
+                .trim_start_matches(r"\\.\DISPLAY")
+                .to_owned();
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `info` is a correctly sized MONITORINFO.
+            let primary = unsafe { GetMonitorInfoW(desc.Monitor, &mut info) }.as_bool()
+                && info.dwFlags & 1 != 0;
+            found.push(Monitor {
+                id: (adapter_index, output_index),
+                name: format!("Screen {number}"),
+                primary,
+                left,
+                top,
+                width: (right - left).max(0) as u32,
+                height: (bottom - top).max(0) as u32,
+            });
+        }
+    }
+    found.sort_by_key(|m| (!m.primary, m.left, m.top));
+    found
+}
+
+/// A Direct3D device on one graphics card, shared by the monitors plugged into it.
+type Device = (u32, ID3D11Device, ID3D11DeviceContext);
+
+fn device_for(
+    factory: &IDXGIFactory1,
+    adapter_index: u32,
+    devices: &mut Vec<Device>,
+) -> anyhow::Result<(IDXGIAdapter1, Device)> {
+    // SAFETY: DXGI enumeration on a live factory.
+    let adapter: IDXGIAdapter1 =
+        unsafe { factory.EnumAdapters1(adapter_index) }.context("adapter")?;
+    if let Some(device) = devices.iter().find(|d| d.0 == adapter_index) {
+        return Ok((adapter, device.clone()));
+    }
+    let (device, context) = create_device(&adapter)?;
+    let device = (adapter_index, device, context);
+    devices.push(device.clone());
+    Ok((adapter, device))
+}
+
+fn create_device(adapter: &IDXGIAdapter1) -> anyhow::Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut device = None;
+    let mut context = None;
+    // SAFETY: creates a device on a live adapter into the two out slots.
+    unsafe {
+        D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    }
+    .context("Direct3D device")?;
+    let device: ID3D11Device = device.ok_or_else(|| anyhow!("no device"))?;
+    // A game can keep the graphics card busy; the copies of the screen should not wait behind it.
+    // Raising the priority needs rights a normal user may not have, and nothing changes then.
+    if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
+        // SAFETY: plain COM call on a live device.
+        let _ = unsafe { dxgi.SetGPUThreadPriority(7) };
+    }
+    Ok((device, context.ok_or_else(|| anyhow!("no context"))?))
+}
+
+/// Precomputed sampling for one monitor's downscale: for each output column and row, the source
+/// byte offsets averaged into it (a box filter of up to 4x4 samples, enough to keep text readable
+/// when shrinking), so the per-pixel work is integer adds.
+#[derive(Default)]
+struct Taps {
+    x: Vec<u32>,
+    y: Vec<u32>,
+    per_x: usize,
+    per_y: usize,
+    /// 65536 / samples, rounded up, so averaging is a multiply.
+    inverse: u32,
+}
+
+impl Taps {
+    /// For a `source` picture whose rows are `stride` bytes apart, shrunk to `target`.
+    fn new(source: (u32, u32), target: (u32, u32), stride: u32) -> Self {
+        let axis = |from: u32, to: u32, stride: u32| -> (Vec<u32>, usize) {
+            let to = to.max(1);
+            let factor = from as f32 / to as f32;
+            let per = (factor.ceil() as usize).clamp(1, 4);
+            let mut offsets = Vec::with_capacity(to as usize * per);
+            for o in 0..to {
+                for i in 0..per {
+                    let s = ((o as f32 + (i as f32 + 0.5) / per as f32) * factor) as u32;
+                    offsets.push(s.min(from.saturating_sub(1)) * stride);
+                }
+            }
+            (offsets, per)
+        };
+        let (x, per_x) = axis(source.0, target.0, 4);
+        let (y, per_y) = axis(source.1, target.1, stride);
+        let samples = (per_x * per_y) as u32;
+        Self {
+            x,
+            y,
+            per_x,
+            per_y,
+            inverse: 65536_u32.div_ceil(samples),
+        }
+    }
+
+    #[inline]
+    fn sample(&self, pixels: &[u8], ox: usize, oy: usize) -> (u32, u32, u32) {
+        let (mut b, mut g, mut r) = (0u32, 0u32, 0u32);
+        for &row in &self.y[oy * self.per_y..(oy + 1) * self.per_y] {
+            for &column in &self.x[ox * self.per_x..(ox + 1) * self.per_x] {
+                let p = (row + column) as usize;
+                b += u32::from(pixels[p]);
+                g += u32::from(pixels[p + 1]);
+                r += u32::from(pixels[p + 2]);
+            }
+        }
+        (
+            (b * self.inverse) >> 16,
+            (g * self.inverse) >> 16,
+            (r * self.inverse) >> 16,
+        )
+    }
+}
+
+/// One duplicated monitor and its last frame.
+struct Source {
+    monitor: Monitor,
+    adapter: IDXGIAdapter1,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    output: IDXGIOutput1,
+    duplication: Option<IDXGIOutputDuplication>,
+    /// The newest frame (BGRA) where the CPU can read it; it is scaled straight from there, with
+    /// no copy of the full-size screen in the process's memory.
+    staging: Option<ID3D11Texture2D>,
+    /// The staging texture's size.
+    size: (u32, u32),
+    /// Where it goes in the scaled picture.
+    target: Place,
+    taps: Taps,
+    /// The frame size and row pitch `taps` were made for.
+    taps_for: (u32, u32, u32),
+    /// The last problem logged and when, so one that repeats every frame is logged rarely.
+    trouble: Option<(String, Instant)>,
+    /// When the screen last changed, and whether a long quiet spell was logged.
+    updated: Instant,
+    quiet_logged: bool,
+    /// The graphics card was reset (a driver update or crash): a new device is needed.
+    device_lost: bool,
+    /// `DuplicateOutput1` failed once and that was logged.
+    first_version: bool,
+}
+
+impl Source {
+    fn open(
+        factory: &IDXGIFactory1,
+        monitor: &Monitor,
+        devices: &mut Vec<Device>,
+    ) -> anyhow::Result<Self> {
+        let (adapter, (_, device, context)) = device_for(factory, monitor.id.0, devices)?;
+        // SAFETY: DXGI enumeration on a live adapter.
+        let output: IDXGIOutput1 = unsafe { adapter.EnumOutputs(monitor.id.1) }
+            .context("output")?
+            .cast()?;
+        Ok(Self {
+            monitor: monitor.clone(),
+            adapter,
+            device,
+            context,
+            output,
+            duplication: None,
+            staging: None,
+            size: (0, 0),
+            target: (0, 0, 0, 0),
+            taps: Taps::default(),
+            taps_for: (0, 0, 0),
+            trouble: None,
+            updated: Instant::now(),
+            quiet_logged: false,
+            device_lost: false,
+            first_version: false,
+        })
+    }
+
+    /// Logs a capture problem: right away when it is new, then at most every ten seconds.
+    fn note(&mut self, problem: String) {
+        let repeat = self
+            .trouble
+            .as_ref()
+            .is_some_and(|(last, at)| *last == problem && at.elapsed() < Duration::from_secs(10));
+        if !repeat {
+            log::warn!("screen share {}: {problem}", self.monitor.name);
+            self.trouble = Some((problem, Instant::now()));
+        }
+    }
+
+    /// Something failed: the duplication (and the device, when the card was reset) is made
+    /// again on the next frame, and the share keeps the last picture meanwhile.
+    fn reset(&mut self, error: &windows::core::Error, during: &str) {
+        if matches!(
+            error.code(),
+            DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET
+        ) {
+            self.device_lost = true;
+        }
+        self.note(format!(
+            "{during}: {error} ({:#010x}); trying again",
+            error.code().0
+        ));
+        self.duplication = None;
+        self.staging = None;
+    }
+
+    /// Duplicates the output. `DuplicateOutput1` takes full-screen games and HDR screens whose
+    /// surfaces are not 8-bit BGRA and converts them; the first version may refuse those.
+    /// It only works for threads aware of each monitor's DPI, so this one is for the call.
+    fn duplicate(&mut self) -> windows::core::Result<IDXGIOutputDuplication> {
+        if let Ok(output) = self.output.cast::<IDXGIOutput5>() {
+            // SAFETY: the thread's DPI awareness is restored right after the call.
+            let before =
+                unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+            // SAFETY: duplicates a live output on its own adapter's device.
+            let duplicated =
+                unsafe { output.DuplicateOutput1(&self.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM]) };
+            if !before.is_invalid() {
+                // SAFETY: restores the context read above.
+                unsafe { SetThreadDpiAwarenessContext(before) };
+            }
+            match duplicated {
+                Ok(duplication) => return Ok(duplication),
+                Err(error) if !self.first_version => {
+                    self.first_version = true;
+                    log::warn!(
+                        "screen share {}: DuplicateOutput1: {error}; using DuplicateOutput",
+                        self.monitor.name
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+        // SAFETY: duplicates a live output on its own adapter's device.
+        unsafe { self.output.DuplicateOutput(&self.device) }
+    }
+
+    /// Copies the newest frame into the staging texture; `false` when the screen did not change.
+    fn poll(&mut self) -> bool {
+        if self.device_lost {
+            match create_device(&self.adapter) {
+                Ok((device, context)) => {
+                    (self.device, self.context) = (device, context);
+                    self.device_lost = false;
+                    self.note(
+                        "made a new Direct3D device after the graphics card was reset".into(),
+                    );
+                }
+                Err(error) => {
+                    self.note(format!("new Direct3D device: {error:#}"));
+                    return false;
+                }
+            }
+        }
+        if self.duplication.is_none() {
+            // Fails while a secure desktop (UAC, lock screen) is shown or during a mode change;
+            // tried again next frame.
+            match self.duplicate() {
+                Ok(duplication) => {
+                    if self.trouble.take().is_some() {
+                        log::warn!("screen share {}: duplicating again", self.monitor.name);
+                    }
+                    self.duplication = Some(duplication);
+                }
+                Err(error) => {
+                    self.reset(&error, "DuplicateOutput");
+                    return false;
+                }
+            }
+        }
+        let Some(duplication) = self.duplication.clone() else {
+            return false;
+        };
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        // SAFETY: acquires without waiting; released below whenever it succeeded.
+        match unsafe { duplication.AcquireNextFrame(0, &mut info, &mut resource) } {
+            Ok(()) => {}
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                // A screen can be still for long, but a full-screen game that is never seen
+                // looks just like it: say so in the log once.
+                if !self.quiet_logged && self.updated.elapsed() > Duration::from_secs(15) {
+                    self.quiet_logged = true;
+                    log::info!(
+                        "screen share {}: no screen updates for 15 s",
+                        self.monitor.name
+                    );
+                }
+                return false;
+            }
+            Err(error) => {
+                // ACCESS_LOST is the usual one: a full-screen switch or a mode change.
+                drop(duplication);
+                self.reset(&error, "AcquireNextFrame");
+                return false;
+            }
+        }
+        // Only the pointer moved: the picture is the same, and the pointer is drawn separately.
+        let changed = info.LastPresentTime != 0;
+        let copied = if changed { self.copy(resource) } else { Ok(()) };
+        // SAFETY: the frame acquired above.
+        unsafe {
+            let _ = duplication.ReleaseFrame();
+        }
+        if let Err(error) = copied {
+            drop(duplication);
+            self.reset(&error, "copy");
+            return false;
+        }
+        if changed {
+            self.updated = Instant::now();
+            if std::mem::take(&mut self.quiet_logged) {
+                log::info!(
+                    "screen share {}: the screen changes again",
+                    self.monitor.name
+                );
+            }
+        }
+        changed
+    }
+
+    fn copy(&mut self, resource: Option<IDXGIResource>) -> windows::core::Result<()> {
+        let texture: ID3D11Texture2D = resource
+            .ok_or_else(|| windows::core::Error::from(DXGI_ERROR_ACCESS_LOST))?
+            .cast()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: reads the description of a live texture.
+        unsafe { texture.GetDesc(&mut desc) };
+        if self.size != (desc.Width, desc.Height) {
+            // First frame, or the screen's mode changed.
+            self.staging = None;
+            self.size = (desc.Width, desc.Height);
+        }
+        if self.staging.is_none() {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                BindFlags: 0,
+                MiscFlags: 0,
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                ..desc
+            };
+            let mut staging = None;
+            // SAFETY: creates a texture on the live device into the out slot.
+            unsafe {
+                self.device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+            }?;
+            self.staging = staging;
+        }
+        if let Some(staging) = &self.staging {
+            // SAFETY: both textures live on this device and have the same size and format.
+            unsafe { self.context.CopyResource(staging, &texture) };
+        }
+        Ok(())
+    }
+
+    /// Scales the newest frame into its place in `nv12`, reading the staging texture in place.
+    fn scale(&mut self, nv12: &mut [u8], width: u32) {
+        let Some(staging) = self.staging.clone() else {
+            return;
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: maps a staging texture created for CPU reads.
+        if let Err(error) = unsafe {
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        } {
+            self.reset(&error, "map");
+            return;
+        }
+        let (w, h) = self.size;
+        let pitch = mapped.RowPitch;
+        if self.taps_for != (w, h, pitch) {
+            self.taps = Taps::new((w, h), (self.target.2, self.target.3), pitch);
+            self.taps_for = (w, h, pitch);
+        }
+        // SAFETY: the texture stays mapped for reading until the Unmap below, and a mapped 2D
+        // texture is `RowPitch` bytes per row for each of its `h` rows.
+        let pixels = unsafe {
+            std::slice::from_raw_parts(mapped.pData as *const u8, pitch as usize * h as usize)
+        };
+        scale_into_nv12(self.target, &self.taps, pixels, nv12, width);
+        // SAFETY: unmaps what was mapped above.
+        unsafe { self.context.Unmap(&staging, 0) };
+    }
+}
+
+/// The chosen monitors, captured and scaled into one picture of at most `max` pixels.
+pub struct Capturer {
+    sources: Vec<Source>,
+    width: u32,
+    height: u32,
+    /// The monitors without the pointer, redrawn only when a screen changes.
+    nv12: Vec<u8>,
+    /// What is encoded: `nv12` with the pointer on top.
+    out: Vec<u8>,
+    fresh: bool,
+}
+
+impl Capturer {
+    pub fn new(chosen: &[Monitor], max: (u32, u32)) -> anyhow::Result<Self> {
+        if chosen.is_empty() {
+            bail!("no screen chosen");
+        }
+        // SAFETY: creates a DXGI factory owned by this function.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.context("DXGI")?;
+        let mut devices = Vec::new();
+        let mut sources = chosen
+            .iter()
+            .map(|m| Source::open(&factory, m, &mut devices))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let (width, height) = layout(&mut sources, max);
+        let nv12 = vec![0; nv12_len(width, height)];
+        let out = nv12.clone();
+        let mut capturer = Self {
+            sources,
+            width,
+            height,
+            nv12,
+            out,
+            fresh: true,
+        };
+        capturer.clear();
+        Ok(capturer)
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn clear(&mut self) {
+        let luma = (self.width * self.height) as usize;
+        self.nv12[..luma].fill(16);
+        self.nv12[luma..].fill(128);
+    }
+
+    /// The current picture, NV12. Only monitors whose screen changed are scaled again.
+    pub fn frame(&mut self) -> &[u8] {
+        let fresh = std::mem::take(&mut self.fresh);
+        for source in &mut self.sources {
+            if source.poll() || fresh {
+                source.scale(&mut self.nv12, self.width);
+            }
+        }
+        self.out.copy_from_slice(&self.nv12);
+        self.draw_pointer();
+        &self.out
+    }
+
+    /// Draws an arrow where the mouse is, on whichever chosen monitor has it.
+    fn draw_pointer(&mut self) {
+        let mut info = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `info` is a correctly sized CURSORINFO.
+        if unsafe { GetCursorInfo(&mut info) }.is_err() || info.flags.0 & CURSOR_SHOWING.0 == 0 {
+            return;
+        }
+        let (x, y) = (info.ptScreenPos.x, info.ptScreenPos.y);
+        let Some(source) = self.sources.iter().find(|s| {
+            let m = &s.monitor;
+            x >= m.left && y >= m.top && x < m.left + m.width as i32 && y < m.top + m.height as i32
+        }) else {
+            return;
+        };
+        let m = &source.monitor;
+        let (tx, ty, tw, _) = source.target;
+        let scale = tw as f32 / m.width as f32;
+        let px = tx as f32 + (x - m.left) as f32 * scale;
+        let py = ty as f32 + (y - m.top) as f32 * scale;
+        // Shrunk with its monitor, but never so small it disappears.
+        draw_arrow(
+            &mut self.out,
+            self.width,
+            self.height,
+            px,
+            py,
+            scale.max(0.75),
+        );
+    }
+}
+
+/// The classic pointer: `#` outline, `.` fill.
+const ARROW: [&str; 19] = [
+    "#           ",
+    "##          ",
+    "#.#         ",
+    "#..#        ",
+    "#...#       ",
+    "#....#      ",
+    "#.....#     ",
+    "#......#    ",
+    "#.......#   ",
+    "#........#  ",
+    "#.........# ",
+    "#......#####",
+    "#...#..#    ",
+    "#..##..#    ",
+    "#.#  #..#   ",
+    "##   #..#   ",
+    "#     #..#  ",
+    "      #..#  ",
+    "       ##   ",
+];
+
+fn draw_arrow(nv12: &mut [u8], width: u32, height: u32, x: f32, y: f32, scale: f32) {
+    let (w, h) = (width as usize, height as usize);
+    let size_x = (ARROW[0].len() as f32 * scale).ceil() as usize;
+    let size_y = (ARROW.len() as f32 * scale).ceil() as usize;
+    let (left, top) = (x.max(0.0) as usize, y.max(0.0) as usize);
+    let luma = w * h;
+    for oy in top..(top + size_y).min(h) {
+        for ox in left..(left + size_x).min(w) {
+            let row = ((oy - top) as f32 / scale) as usize;
+            let column = ((ox - left) as f32 / scale) as usize;
+            let value = match ARROW.get(row).and_then(|r| r.as_bytes().get(column)) {
+                Some(b'#') => 16,
+                Some(b'.') => 235,
+                _ => continue,
+            };
+            nv12[oy * w + ox] = value;
+            // Black and white have no color.
+            let chroma = luma + (oy / 2) * w + (ox & !1);
+            nv12[chroma] = 128;
+            nv12[chroma + 1] = 128;
+        }
+    }
+}
+
+/// Where a monitor goes in the picture: left, top, width, height.
+type Place = (u32, u32, u32, u32);
+
+/// Where each monitor goes in the picture, and the picture's size.
+fn layout(sources: &mut [Source], max: (u32, u32)) -> (u32, u32) {
+    let sizes: Vec<(u32, u32)> = sources
+        .iter()
+        .map(|s| (s.monitor.width, s.monitor.height))
+        .collect();
+    let (size, targets) = grid(&sizes, max);
+    for (source, target) in sources.iter_mut().zip(targets) {
+        source.target = target;
+        // Made for the frame once its size and row pitch are known.
+        source.taps_for = (0, 0, 0);
+    }
+    size
+}
+
+/// A grid as close to 16:9 as the count allows (one monitor alone, two side by side, three or four
+/// in two rows, the last row centered), each monitor filling its cell in its own proportions,
+/// scaled down to fit `max` keeping the aspect ratio. Widths are multiples of 16 and heights of 8,
+/// which every hardware encoder takes; positions and sizes are even, as NV12 needs.
+fn grid(sizes: &[(u32, u32)], max: (u32, u32)) -> ((u32, u32), Vec<Place>) {
+    let count = sizes.len().max(1);
+    let columns = (count as f64).sqrt().ceil() as usize;
+    let rows = count.div_ceil(columns);
+    let cell_w = f64::from(sizes.iter().map(|s| s.0).max().unwrap_or(16).max(2));
+    let cell_h = f64::from(sizes.iter().map(|s| s.1).max().unwrap_or(16).max(2));
+    let (span_w, span_h) = (cell_w * columns as f64, cell_h * rows as f64);
+    let fit = (f64::from(max.0) / span_w)
+        .min(f64::from(max.1) / span_h)
+        .min(1.0);
+    let width = ((span_w * fit) as u32 & !15).max(16);
+    let height = ((span_h * fit) as u32 & !7).max(8);
+    let scale = (f64::from(width) / span_w).min(f64::from(height) / span_h);
+    let origin_x = (f64::from(width) - span_w * scale) / 2.0;
+    let origin_y = (f64::from(height) - span_h * scale) / 2.0;
+    let even = |v: f64| (v.max(0.0) as u32) & !1;
+    let targets = sizes
+        .iter()
+        .enumerate()
+        .map(|(i, &(mw, mh))| {
+            let (row, column) = (i / columns, i % columns);
+            let in_row = if row == rows - 1 {
+                count - row * columns
+            } else {
+                columns
+            };
+            let shift = (columns - in_row) as f64 * cell_w * scale / 2.0;
+            let fill = (cell_w / f64::from(mw.max(1))).min(cell_h / f64::from(mh.max(1)));
+            let (w, h) = (f64::from(mw) * fill * scale, f64::from(mh) * fill * scale);
+            let x = even(
+                origin_x + shift + column as f64 * cell_w * scale + (cell_w * scale - w) / 2.0,
+            );
+            let y = even(origin_y + row as f64 * cell_h * scale + (cell_h * scale - h) / 2.0);
+            (x, y, even(w).min(width - x), even(h).min(height - y))
+        })
+        .collect();
+    ((width, height), targets)
+}
+
+/// Area-averaged downscale of one monitor into its place in the NV12 picture, two output rows
+/// (one chroma row) at a time, spread over a few threads.
+fn scale_into_nv12(target: Place, taps: &Taps, pixels: &[u8], nv12: &mut [u8], width: u32) {
+    let (tx, ty, tw, th) = target;
+    if tw < 2 || th < 2 || taps.x.is_empty() {
+        return;
+    }
+    let (tx, tw) = (tx as usize, tw as usize);
+    let height = nv12.len() * 2 / 3 / width as usize;
+    let (luma_plane, chroma_plane) = nv12.split_at_mut(width as usize * height);
+    let w = width as usize;
+    let first_pair = (ty / 2) as usize;
+    let pairs = (th / 2) as usize;
+    let luma_rows = luma_plane.chunks_mut(w * 2).skip(first_pair).take(pairs);
+    let chroma_rows = chroma_plane.chunks_mut(w).skip(first_pair).take(pairs);
+    let mut jobs: Vec<(usize, &mut [u8], &mut [u8])> = luma_rows
+        .zip(chroma_rows)
+        .enumerate()
+        .map(|(i, (l, c))| (i, l, c))
+        .collect();
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 4);
+    let per = jobs.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for chunk in jobs.chunks_mut(per) {
+            scope.spawn(|| {
+                for (pair, luma_rows, chroma_row) in chunk.iter_mut() {
+                    let oy = *pair * 2;
+                    let (top, bottom) = luma_rows.split_at_mut(w);
+                    for ox in (0..tw).step_by(2) {
+                        let x = tx + ox;
+                        let (b0, g0, r0) = taps.sample(pixels, ox, oy);
+                        let (b1, g1, r1) = taps.sample(pixels, ox + 1, oy);
+                        let (b2, g2, r2) = taps.sample(pixels, ox, oy + 1);
+                        let (b3, g3, r3) = taps.sample(pixels, ox + 1, oy + 1);
+                        top[x] = luma(b0, g0, r0);
+                        top[x + 1] = luma(b1, g1, r1);
+                        bottom[x] = luma(b2, g2, r2);
+                        bottom[x + 1] = luma(b3, g3, r3);
+                        let (u, v) = chroma(
+                            (b0 + b1 + b2 + b3) >> 2,
+                            (g0 + g1 + g2 + g3) >> 2,
+                            (r0 + r1 + r2 + r3) >> 2,
+                        );
+                        chroma_row[x] = u;
+                        chroma_row[x + 1] = v;
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::video::capture::{Taps, draw_arrow, grid};
+    use crate::video::color::nv12_len;
+
+    #[test]
+    fn a_1080p_monitor_fills_720p() {
+        let ((w, h), targets) = grid(&[(1920, 1080)], (1280, 720));
+        assert_eq!((w, h), (1280, 720));
+        assert_eq!(targets, vec![(0, 0, 1280, 720)]);
+    }
+
+    #[test]
+    fn other_shapes_keep_their_aspect_and_even_sizes() {
+        for monitor in [
+            (2560, 1080),
+            (1366, 768),
+            (1080, 1920),
+            (3440, 1440),
+            (1280, 1024),
+        ] {
+            let ((w, h), targets) = grid(&[monitor], (1280, 720));
+            assert!(w <= 1280 && h <= 720, "{monitor:?} -> {w}x{h}");
+            assert!(w.is_multiple_of(16) && h.is_multiple_of(8));
+            let (x, y, tw, th) = targets[0];
+            assert!([x, y, tw, th].iter().all(|v| v.is_multiple_of(2)));
+            let source = f64::from(monitor.0) / f64::from(monitor.1);
+            let placed = f64::from(tw) / f64::from(th);
+            assert!(
+                (source - placed).abs() / source < 0.03,
+                "{monitor:?}: {placed}"
+            );
+        }
+    }
+
+    #[test]
+    fn small_monitors_are_not_enlarged() {
+        let ((w, h), _) = grid(&[(800, 600)], (1280, 720));
+        assert_eq!((w, h), (800, 600));
+    }
+
+    #[test]
+    fn the_pointer_stays_inside_the_picture() {
+        let (w, h) = (64, 32);
+        let mut picture = vec![0; nv12_len(w, h)];
+        draw_arrow(&mut picture, w, h, 58.0, 26.0, 1.0);
+        assert_eq!(picture[26 * 64 + 58], 16);
+        assert_eq!(picture[27 * 64 + 59], 16);
+        assert_eq!(picture[28 * 64 + 59], 235);
+    }
+
+    #[test]
+    fn halving_averages_each_two_by_two_block() {
+        // A 4x2 BGRA picture: a white block and a black block, shrunk to 2x1.
+        let mut pixels = vec![0u8; 4 * 2 * 4];
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            pixels[(y * 4 + x) * 4..(y * 4 + x) * 4 + 3].copy_from_slice(&[255, 255, 255]);
+        }
+        pixels[(2 * 4) + 2] = 200;
+        let taps = Taps::new((4, 2), (2, 1), 16);
+        assert_eq!(taps.sample(&pixels, 0, 0), (255, 255, 255));
+        assert_eq!(taps.sample(&pixels, 1, 0), (0, 0, 50));
+    }
+
+    #[test]
+    fn padded_rows_from_the_graphics_card_sample_the_same() {
+        // The same 4x2 picture with each row padded to 24 bytes, as a mapped texture may be.
+        let mut tight = vec![0u8; 4 * 2 * 4];
+        let mut padded = vec![0xee_u8; 24 * 2];
+        for (i, value) in (0..32u8).enumerate() {
+            let (y, x) = (i / 16, i % 16);
+            tight[i] = value * 7;
+            padded[y * 24 + x] = value * 7;
+        }
+        let (a, b) = (Taps::new((4, 2), (2, 1), 16), Taps::new((4, 2), (2, 1), 24));
+        for ox in 0..2 {
+            assert_eq!(a.sample(&tight, ox, 0), b.sample(&padded, ox, 0));
+        }
+    }
+}

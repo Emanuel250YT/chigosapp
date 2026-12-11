@@ -12,6 +12,8 @@ publish = false
 
 [dependencies]
 anyhow = "1"
+# The call ports (`whatsapp_rust::voip::VideoSource`/`VideoSink`) are async-channel endpoints.
+async-channel = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 egui = { version = "0.38", default-features = false }
@@ -29,7 +31,30 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
 # The 0.8.0 release fails group sends since WhatsApp's 2026-12-07 server change (upstream #2233,
 # #2256); main carries the fixes until 0.9 is published.
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "70fd9c61d1caabebb55ebb62a09fb43af7546d93" }
+# `voip` brings calls: the media engine, the relay transport and Opus (libopus, built with CMake).
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "70fd9c61d1caabebb55ebb62a09fb43af7546d93", features = ["voip"] }
+
+# Call video: DXGI Desktop Duplication for screen sharing, Media Foundation for H.264.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# The screen share test reports the process's CPU time and memory.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [build-dependencies]
 embed-resource = "3"

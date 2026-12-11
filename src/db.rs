@@ -5,19 +5,20 @@
 //! downloaded later and better renderers apply to old messages too.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use whatsapp_rust::prelude::ProtoMessage;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::convert::{Parsed, body_of, parse};
+use crate::convert::{Parsed, body_of, link_of, parse};
 
 mod stickers;
 use crate::model::{
-    Body, Chat, ChatKind, Message, Reaction, ReceiptCounts, Shared, Status, bare_jid,
+    Body, Chat, ChatKind, LinkPreview, Message, Reaction, ReceiptCounts, Shared, Status, bare_jid,
     is_masked_number,
 };
 pub use stickers::Section;
@@ -80,6 +81,22 @@ CREATE TABLE IF NOT EXISTS receipts (
     status INTEGER NOT NULL,
     PRIMARY KEY (chat, id, reader)
 ) WITHOUT ROWID;
+-- What each message can be found by, folded (crate::search::fold), kept apart from the messages
+-- so a search reads only this compact table, newest first along its key.
+CREATE TABLE IF NOT EXISTS search (
+    chat TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    PRIMARY KEY (chat, ts, id)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS search_drop AFTER DELETE ON messages BEGIN
+    DELETE FROM search WHERE chat = old.chat AND ts = old.ts AND id = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS search_move AFTER UPDATE OF chat ON messages BEGIN
+    UPDATE OR REPLACE search SET chat = new.chat
+    WHERE chat = old.chat AND ts = old.ts AND id = old.id;
+END;
 ";
 
 /// Columns added after the first release, and data written before a rule changed.
@@ -168,6 +185,8 @@ pub struct Names {
 
 pub struct Db {
     conn: Mutex<Connection>,
+    /// The file, for opening more connections to it; `None` in memory.
+    path: Option<PathBuf>,
 }
 
 impl Db {
@@ -181,6 +200,7 @@ impl Db {
         migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            path: Some(path.to_path_buf()),
         })
     }
 
@@ -191,7 +211,15 @@ impl Db {
         migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            path: None,
         })
+    }
+
+    /// Another connection to the same file, for work on threads of its own (searches, sorting
+    /// media, filling in search text): the window's reads never wait behind it. `None` for a
+    /// store in memory, which has only the one connection.
+    pub fn another(&self) -> Result<Option<Db>> {
+        self.path.as_deref().map(Db::open).transpose()
     }
 
     /// The connection itself, for tests that set up odd states.
@@ -256,53 +284,63 @@ impl Db {
         )?;
         let rows = stmt.query_map(
             params![chat, before.unwrap_or(i64::MAX), limit as i64],
-            |row| {
-                Ok(Row {
-                    id: row.get(0)?,
-                    sender: row.get(1)?,
-                    push_name: row.get(2)?,
-                    from_me: row.get::<_, i64>(3)? != 0,
-                    ts: row.get(4)?,
-                    status: Status::from_code(row.get(5)?),
-                    deleted: row.get::<_, i64>(6)? != 0,
-                    notice: row.get(7)?,
-                    raw: row.get(8)?,
-                    edit: row.get(9)?,
-                })
-            },
+            Row::read,
         )?;
         let mut messages: Vec<Message> = rows
             .filter_map(|row| row.ok())
             .filter_map(|row| row.into_message(chat))
             .collect();
         messages.reverse();
-        if let Some(oldest) = messages.first().map(|m| m.ts) {
-            let mut stmt = conn.prepare(
-                "SELECT r.target, r.sender, r.emoji FROM reactions r
-                 JOIN messages m ON m.chat = r.chat AND m.id = r.target
-                 WHERE r.chat = ?1 AND m.ts >= ?2 AND m.ts < ?3",
-            )?;
-            let mut by_target: HashMap<String, Vec<Reaction>> = HashMap::new();
-            let rows =
-                stmt.query_map(params![chat, oldest, before.unwrap_or(i64::MAX)], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        Reaction {
-                            sender: row.get(1)?,
-                            emoji: row.get(2)?,
-                        },
-                    ))
-                })?;
-            for (target, reaction) in rows.flatten() {
-                by_target.entry(target).or_default().push(reaction);
-            }
-            for message in &mut messages {
-                if let Some(reactions) = by_target.remove(&message.id) {
-                    message.reactions = reactions;
-                }
-            }
-        }
+        add_reactions(&conn, chat, &mut messages)?;
         Ok(messages)
+    }
+
+    /// Up to `limit` messages of a chat from `from` (Unix seconds, inclusive) on, oldest first.
+    pub fn messages_from(&self, chat: &str, from: i64, limit: usize) -> Result<Vec<Message>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, sender, push_name, from_me, ts, status, deleted, notice, raw, edit
+             FROM messages WHERE chat = ?1 AND ts >= ?2 ORDER BY ts, rowid LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![chat, from, limit as i64], Row::read)?;
+        let mut messages: Vec<Message> = rows
+            .filter_map(|row| row.ok())
+            .filter_map(|row| row.into_message(chat))
+            .collect();
+        add_reactions(&conn, chat, &mut messages)?;
+        Ok(messages)
+    }
+
+    /// The messages around one of them, to jump to it: up to `half` older ones, then it and up
+    /// to `half` newer ones, oldest first; and whether older and newer ones are left out.
+    /// `None` when the message is not stored.
+    pub fn messages_around(
+        &self,
+        chat: &str,
+        id: &str,
+        half: usize,
+    ) -> Result<Option<(Vec<Message>, bool, bool)>> {
+        let ts: Option<i64> = self
+            .lock()
+            .query_row(
+                "SELECT ts FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(ts) = ts else { return Ok(None) };
+        let mut around = self.messages(chat, Some(ts), half)?;
+        let has_older = around.len() == half;
+        let mut newer = self.messages_from(chat, ts, half + 1)?;
+        let has_newer = newer.len() > half;
+        newer.truncate(half);
+        if !newer.iter().any(|m| m.id == id)
+            && let Some(target) = self.message(chat, id)?
+        {
+            newer.insert(0, target);
+        }
+        around.extend(newer);
+        Ok(Some((around, has_older, has_newer)))
     }
 
     pub fn message(&self, chat: &str, id: &str) -> Result<Option<Message>> {
@@ -531,30 +569,234 @@ impl Db {
 
     /// A chat's newest `limit` media, docs or links, newest first.
     pub fn shared(&self, chat: &str, kind: Shared, limit: usize) -> Result<Vec<Message>> {
+        self.shared_page(chat, kind, &SharedFilter::default(), None, limit)
+    }
+
+    /// One page of a chat's media, docs or links that pass `filter`, newest first: up to
+    /// `limit` older than `after` (the last one shown: its time and id), or the newest ones.
+    pub fn shared_page(
+        &self,
+        chat: &str,
+        kind: Shared,
+        filter: &SharedFilter,
+        after: Option<(i64, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, sender, push_name, from_me, ts, status, deleted, notice, raw, edit
-             FROM messages WHERE chat = ?1 AND shared = ?2 AND deleted = 0
-             ORDER BY ts DESC LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![chat, kind.code(), limit as i64], |row| {
-            Ok(Row {
-                id: row.get(0)?,
-                sender: row.get(1)?,
-                push_name: row.get(2)?,
-                from_me: row.get::<_, i64>(3)? != 0,
-                ts: row.get(4)?,
-                status: Status::from_code(row.get(5)?),
-                deleted: row.get::<_, i64>(6)? != 0,
-                notice: row.get(7)?,
-                raw: row.get(8)?,
-                edit: row.get(9)?,
-            })
-        })?;
+        let mut sql = String::from(
+            "SELECT m.id, m.sender, m.push_name, m.from_me, m.ts, m.status, m.deleted, m.notice,
+                    m.raw, m.edit
+             FROM messages m",
+        );
+        if !filter.text.is_empty() {
+            sql.push_str(" LEFT JOIN search s ON s.chat = m.chat AND s.ts = m.ts AND s.id = m.id");
+        }
+        sql.push_str(" WHERE m.chat = ? AND m.shared = ? AND m.deleted = 0");
+        let mut values: Vec<Value> = vec![chat.to_owned().into(), kind.code().into()];
+        if let Some((ts, id)) = after {
+            let rowid: Option<i64> = conn
+                .query_row(
+                    "SELECT rowid FROM messages WHERE chat = ?1 AND id = ?2",
+                    params![chat, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match rowid {
+                Some(rowid) => {
+                    sql.push_str(" AND (m.ts < ? OR (m.ts = ? AND m.rowid < ?))");
+                    values.extend([ts.into(), ts.into(), rowid.into()]);
+                }
+                None => {
+                    sql.push_str(" AND m.ts < ?");
+                    values.push(ts.into());
+                }
+            }
+        }
+        if !filter.text.is_empty() {
+            let mut any = vec!["instr(s.text, ?) > 0".to_owned()];
+            values.push(filter.text.clone().into());
+            if !filter.senders.is_empty() {
+                let marks = vec!["?"; filter.senders.len()].join(", ");
+                any.push(format!("m.sender IN ({marks})"));
+                values.extend(filter.senders.iter().map(|s| Value::from(s.clone())));
+            }
+            if filter.mine {
+                any.push("m.from_me = 1".to_owned());
+            }
+            sql.push_str(&format!(" AND ({})", any.join(" OR ")));
+        }
+        sql.push_str(" ORDER BY m.ts DESC, m.rowid DESC LIMIT ?");
+        values.push((limit as i64).into());
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(values), Row::read)?;
         Ok(rows
             .filter_map(|row| row.ok())
             .filter_map(|row| row.into_message(chat))
             .collect())
+    }
+
+    /// Who sent a chat's media, docs or links (each sender once, with whether it is us), for
+    /// finding them by name.
+    pub fn shared_senders(&self, chat: &str, kind: Shared) -> Result<Vec<(String, bool)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT sender, from_me FROM messages
+             WHERE chat = ?1 AND shared = ?2 AND deleted = 0",
+        )?;
+        let rows = stmt.query_map(params![chat, kind.code()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+        })?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// A chat's messages that hold `query` (folded, see [`crate::search::query`]) in their
+    /// text, caption, file, contact or place name, poll question or link title: up to `limit`,
+    /// newest first, older than `after` (the last one shown: its time and id) when given.
+    /// Messages stored before search existed are only found once [`Db::index_search`] ran.
+    pub fn search(
+        &self,
+        chat: &str,
+        query: &str,
+        after: Option<(i64, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock();
+        let (ts, id) = after.unwrap_or((i64::MAX, ""));
+        let ids: Vec<String> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id FROM search
+                 WHERE chat = ?1 AND (ts < ?2 OR (ts = ?2 AND id < ?3)) AND instr(text, ?4) > 0
+                 ORDER BY ts DESC, id DESC LIMIT ?5",
+            )?;
+            stmt.query_map(params![chat, ts, id, query, limit as i64], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, sender, push_name, from_me, ts, status, deleted, notice, raw, edit
+             FROM messages WHERE chat = ?1 AND id = ?2",
+        )?;
+        let mut found = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let row = stmt.query_row(params![chat, id], Row::read).optional()?;
+            if let Some(message) = row.and_then(|row| row.into_message(chat))
+                && !matches!(message.body, Body::Deleted | Body::Notice(_))
+            {
+                found.push(message);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Fills in the search text of messages stored without it (by a version before search,
+    /// or one that did not keep it), of one chat or of all. Works in chunks, decoding outside
+    /// the lock; returns how many it filled in.
+    pub fn index_search(&self, chat: Option<&str>) -> Result<usize> {
+        const CHUNK: i64 = 1000;
+        let mut total = 0;
+        // All chats walk the table in rowid order; one chat walks its time index. Either way
+        // the walk only goes forward.
+        let mut cursor = (i64::MIN, i64::MIN);
+        loop {
+            type Unsearched = (
+                i64,
+                String,
+                String,
+                i64,
+                i64,
+                Option<Vec<u8>>,
+                Option<Vec<u8>>,
+            );
+            let rows: Vec<Unsearched> = {
+                let conn = self.lock();
+                let read = |row: &rusqlite::Row<'_>| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                };
+                let missing = "NOT EXISTS (SELECT 1 FROM search s
+                                WHERE s.chat = m.chat AND s.ts = m.ts AND s.id = m.id)";
+                match chat {
+                    Some(chat) => {
+                        let mut stmt = conn.prepare_cached(&format!(
+                            "SELECT m.rowid, m.chat, m.id, m.ts, m.deleted, m.raw, m.edit
+                             FROM messages m
+                             WHERE m.chat = ?1 AND (m.ts > ?2 OR (m.ts = ?2 AND m.rowid > ?3))
+                                AND {missing}
+                             ORDER BY m.ts, m.rowid LIMIT ?4"
+                        ))?;
+                        stmt.query_map(params![chat, cursor.0, cursor.1, CHUNK], read)?
+                            .collect::<rusqlite::Result<_>>()?
+                    }
+                    None => {
+                        let mut stmt = conn.prepare_cached(&format!(
+                            "SELECT m.rowid, m.chat, m.id, m.ts, m.deleted, m.raw, m.edit
+                             FROM messages m WHERE m.rowid > ?1 AND {missing}
+                             ORDER BY m.rowid LIMIT ?2"
+                        ))?;
+                        stmt.query_map(params![cursor.1, CHUNK], read)?
+                            .collect::<rusqlite::Result<_>>()?
+                    }
+                }
+            };
+            let Some(last) = rows.last() else {
+                return Ok(total);
+            };
+            cursor = (last.3, last.0);
+            let texts: Vec<(String, i64, String, String)> = rows
+                .into_iter()
+                .map(|(_, chat, id, ts, deleted, raw, edit)| {
+                    let text = if deleted != 0 {
+                        String::new()
+                    } else {
+                        search_text(raw.as_deref(), edit.as_deref())
+                    };
+                    (chat, ts, id, text)
+                })
+                .collect();
+            self.batch(|b| {
+                // A message changed (edited, deleted) meanwhile keeps the text that change wrote.
+                let mut stmt = b.conn.prepare_cached(
+                    "INSERT OR IGNORE INTO search (chat, ts, id, text)
+                     SELECT ?1, ?2, ?3, ?4
+                     WHERE EXISTS (SELECT 1 FROM messages WHERE chat = ?1 AND id = ?3)",
+                )?;
+                for (chat, ts, id, text) in &texts {
+                    stmt.execute(params![chat, ts, id, text])?;
+                }
+                Ok(())
+            })?;
+            total += texts.len();
+        }
+    }
+
+    /// Whether every stored message has its search text: a quick count, so the walk of
+    /// [`Db::index_search`] only runs when something is missing. Drops search rows whose
+    /// message is gone, if any.
+    pub fn search_is_complete(&self) -> Result<bool> {
+        let conn = self.lock();
+        let (messages, searchable): (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM search)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if searchable > messages {
+            conn.execute(
+                "DELETE FROM search WHERE NOT EXISTS
+                    (SELECT 1 FROM messages m WHERE m.chat = search.chat AND m.id = search.id)",
+                [],
+            )?;
+            return Ok(false);
+        }
+        Ok(searchable == messages)
     }
 
     /// How many media, docs and links a chat holds (after [`Db::classify_shared`]).
@@ -569,7 +811,7 @@ impl Db {
     /// Forgets everything: used when the phone unlinks this device.
     pub fn wipe(&self) -> Result<()> {
         self.lock().execute_batch(
-            "DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities; DELETE FROM stickers;",
+            "DELETE FROM search; DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities; DELETE FROM stickers;",
         )?;
         Ok(())
     }
@@ -593,15 +835,34 @@ struct Row {
 }
 
 impl Row {
+    /// Reads the columns `id, sender, push_name, from_me, ts, status, deleted, notice, raw,
+    /// edit`, in that order.
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Row {
+            id: row.get(0)?,
+            sender: row.get(1)?,
+            push_name: row.get(2)?,
+            from_me: row.get::<_, i64>(3)? != 0,
+            ts: row.get(4)?,
+            status: Status::from_code(row.get(5)?),
+            deleted: row.get::<_, i64>(6)? != 0,
+            notice: row.get(7)?,
+            raw: row.get(8)?,
+            edit: row.get(9)?,
+        })
+    }
+
     fn into_message(self, chat: &str) -> Option<Message> {
         let mut quote = None;
         let mut mentions = Vec::new();
+        let mut link = None;
         let body = if self.deleted {
             Body::Deleted
         } else if let Some(notice) = self.notice {
             Body::Notice(notice)
         } else {
             let raw = wa::Message::decode_from_slice(self.raw.as_deref()?).ok()?;
+            link = link_of(&raw);
             match parse(&raw) {
                 Parsed::Content {
                     body,
@@ -621,7 +882,11 @@ impl Row {
             .as_deref()
             .and_then(|e| wa::Message::decode_from_slice(e).ok())
         {
-            Some(edit) if !self.deleted => apply_edit(body, body_of(&edit)),
+            Some(edit) if !self.deleted => {
+                // An edit carries the whole new text, with its own preview if it has one.
+                link = link_of(&edit);
+                apply_edit(body, body_of(&edit))
+            }
             _ => body,
         };
         Some(Message {
@@ -637,7 +902,69 @@ impl Row {
             reactions: Vec::new(),
             edited,
             mentions,
+            link: link.map(std::sync::Arc::new),
         })
+    }
+}
+
+/// Attaches their reactions to `messages` (one chat's, oldest first).
+fn add_reactions(conn: &Connection, chat: &str, messages: &mut [Message]) -> Result<()> {
+    let (Some(oldest), Some(newest)) = (messages.first(), messages.last()) else {
+        return Ok(());
+    };
+    let (oldest, newest) = (oldest.ts, newest.ts);
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.target, r.sender, r.emoji FROM reactions r
+         JOIN messages m ON m.chat = r.chat AND m.id = r.target
+         WHERE r.chat = ?1 AND m.ts >= ?2 AND m.ts <= ?3",
+    )?;
+    let mut by_target: HashMap<String, Vec<Reaction>> = HashMap::new();
+    let rows = stmt.query_map(params![chat, oldest, newest], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            Reaction {
+                sender: row.get(1)?,
+                emoji: row.get(2)?,
+            },
+        ))
+    })?;
+    for (target, reaction) in rows.flatten() {
+        by_target.entry(target).or_default().push(reaction);
+    }
+    for message in messages {
+        if let Some(reactions) = by_target.remove(&message.id) {
+            message.reactions = reactions;
+        }
+    }
+    Ok(())
+}
+
+/// What narrows a list of media, docs or links: folded text found in what the messages say,
+/// and (for media) the senders whose name matches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedFilter {
+    /// Folded (see [`crate::search::query`]); empty lists everything.
+    pub text: String,
+    /// Senders, as stored, whose name holds the text.
+    pub senders: Vec<String>,
+    /// Our own messages match too (the text is in "You" or our name).
+    pub mine: bool,
+}
+
+/// The folded text a stored message is searched by (see [`crate::search::index_text`]), with
+/// its edit applied: an edit carries the whole new text.
+fn search_text(raw: Option<&[u8]>, edit: Option<&[u8]>) -> String {
+    let Some(raw) = raw.and_then(|raw| wa::Message::decode_from_slice(raw).ok()) else {
+        return String::new();
+    };
+    let Parsed::Content { body, .. } = parse(&raw) else {
+        return String::new();
+    };
+    match edit.and_then(|edit| wa::Message::decode_from_slice(edit).ok()) {
+        Some(edit) => {
+            crate::search::index_text(&apply_edit(body, body_of(&edit)), link_of(&edit).as_ref())
+        }
+        None => crate::search::index_text(&body, link_of(&raw).as_ref()),
     }
 }
 
@@ -667,10 +994,18 @@ fn apply_edit(original: Body, edit: Body) -> Body {
             seconds,
             gif,
         },
-        Body::Document { name, size, .. } => Body::Document {
+        Body::Document {
+            name,
+            size,
+            thumb,
+            pages,
+            ..
+        } => Body::Document {
             name,
             size,
             caption: Some(text),
+            thumb,
+            pages,
         },
         _ => Body::Text(text),
     }
@@ -693,7 +1028,11 @@ impl Batch<'_> {
     /// Stores a message; returns false when it was already there.
     pub fn insert_message(&self, m: &Stored<'_>) -> Result<bool> {
         let raw = m.raw.map(|raw| raw.encode_to_vec());
-        let shared = m.raw.map_or(Shared::Nothing, shared_of);
+        let body = match m.raw.map(parse) {
+            Some(Parsed::Content { body, .. }) if m.notice.is_none() => Some(body),
+            _ => None,
+        };
+        let shared = body.as_ref().map_or(Shared::Nothing, Shared::of);
         let inserted = self.conn.execute(
             "INSERT OR IGNORE INTO messages (chat, id, sender, push_name, from_me, ts, status, notice, raw, shared)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -703,12 +1042,17 @@ impl Batch<'_> {
             if let Some(raw) = m.raw {
                 self.note_sticker(raw, m.ts)?;
             }
-            let preview = match (m.notice, m.raw) {
+            let link: Option<LinkPreview> = m.raw.and_then(link_of);
+            let text = body.as_ref().map_or_else(String::new, |body| {
+                crate::search::index_text(body, link.as_ref())
+            });
+            self.conn.execute(
+                "INSERT OR REPLACE INTO search (chat, ts, id, text) VALUES (?1, ?2, ?3, ?4)",
+                params![m.chat, m.ts, m.id, text],
+            )?;
+            let preview = match (m.notice, &body) {
                 (Some(notice), _) => notice.to_owned(),
-                (None, Some(raw)) => match parse(raw) {
-                    Parsed::Content { body, .. } => body.summary(),
-                    _ => String::new(),
-                },
+                (None, Some(body)) => body.summary(),
                 _ => String::new(),
             };
             self.touch_chat(m.chat, m.ts, &preview, m.from_me, m.id)?;
@@ -941,10 +1285,29 @@ impl Batch<'_> {
     }
 
     pub fn set_edit(&self, chat: &str, target: &str, edit: &wa::Message) -> Result<bool> {
-        Ok(self.conn.execute(
+        let edit = edit.encode_to_vec();
+        let changed = self.conn.execute(
             "UPDATE messages SET edit = ?3 WHERE chat = ?1 AND id = ?2",
-            params![chat, target, edit.encode_to_vec()],
-        )? > 0)
+            params![chat, target, edit],
+        )? > 0;
+        if changed {
+            // The new text is what the message is found by now.
+            let (ts, deleted, raw): (i64, i64, Option<Vec<u8>>) = self.conn.query_row(
+                "SELECT ts, deleted, raw FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, target],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let text = if deleted != 0 {
+                String::new()
+            } else {
+                search_text(raw.as_deref(), Some(&edit))
+            };
+            self.conn.execute(
+                "INSERT OR REPLACE INTO search (chat, ts, id, text) VALUES (?1, ?2, ?3, ?4)",
+                params![chat, ts, target, text],
+            )?;
+        }
+        Ok(changed)
     }
 
     pub fn set_deleted(&self, chat: &str, target: &str) -> Result<bool> {
@@ -953,6 +1316,12 @@ impl Batch<'_> {
             params![chat, target],
         )? > 0;
         if changed {
+            // Deleted for everyone: not found any more.
+            self.conn.execute(
+                "UPDATE search SET text = '' WHERE chat = ?1 AND id = ?2
+                 AND ts = (SELECT ts FROM messages WHERE chat = ?1 AND id = ?2)",
+                params![chat, target],
+            )?;
             self.conn.execute(
                 "UPDATE chats SET preview = 'This message was deleted' WHERE id = ?1 AND preview_id = ?2",
                 params![chat, target],
@@ -1480,6 +1849,253 @@ mod tests {
             !db.write(|b| b.may_change("g@g.us", "missing", "1@s.whatsapp.net", false))
                 .unwrap()
         );
+    }
+
+    fn document(name: &str, caption: Option<&str>) -> wa::Message {
+        use whatsapp_rust::prelude::MessageField;
+        let mut message = wa::Message::default();
+        message.document_message = MessageField::some({
+            let mut doc = wa::message::DocumentMessage::default();
+            doc.file_name = Some(name.to_owned());
+            doc.caption = caption.map(str::to_owned);
+            doc
+        });
+        message
+    }
+
+    fn ids(messages: &[Message]) -> Vec<&str> {
+        messages.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn search_ignores_case_and_accents_newest_first() {
+        let db = Db::memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        store(&db, chat, "A", 10, "Te mando la Canción");
+        store(&db, chat, "B", 20, "otra cancion más");
+        store(&db, chat, "C", 30, "nada que ver");
+        store(&db, "2@s.whatsapp.net", "D", 40, "canción en otro chat");
+        store_raw(&db, chat, "E", 50, &document("Canciones.pdf", None));
+        let q = crate::search::query("CANCIÓN");
+        let found = db.search(chat, &q, None, 10).unwrap();
+        assert_eq!(ids(&found), ["E", "B", "A"]);
+        // Pages: older than the last one shown.
+        let first = db.search(chat, &q, None, 2).unwrap();
+        assert_eq!(ids(&first), ["E", "B"]);
+        let last = first.last().unwrap();
+        let rest = db
+            .search(chat, &q, Some((last.ts, last.id.as_str())), 2)
+            .unwrap();
+        assert_eq!(ids(&rest), ["A"]);
+        assert!(db.search(chat, "", None, 10).unwrap().is_empty());
+        // Edits are found by their new text; deleted messages are not found.
+        db.write(|b| b.set_edit(chat, "C", &wa::Message::text("la canción, editado")))
+            .unwrap();
+        db.write(|b| b.set_deleted(chat, "A")).unwrap();
+        assert_eq!(
+            ids(&db.search(chat, &q, None, 10).unwrap()),
+            ["E", "C", "B"]
+        );
+        assert!(db.search(chat, "nada", None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn messages_stored_before_search_are_filled_in() {
+        let db = Db::memory().unwrap();
+        for i in 0..2500 {
+            store(
+                &db,
+                "1@s.whatsapp.net",
+                &format!("M{i}"),
+                i,
+                &format!("número {i}"),
+            );
+        }
+        store(&db, "2@s.whatsapp.net", "X", 5, "Árbol");
+        assert!(db.search_is_complete().unwrap());
+        // As an older version left them: no search text at all.
+        db.lock().execute("DELETE FROM search", []).unwrap();
+        assert!(!db.search_is_complete().unwrap());
+        assert!(
+            db.search("2@s.whatsapp.net", "arbol", None, 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(db.index_search(Some("2@s.whatsapp.net")).unwrap(), 1);
+        assert_eq!(
+            db.search("2@s.whatsapp.net", "arbol", None, 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(db.index_search(None).unwrap(), 2500);
+        assert_eq!(db.index_search(None).unwrap(), 0, "filled in once");
+        assert!(db.search_is_complete().unwrap());
+        let found = db
+            .search("1@s.whatsapp.net", "numero 2499", None, 5)
+            .unwrap();
+        assert_eq!(ids(&found), ["M2499"]);
+        // A search row left without its message is dropped.
+        db.lock()
+            .execute("INSERT INTO search VALUES ('9@g.us', 1, 'GONE', 'x')", [])
+            .unwrap();
+        assert!(!db.search_is_complete().unwrap());
+        assert!(db.search_is_complete().unwrap());
+    }
+
+    #[test]
+    fn search_text_follows_its_message() {
+        let db = Db::memory().unwrap();
+        store(&db, "99@lid", "A", 10, "Mañana");
+        db.write(|b| b.set_alias("99@lid", "1@s.whatsapp.net"))
+            .unwrap();
+        assert_eq!(
+            db.search("1@s.whatsapp.net", "manana", None, 5)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db.search("99@lid", "manana", None, 5).unwrap().is_empty());
+        db.wipe().unwrap();
+        let left: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM search", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn shared_lists_page_and_filter() {
+        use whatsapp_rust::prelude::MessageField;
+        let db = Db::memory().unwrap();
+        let chat = "g@g.us";
+        let ana = "1@s.whatsapp.net";
+        store_raw(
+            &db,
+            chat,
+            "D1",
+            10,
+            &document("Presupuesto 2027.xlsx", None),
+        );
+        store_raw(
+            &db,
+            chat,
+            "D2",
+            20,
+            &document("informe.pdf", Some("Versión final")),
+        );
+        store_raw(&db, chat, "D3", 30, &document("Roadmap.pdf", None));
+        store(&db, chat, "L1", 40, "mirá https://example.com/cabanas");
+        store(&db, chat, "L2", 50, "https://maps.example.com/costa");
+        let mut photo = wa::Message::default();
+        photo.image_message = MessageField::some({
+            let mut image = wa::message::ImageMessage::default();
+            image.caption = Some("La Playa".into());
+            image
+        });
+        store_raw(&db, chat, "P1", 60, &photo);
+        let mut mine = wa::Message::default();
+        mine.image_message = MessageField::some(wa::message::ImageMessage::default());
+        db.write(|b| {
+            b.insert_message(&Stored {
+                chat,
+                id: "P2",
+                sender: "me@s.whatsapp.net",
+                push_name: None,
+                from_me: true,
+                ts: 70,
+                status: Status::Read,
+                raw: Some(&mine),
+                notice: None,
+            })
+        })
+        .unwrap();
+        let all = SharedFilter::default();
+        let first = db.shared_page(chat, Shared::Doc, &all, None, 2).unwrap();
+        assert_eq!(ids(&first), ["D3", "D2"]);
+        let last = first.last().unwrap();
+        let next = db
+            .shared_page(chat, Shared::Doc, &all, Some((last.ts, &last.id)), 2)
+            .unwrap();
+        assert_eq!(ids(&next), ["D1"]);
+        let text = |t: &str| SharedFilter {
+            text: crate::search::query(t),
+            ..Default::default()
+        };
+        // Docs by file name and caption.
+        let found = db
+            .shared_page(chat, Shared::Doc, &text("PDF"), None, 10)
+            .unwrap();
+        assert_eq!(ids(&found), ["D3", "D2"]);
+        let found = db
+            .shared_page(chat, Shared::Doc, &text("version"), None, 10)
+            .unwrap();
+        assert_eq!(ids(&found), ["D2"]);
+        // Links by address and text.
+        let found = db
+            .shared_page(chat, Shared::Link, &text("costa"), None, 10)
+            .unwrap();
+        assert_eq!(ids(&found), ["L2"]);
+        let found = db
+            .shared_page(chat, Shared::Link, &text("mira"), None, 10)
+            .unwrap();
+        assert_eq!(ids(&found), ["L1"]);
+        // Media by caption, by sender, and ours.
+        let found = db
+            .shared_page(chat, Shared::Media, &text("playa"), None, 10)
+            .unwrap();
+        assert_eq!(ids(&found), ["P1"]);
+        let by_ana = SharedFilter {
+            text: crate::search::query("ana"),
+            senders: vec![ana.to_owned()],
+            mine: false,
+        };
+        assert_eq!(
+            ids(&db
+                .shared_page(chat, Shared::Media, &by_ana, None, 10)
+                .unwrap()),
+            ["P1"]
+        );
+        let mine = SharedFilter {
+            text: crate::search::query("you"),
+            senders: Vec::new(),
+            mine: true,
+        };
+        assert_eq!(
+            ids(&db
+                .shared_page(chat, Shared::Media, &mine, None, 10)
+                .unwrap()),
+            ["P2"]
+        );
+        let mut senders = db.shared_senders(chat, Shared::Media).unwrap();
+        senders.sort();
+        assert_eq!(
+            senders,
+            [
+                (ana.to_owned(), false),
+                ("me@s.whatsapp.net".to_owned(), true)
+            ]
+        );
+    }
+
+    #[test]
+    fn jumping_loads_the_messages_around_one() {
+        let db = Db::memory().unwrap();
+        for i in 0..100 {
+            store(&db, "g@g.us", &format!("M{i}"), i, "x");
+        }
+        let (around, older, newer) = db.messages_around("g@g.us", "M50", 5).unwrap().unwrap();
+        assert_eq!(
+            around.iter().map(|m| m.ts).collect::<Vec<_>>(),
+            (45..=54).collect::<Vec<_>>()
+        );
+        assert!(older && newer);
+        let (around, older, newer) = db.messages_around("g@g.us", "M98", 5).unwrap().unwrap();
+        assert_eq!(around.last().unwrap().id, "M99");
+        assert!(older && !newer);
+        assert!(db.messages_around("g@g.us", "NOPE", 5).unwrap().is_none());
+        let after = db.messages_from("g@g.us", 97, 10).unwrap();
+        assert_eq!(ids(&after), ["M97", "M98", "M99"]);
     }
 
     #[test]

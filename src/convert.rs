@@ -6,7 +6,7 @@ use wa::message::protocol_message::Type as ProtocolType;
 use whatsapp_rust::prelude::MessageExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::model::{Body, Quote, Status, bare_jid, person};
+use crate::model::{Body, LinkPreview, Quote, Status, bare_jid, person};
 
 /// What one incoming protocol message means for the chat.
 #[derive(Debug, PartialEq)]
@@ -144,6 +144,12 @@ pub fn body_of(message: &wa::Message) -> Body {
             name,
             size: doc.file_length.unwrap_or(0),
             caption: doc.caption.clone(),
+            thumb: doc
+                .jpeg_thumbnail
+                .as_deref()
+                .filter(|bytes| !bytes.is_empty())
+                .map(Arc::from),
+            pages: doc.page_count.unwrap_or(0),
         };
     }
     if let Some(sticker) = message.sticker_message.as_option() {
@@ -203,6 +209,61 @@ pub fn body_of(message: &wa::Message) -> Body {
         return Body::Text(caption.to_owned());
     }
     Body::Unsupported("Message not supported yet: open it on your phone".to_owned())
+}
+
+/// The link preview a text message carries (title, description, picture), or `None` when the
+/// sender's phone attached none. Only what the message holds: nothing is ever fetched.
+pub fn link_of(message: &wa::Message) -> Option<LinkPreview> {
+    let ext = message
+        .get_base_message()
+        .extended_text_message
+        .as_option()?;
+    let some = |text: &Option<String>| {
+        text.as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+    };
+    let title = some(&ext.title);
+    let description = some(&ext.description);
+    let thumb = ext
+        .jpeg_thumbnail
+        .as_deref()
+        .filter(|bytes| !bytes.is_empty())
+        .map(Arc::from);
+    if title.is_none() && thumb.is_none() {
+        return None;
+    }
+    let text = ext.text.as_deref().unwrap_or_default();
+    // The card opens, and names the site of, a link the message shows: never an address only
+    // the preview carries, which the sender could point anywhere.
+    let shown: Vec<String> = crate::markup::links(text)
+        .into_iter()
+        .map(|(_, url)| url)
+        .collect();
+    let url = some(&ext.matched_text)
+        .and_then(|matched| web_url(&matched))
+        .filter(|url| shown.contains(url))
+        .or_else(|| shown.into_iter().next())?;
+    Some(LinkPreview {
+        url,
+        title,
+        description,
+        thumb,
+    })
+}
+
+/// A web address to open: `http(s)://` as given, a bare host gets `https://`, anything else
+/// (another scheme) is no link.
+fn web_url(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.starts_with("https://") || text.starts_with("http://") {
+        Some(text.to_owned())
+    } else if text.contains("://") || text.contains(char::is_whitespace) || !text.contains('.') {
+        None
+    } else {
+        Some(format!("https://{text}"))
+    }
 }
 
 /// History sync status of one of our own messages.
@@ -312,6 +373,45 @@ mod tests {
                 emoji: "👍".into()
             }
         );
+    }
+
+    #[test]
+    fn link_previews_come_only_from_the_message() {
+        let mut message = wa::Message::default();
+        message.extended_text_message = MessageField::some({
+            let mut ext = wa::message::ExtendedTextMessage::default();
+            ext.text = Some("mirá https://example.com/a".into());
+            ext.matched_text = Some("example.com/a".into());
+            ext.title = Some(" Cabañas ".into());
+            ext
+        });
+        let link = link_of(&message).expect("preview");
+        assert_eq!(link.url, "https://example.com/a");
+        assert_eq!(link.title.as_deref(), Some("Cabañas"));
+        // Another scheme is not opened: the text's own link stands in.
+        if let Some(ext) = message.extended_text_message.as_option_mut() {
+            ext.matched_text = Some("javascript://x".into());
+        }
+        assert_eq!(link_of(&message).unwrap().url, "https://example.com/a");
+        // A preview naming an address the text does not show opens the shown one.
+        if let Some(ext) = message.extended_text_message.as_option_mut() {
+            ext.matched_text = Some("https://evil.example/x".into());
+        }
+        assert_eq!(link_of(&message).unwrap().url, "https://example.com/a");
+        // With no link in the text there is nothing to open.
+        if let Some(ext) = message.extended_text_message.as_option_mut() {
+            ext.text = Some("mirá esto".into());
+        }
+        assert_eq!(link_of(&message), None);
+        if let Some(ext) = message.extended_text_message.as_option_mut() {
+            ext.text = Some("mirá https://example.com/a".into());
+        }
+        // No title and no picture: no preview at all.
+        if let Some(ext) = message.extended_text_message.as_option_mut() {
+            ext.title = None;
+        }
+        assert_eq!(link_of(&message), None);
+        assert_eq!(link_of(&wa::Message::text("https://example.com")), None);
     }
 
     #[test]

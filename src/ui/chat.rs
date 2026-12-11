@@ -34,15 +34,31 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         .unwrap_or_else(|| Chat::new(chat_id.clone()));
     let title = app.chat_title(&chat);
 
-    // The info panel takes the right side, next to the header and the composer too.
+    // Ctrl+F searches the open chat's messages (the chat list takes it when no chat is open).
+    if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+        app.open_search(ui.ctx());
+    }
+    // The info panel or the search takes the right side, next to the header and the composer
+    // too.
+    let side_width = (ui.max_rect().width() * 0.4).clamp(320.0, 420.0);
     if app.profile.as_ref().is_some_and(|p| p.chat == chat_id) {
-        let width = (ui.max_rect().width() * 0.4).clamp(320.0, 420.0);
         egui::Panel::right("profile")
-            .exact_size(width)
+            .exact_size(side_width)
             .resizable(false)
             .show_separator_line(false)
             .frame(fill(theme::LIST))
             .show(ui, |ui| crate::ui::profile::panel(app, ui, &chat, &title));
+    } else if app
+        .message_search
+        .as_ref()
+        .is_some_and(|s| s.chat == chat_id)
+    {
+        egui::Panel::right("message-search")
+            .exact_size(side_width)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(fill(theme::LIST))
+            .show(ui, |ui| crate::ui::search::panel(app, ui, &chat, &title));
     }
     egui::Panel::top("chat-header")
         .exact_size(60.0)
@@ -165,8 +181,12 @@ fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
             );
         }
     }
+    // Buttons from the right: calls, then the search.
+    let calls = crate::ui::call::header_buttons(app, chat);
+    let buttons_left = rect.right() - 12.0 - 40.0 * (calls + 1) as f32;
+    crate::ui::call::cover_title(ui, rect, buttons_left);
     // The picture and the name open the info panel, like on WhatsApp.
-    let info = Rect::from_min_max(rect.min, pos2(rect.right() - 140.0, rect.max.y));
+    let info = Rect::from_min_max(rect.min, pos2(buttons_left - 4.0, rect.max.y));
     let response = ui
         .interact(info, egui::Id::unique("chat-info"), Sense::click())
         .on_hover_text("Contact info");
@@ -174,7 +194,43 @@ fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if response.clicked() {
-        app.toggle_profile();
+        app.toggle_profile(ui.ctx());
+    }
+    let search = Rect::from_center_size(
+        pos2(rect.right() - 30.0 - 40.0 * calls as f32, y),
+        vec2(36.0, 36.0),
+    );
+    let searching = app
+        .message_search
+        .as_ref()
+        .is_some_and(|s| s.chat == chat.id);
+    let response = ui
+        .interact(
+            search,
+            egui::Id::unique("chat-search-button"),
+            Sense::click(),
+        )
+        .on_hover_text("Search messages (Ctrl+F)");
+    let color = if searching {
+        theme::ACCENT
+    } else if response.hovered() {
+        theme::BRIGHT
+    } else {
+        theme::MUTED
+    };
+    ui.painter().text(
+        search.center(),
+        Align2::CENTER_CENTER,
+        glyph::SEARCH,
+        theme::icon(17.0),
+        color,
+    );
+    if response.clicked() {
+        if searching {
+            app.close_search();
+        } else {
+            app.open_search(ui.ctx());
+        }
     }
     crate::ui::call::header_button(app, ui, chat, rect);
 }
@@ -242,10 +298,12 @@ fn day_of(ts: i64) -> Option<chrono::NaiveDate> {
 
 fn messages(app: &mut App, ui: &mut Ui, chat: &Chat) {
     let group = chat.kind == ChatKind::Group;
+    // Showing an older part of the chat (after a jump to a search result): no sticking to the
+    // bottom, which is not the newest message.
     let scroll = egui::ScrollArea::vertical()
         .id_salt(("messages", &chat.id))
         .auto_shrink([false, false])
-        .stick_to_bottom(true);
+        .stick_to_bottom(!app.has_newer);
     let to_bottom = app.scroll_to_bottom > 0;
     if to_bottom {
         app.scroll_to_bottom -= 1;
@@ -293,14 +351,64 @@ fn messages(app: &mut App, ui: &mut Ui, chat: &Chat) {
                 None => true,
             };
             ui.add_space(if first { 6.0 } else { 1.0 });
-            bubble(app, ui, &message, group, first);
+            let row = bubble(app, ui, &message, group, first);
+            jumped_to(app, ui, &message, row);
             previous = Some((message.sender.clone(), message.ts, message.from_me));
+        }
+        if app.has_newer {
+            // Newer messages load as the end comes into view.
+            let width = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                egui::Spinner::new()
+                    .color(theme::MUTED)
+                    .paint_at(ui, Rect::from_center_size(rect.center(), vec2(20.0, 20.0)));
+                app.load_newer();
+                ui.ctx().request_repaint();
+            }
         }
         ui.add_space(12.0);
         if to_bottom {
             ui.scroll_to_cursor(Some(Align::BOTTOM));
         }
     });
+}
+
+/// How long a message flashes after a jump to it.
+const FLASH: f32 = 1.6;
+
+/// Brings a message jumped to into view (for a few frames, while the layout settles) and
+/// flashes it.
+fn jumped_to(app: &mut App, ui: &Ui, message: &Message, row: Rect) {
+    if let Some((id, frames)) = app.scroll_to_message.as_mut()
+        && *id == message.id
+    {
+        ui.scroll_to_rect(row, Some(Align::Center));
+        *frames = frames.saturating_sub(1);
+        if *frames == 0 {
+            app.scroll_to_message = None;
+        }
+        ui.ctx().request_repaint();
+    }
+    let Some((chat, id, since)) = &app.flash else {
+        return;
+    };
+    if *chat != message.chat || *id != message.id {
+        return;
+    }
+    let age = since.elapsed().as_secs_f32();
+    if age >= FLASH {
+        app.flash = None;
+        return;
+    }
+    // Holds, then fades.
+    let strength = (1.0 - (age - FLASH * 0.4).max(0.0) / (FLASH * 0.6)).clamp(0.0, 1.0);
+    ui.painter().rect_filled(
+        row.expand2(vec2(0.0, 2.0)),
+        0.0,
+        theme::ACCENT.gamma_multiply(0.16 * strength),
+    );
+    ui.ctx().request_repaint();
 }
 
 fn day_pill(ui: &mut Ui, text: &str) {
@@ -375,7 +483,12 @@ pub(super) fn size_label(bytes: u64) -> String {
     }
 }
 
-fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
+/// A link's preview inside a text bubble: the picture, title, description and domain the
+/// sender's phone sent along. Nothing is fetched.
+const LINK_CARD: f32 = 64.0;
+
+/// Draws a message's bubble; returns the row it takes.
+fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> Rect {
     let outgoing = m.from_me;
     // In groups each run of someone's messages carries their picture beside the first bubble;
     // the rest of the run keeps the same indent.
@@ -496,6 +609,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
         }
         _ => (None, theme::TEXT, false),
     };
+    let highlight = app.search_highlight().map(str::to_owned);
     let rich = text.as_deref().map(|t| {
         let (t, names) = app.mention_marks(t, &m.mentions);
         let mut rich = markup::layout(&t, 14.5, text_color, inner_max, &names);
@@ -504,8 +618,21 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
                 section.format.italics = true;
             }
         }
+        // While the chat's search is open, what it looks for stands out.
+        if let Some(query) = &highlight {
+            let marks = crate::search::matches(&rich.job.text, query);
+            crate::ui::search::mark_job(&mut rich.job, &marks, |format| {
+                format.background = theme::YELLOW.gamma_multiply(0.45);
+            });
+        }
         rich
     });
+    let link_card = match (&m.body, &m.link) {
+        (Body::Text(_), Some(link)) if link.title.is_some() || link.thumb.is_some() => {
+            Some(link.clone())
+        }
+        _ => None,
+    };
     // Quotes and list items move right after layout; quotes get a bar painted behind them.
     let (text_galley, quote_bars) = match &rich {
         Some(r) => {
@@ -555,6 +682,10 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
         width = width.max(inner_max.min(300.0));
         height += 48.0;
     }
+    if link_card.is_some() {
+        width = width.max(inner_max.min(330.0));
+        height += LINK_CARD + 6.0;
+    }
     let mut footer_inline = false;
     if let Some(galley) = &text_galley {
         width = width.max(galley.size().x);
@@ -583,7 +714,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
     let (row_rect, _) =
         ui.allocate_exact_size(vec2(available, bubble_size.y + reactions_h), Sense::hover());
     if !ui.is_rect_visible(row_rect) {
-        return;
+        return row_rect;
     }
     let x = if outgoing {
         row_rect.right() - 16.0 - bubble_size.x
@@ -704,6 +835,13 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
         }
         y += 48.0;
     }
+    let mut card_rect = None;
+    if let Some(link) = &link_card {
+        let r = Rect::from_min_size(pos2(left, y), vec2(inner_w, LINK_CARD));
+        paint_link_card(app, ui, m, link, r, outgoing);
+        card_rect = Some((r, link.url.clone()));
+        y += LINK_CARD + 6.0;
+    }
     if let (Some(galley), Some(rich)) = (text_galley, &rich) {
         let origin = pos2(left, y);
         let h = galley.size().y;
@@ -820,10 +958,79 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
             _ => {}
         }
     }
+    if let Some((card, url)) = card_rect {
+        let over = |p: Option<egui::Pos2>| p.is_some_and(|p| card.contains(p));
+        if response.clicked() && over(response.interact_pointer_pos()) {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        }
+        if response.hovered() && over(response.hover_pos()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
     if response.hovered() && (row.is_some() || media_rect.is_some()) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response.context_menu(|ui| message_menu(app, ui, m));
+    row_rect
+}
+
+/// The preview card of a link inside its bubble: the picture at the left when there is one,
+/// then the title, the description and the domain.
+fn paint_link_card(
+    app: &mut App,
+    ui: &Ui,
+    m: &Message,
+    link: &crate::model::LinkPreview,
+    rect: Rect,
+    outgoing: bool,
+) {
+    let fill = if outgoing {
+        theme::QUOTE_OUT
+    } else {
+        theme::QUOTE_IN
+    };
+    ui.painter().rect_filled(rect, 6.0, fill);
+    let mut left = rect.left() + 10.0;
+    if let Some(bytes) = link.thumb.clone() {
+        let picture = Rect::from_min_size(rect.min, vec2(rect.height(), rect.height()));
+        let uri = format!("bytes://link-thumb/{}/{}.jpg", m.chat, m.id);
+        app.loaded_uris.insert(uri.clone());
+        let uv = picture_size(&bytes).map_or(
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            |(w, h)| crate::ui::profile::square_crop(w, h),
+        );
+        egui::Image::from_bytes(uri, egui::load::Bytes::Shared(bytes))
+            .uv(uv)
+            .corner_radius(CornerRadius {
+                nw: 6,
+                sw: 6,
+                ne: 0,
+                se: 0,
+            })
+            .show_loading_spinner(false)
+            .paint_at(ui, picture);
+        left = picture.right() + 10.0;
+    }
+    let width = rect.right() - 10.0 - left;
+    let domain = crate::model::link_domain(&link.url);
+    let mut lines: Vec<(String, FontId, Color32)> = Vec::new();
+    if let Some(title) = &link.title {
+        lines.push((title.clone(), theme::bold(13.5), theme::BRIGHT));
+    }
+    if let Some(description) = &link.description {
+        lines.push((
+            description.clone(),
+            FontId::proportional(12.5),
+            theme::MUTED,
+        ));
+    }
+    lines.push((domain, FontId::proportional(12.0), theme::FAINT));
+    let gap = 18.0;
+    let mut y = rect.center().y - gap * (lines.len() as f32 - 1.0) / 2.0;
+    for (text, font, color) in lines.into_iter().take(3) {
+        paint_text(ui, pos2(left, y), &text, font, color, width);
+        y += gap;
+    }
 }
 
 fn char_to_byte(text: &str, char_index: usize) -> usize {

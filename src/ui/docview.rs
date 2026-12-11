@@ -752,19 +752,28 @@ fn actions(ui: &mut Ui, center: egui::Pos2, path: &Path, folder: bool) {
     }
 }
 
-/// A sheet of paper with a folded corner, colored by the file's family, with its extension.
-fn file_icon(ui: &Ui, rect: Rect, extension: &str) {
-    let color = match type_family(extension) {
+/// The color of a file type (a lower-case extension), the same in the viewer's card and the
+/// info panel's docs list: PDF red, Word blue, spreadsheets and tables green, slides orange,
+/// archives grey.
+pub fn type_color(extension: &str) -> Color32 {
+    if matches!(extension, "csv" | "tsv") {
+        return Color32::from_rgb(0x21, 0xa3, 0x66);
+    }
+    match type_family(extension) {
         Family::Word => Color32::from_rgb(0x2b, 0x7c, 0xd3),
         Family::Excel => Color32::from_rgb(0x21, 0xa3, 0x66),
         Family::PowerPoint => Color32::from_rgb(0xe0, 0x6c, 0x3c),
         Family::Pdf => Color32::from_rgb(0xe0, 0x4b, 0x4b),
-        Family::Archive => Color32::from_rgb(0xd9, 0xa4, 0x2e),
+        Family::Archive => Color32::from_rgb(0x7d, 0x86, 0x8f),
         Family::Android => Color32::from_rgb(0x5f, 0xb8, 0x4a),
         Family::Program => Color32::from_rgb(0x8a, 0x6c, 0xd6),
-        Family::Text => Color32::from_rgb(0x6b, 0x7b, 0x8c),
-        Family::Generic => Color32::from_rgb(0x58, 0x66, 0x73),
-    };
+        Family::Text | Family::Generic => Color32::from_rgb(0x58, 0x66, 0x73),
+    }
+}
+
+/// A sheet of paper with a folded corner, colored by the file's family, with its extension.
+fn file_icon(ui: &Ui, rect: Rect, extension: &str) {
+    let color = type_color(extension);
     let fold = 24.0;
     let painter = ui.painter();
     let outline = vec![

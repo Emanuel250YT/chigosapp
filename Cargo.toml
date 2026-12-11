@@ -48,6 +48,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 # Stickers are lossy WebP (still at most 100 KB, animated at most 500 KB): `image` only writes
 # lossless WebP, so libwebp (built from C with `cc`) encodes them.
 webp = { version = "0.3", default-features = false }
+# Message search ignores accents: "cancion" finds "Canción" (decompose, drop the marks).
+unicode-normalization = "0.1"
 # The 0.8.0 release fails group sends since WhatsApp's 2026-12-07 server change (upstream #2233,
 # #2256); main carries the fixes until 0.9 is published.
 # `voip` brings calls: the media engine, the relay transport and Opus (libopus, built with CMake).

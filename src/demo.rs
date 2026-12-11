@@ -32,7 +32,7 @@ const NICO: &str = "5491155555555@s.whatsapp.net";
 const JUAN: &str = "5491166666666@s.whatsapp.net";
 const CAMI: &str = "5491177777777@s.whatsapp.net";
 const FUTBOL: &str = "120363000000000001@g.us";
-const TRABAJO: &str = "120363000000000002@g.us";
+pub(crate) const TRABAJO: &str = "120363000000000002@g.us";
 const VIAJE: &str = "120363000000000003@g.us";
 /// A community and its groups, for the folder in the chat list.
 const DEVS: &str = "120363000000000010@g.us";
@@ -121,6 +121,81 @@ fn document(name: &str, size: u64) -> wa::Message {
         doc
     });
     message
+}
+
+/// A document as a phone sends it: with its first page drawn and its pages counted, when the
+/// phone did that.
+fn document_with(
+    name: &str,
+    size: u64,
+    pages: Option<u32>,
+    thumb: Option<Vec<u8>>,
+    caption: Option<&str>,
+) -> wa::Message {
+    let mut message = document(name, size);
+    if let Some(doc) = message.document_message.as_option_mut() {
+        doc.page_count = pages;
+        doc.jpeg_thumbnail = thumb;
+        doc.caption = caption.map(str::to_owned);
+    }
+    message
+}
+
+/// A photo that came without a thumbnail (some phones and bots send none).
+fn bare_photo(caption: Option<&str>) -> wa::Message {
+    let mut message = photo(caption);
+    if let Some(image) = message.image_message.as_option_mut() {
+        image.jpeg_thumbnail = None;
+    }
+    message
+}
+
+/// A video that came without a thumbnail.
+fn bare_video(seconds: u32) -> wa::Message {
+    let mut message = video(seconds, false, None);
+    if let Some(video) = message.video_message.as_option_mut() {
+        video.jpeg_thumbnail = None;
+    }
+    message
+}
+
+/// A text with a link and the preview the sender's phone made for it (title, description,
+/// picture), when it made one.
+fn link(
+    body: &str,
+    url: &str,
+    title: Option<&str>,
+    description: Option<&str>,
+    thumb: Option<Vec<u8>>,
+) -> wa::Message {
+    let mut message = wa::Message::default();
+    message.extended_text_message = MessageField::some({
+        let mut text = wa::message::ExtendedTextMessage::default();
+        text.text = Some(body.to_owned());
+        text.matched_text = Some(url.to_owned());
+        text.title = title.map(str::to_owned);
+        text.description = description.map(str::to_owned);
+        text.jpeg_thumbnail = thumb;
+        text
+    });
+    message
+}
+
+/// A document's first page as a phone draws it: a teal band and lines of text on white.
+fn page_thumbnail() -> Vec<u8> {
+    let (w, h) = (180u32, 240u32);
+    let image = image::RgbImage::from_fn(w, h, |x, y| {
+        if y < 46 {
+            return image::Rgb([13, 92, 84]);
+        }
+        let line = (y - 46) % 18;
+        let length = 150 - ((y / 18) * 23 % 60);
+        if (64..230).contains(&y) && line < 6 && (16..length).contains(&x) {
+            return image::Rgb([200, 205, 210]);
+        }
+        image::Rgb([255, 255, 255])
+    });
+    jpeg(&image)
 }
 
 fn poll(question: &str, options: &[&str]) -> wa::Message {
@@ -269,6 +344,13 @@ pub fn fill(db: &Db) {
         put(
             ANA,
             ANA,
+            minutes(26 * 60 - 5),
+            text("Y escuchá la canción que te dije 🎵"),
+            Status::Read,
+        )?;
+        put(
+            ANA,
+            ANA,
             minutes(95),
             text("Che, ¿al final vamos el sábado?"),
             Status::Read,
@@ -403,7 +485,13 @@ pub fn fill(db: &Db) {
             TRABAJO,
             JUAN,
             minutes(150),
-            document(docs::ROADMAP, 2_400_000),
+            document_with(
+                docs::ROADMAP,
+                2_400_000,
+                Some(3),
+                Some(page_thumbnail()),
+                None,
+            ),
             Status::None,
         )?;
         put(
@@ -517,8 +605,103 @@ pub fn fill(db: &Db) {
             ANA,
             ME,
             minutes(77 * 60),
-            text("Mirá este lugar https://example.com/cabanas"),
+            link(
+                "Mirá este lugar https://example.com/cabanas",
+                "https://example.com/cabanas",
+                Some("Cabañas Costa Azul"),
+                Some("Cabañas frente al mar, a cinco minutos de la playa"),
+                Some(sunset()),
+            ),
             Status::Read,
+        )?;
+        put(
+            ANA,
+            ANA,
+            minutes(76 * 60),
+            link(
+                "Para el finde 👉 https://blog.example.com/guia-costa",
+                "https://blog.example.com/guia-costa",
+                Some("Guía de la costa: diez playas para este verano"),
+                None,
+                None,
+            ),
+            Status::None,
+        )?;
+        // Older ones, a month and a year back: photos and a video that came without a
+        // thumbnail, and links with and without a preview.
+        put(
+            ANA,
+            ANA,
+            minutes(day * 41),
+            link(
+                "La canción del verano 🎶 https://music.example.org/cancion-del-verano",
+                "https://music.example.org/cancion-del-verano",
+                Some("Canción del verano: la lista"),
+                Some("Treinta temas para la ruta"),
+                Some(gradient(160, 160, [120, 60, 200], [60, 200, 160])),
+            ),
+            Status::None,
+        )?;
+        put(
+            ANA,
+            ANA,
+            minutes(day * 40),
+            bare_photo(Some("Ensayando la canción 🎸")),
+            Status::None,
+        )?;
+        put(ANA, ANA, minutes(day * 40 - 1), bare_video(1), Status::None)?;
+        put(ANA, ME, minutes(day * 39), bare_photo(None), Status::Read)?;
+        put(
+            ANA,
+            ANA,
+            minutes(day * 380),
+            text("Las fotos del año pasado https://photos.example.net/album/2025"),
+            Status::None,
+        )?;
+        put(ANA, ANA, minutes(day * 381), photo(None), Status::None)?;
+
+        // More documents for the docs list: kinds with their colors, older months, and a PDF
+        // sent without its first page (it is drawn once downloaded).
+        put(
+            TRABAJO,
+            ME,
+            minutes(day * 3),
+            document(docs::REPORT, 820_000),
+            Status::Read,
+        )?;
+        put(
+            TRABAJO,
+            JUAN,
+            minutes(day * 35),
+            document_with(
+                "Minuta reunión.docx",
+                48_200,
+                Some(2),
+                None,
+                Some("Lo que hablamos con el cliente"),
+            ),
+            Status::None,
+        )?;
+        put(
+            TRABAJO,
+            LEO,
+            minutes(day * 36),
+            document("metricas-noviembre.csv", 9_800),
+            Status::None,
+        )?;
+        put(
+            TRABAJO,
+            SOFI,
+            minutes(day * 38),
+            document_with("Demo day.pptx", 5_600_000, Some(12), None, None),
+            Status::None,
+        )?;
+        put(
+            TRABAJO,
+            NICO,
+            minutes(day * 400),
+            document("assets-v2.zip", 34_000_000),
+            Status::None,
         )?;
 
         // A community: its groups sit inside one folder.
@@ -602,6 +785,7 @@ pub fn fill(db: &Db) {
 /// `video` a video call going on and `video-ring` a video call ringing. `attach-menu` opens the
 /// paperclip's menu, `contact-picker` its contact picker and `location` its location dialog;
 /// `pdf`, `pdf-broken`, `textfile` and `file` open one of the docs chat's documents in the viewer.
+/// `search` searches Ana's chat for "cancion" and shows the newest result.
 pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.demo = true;
     // Screenshots at the normal size, unless CHIGOSAPP_DEMO_ZOOM asks for another.
@@ -613,11 +797,16 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.connection = Connection::Online;
     app.me = Some(ME.to_owned());
     app.my_name = "Alex".to_owned();
+    // Pictures made from files stay in the temporary folder, never in the real data folder.
+    app.thumbs
+        .set_dir(std::env::temp_dir().join("chigosapp-demo").join("thumbs"));
     app.reload();
     attach_media_files(app);
     let open = match chat {
         Some("group") => FUTBOL,
-        Some("docs" | "pdf" | "pdf-broken" | "textfile" | "file" | "formatting") => TRABAJO,
+        Some(
+            "docs" | "pdf" | "pdf-broken" | "textfile" | "file" | "formatting" | "shared-docs",
+        ) => TRABAJO,
         Some("voice") => MAMA,
         Some("media") => CAMI,
         Some("call") => FUTBOL,
@@ -646,6 +835,9 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             );
         }
         Some(scene @ ("stickers" | "sticker-maker")) => crate::ui::stickers::demo(app, scene),
+        Some("search") => search(app, ctx),
+        Some("shared" | "shared-links") => old_media(app),
+        Some("shared-docs") => docs::download_report(app),
         _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));
@@ -661,16 +853,24 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
 }
 
 /// `profile`: Ana's info panel; `group-info`: the football group's, with members; `shared`: Ana's
-/// media; `folders`: the community folder open in the chat list.
+/// media; `shared-links`: Ana's links, searched for "costa"; `shared-docs`: the product team's
+/// documents; `folders`: the community folder open in the chat list.
 fn info_scene(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     use crate::model::{Member, ProfileInfo};
     use crate::profile::ProfileTab;
     let (open, info) = match chat {
-        Some("profile") | Some("shared") => (
+        Some("profile" | "shared" | "shared-links") => (
             ANA,
             ProfileInfo {
                 chat: ANA.to_owned(),
                 about: Some("En la playa hasta el lunes 🏖️".to_owned()),
+                ..Default::default()
+            },
+        ),
+        Some("shared-docs") => (
+            TRABAJO,
+            ProfileInfo {
+                chat: TRABAJO.to_owned(),
                 ..Default::default()
             },
         ),
@@ -727,17 +927,82 @@ fn info_scene(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         _ => return,
     };
     app.open_chat(ctx, open.to_owned());
-    app.toggle_profile();
+    app.toggle_profile(ctx);
     app.profile_arrived(info);
     app.presence
         .insert(ANA.to_owned(), (false, Some(paths::now_secs() - 47 * 60)));
-    if chat == Some("shared")
-        && let Some(view) = app.profile.as_mut()
-    {
-        view.tab = ProfileTab::Media;
+    if let Some(view) = app.profile.as_mut() {
+        match chat {
+            Some("shared") => view.tab = ProfileTab::Media,
+            Some("shared-docs") => view.tab = ProfileTab::Docs,
+            Some("shared-links") => {
+                view.tab = ProfileTab::Links;
+                view.lists[2].typed = "costa".to_owned();
+                view.lists[2].edited();
+            }
+            _ => {}
+        }
     }
     if chat == Some("photo") {
         app.show_photo("Ana Pérez", profile_photo().into());
+    }
+}
+
+/// `--demo-chat search`: the search panel open on Ana's chat with "cancion" typed, and the
+/// newest result shown in the chat.
+fn search(app: &mut App, ctx: &egui::Context) {
+    app.open_search(ctx);
+    if let Some(search) = app.message_search.as_mut() {
+        search.typed = "cancion".to_owned();
+        search.search_now();
+    }
+    let newest = app
+        .db
+        .search(ANA, &crate::search::query("cancion"), None, 1)
+        .ok()
+        .and_then(|found| found.into_iter().next());
+    if let Some(message) = newest {
+        app.jump_to(&message.id);
+        if let Some(search) = app.message_search.as_mut() {
+            search.selected = Some(message.id);
+        }
+        // Still and settled in the screenshot.
+        app.flash = None;
+    }
+}
+
+/// `--demo-chat shared | shared-links`: Ana's older photo and video as if downloaded (they came
+/// without a thumbnail, so the grid draws them from the files), and her other photo on its way.
+fn old_media(app: &mut App) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = std::env::temp_dir().join("chigosapp-demo").join("shared");
+    let photo_file = dir.join("rehearsal.jpg");
+    let video_file = dir.join("rehearsal.mp4");
+    let written = std::fs::create_dir_all(&dir)
+        .and_then(|_| {
+            std::fs::write(
+                &photo_file,
+                gradient(800, 600, [40, 40, 90], [230, 150, 80]),
+            )
+        })
+        .and_then(|_| std::fs::copy(root.join("tests/fixtures/tone.mp4"), &video_file));
+    if written.is_err() {
+        return;
+    }
+    let Ok(messages) = app.db.messages(ANA, None, crate::app::PAGE) else {
+        return;
+    };
+    let bare = |m: &crate::model::Message| match &m.body {
+        Body::Image { thumb, .. } | Body::Video { thumb, .. } => thumb.is_none(),
+        _ => false,
+    };
+    for message in messages.into_iter().filter(bare) {
+        let state = match message.body {
+            Body::Video { .. } => Media::Ready(video_file.clone()),
+            Body::Image { .. } if message.from_me => Media::Downloading,
+            _ => Media::Ready(photo_file.clone()),
+        };
+        app.media.insert((message.chat, message.id), state);
     }
 }
 

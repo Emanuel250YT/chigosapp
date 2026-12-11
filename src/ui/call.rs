@@ -19,8 +19,21 @@ const CARD_WIDTH: f32 = 300.0;
 const INSET_WIDTH: f32 = 88.0;
 
 /// The video and voice call buttons at the right end of the chat header.
-pub fn header_button(app: &mut App, ui: &mut Ui, chat: &Chat, header: Rect) {
+/// How many call buttons the chat's header has (none where calls are not possible).
+pub fn header_buttons(app: &App, chat: &Chat) -> usize {
     if !matches!(chat.kind, ChatKind::Direct | ChatKind::Group) || app.is_me(&chat.id) {
+        0
+    } else if cfg!(windows) {
+        2
+    } else {
+        1
+    }
+}
+
+/// The call buttons at the header's right (the chat's header covers the title under them, see
+/// [`cover_title`]).
+pub fn header_button(app: &mut App, ui: &mut Ui, chat: &Chat, header: Rect) {
+    if header_buttons(app, chat) == 0 {
         return;
     }
     let group = chat.kind == ChatKind::Group;
@@ -47,8 +60,6 @@ pub fn header_button(app: &mut App, ui: &mut Ui, chat: &Chat, header: Rect) {
             true,
         ));
     }
-    let left = header.right() - 12.0 - 40.0 * buttons.len() as f32;
-    cover_title(ui, header, left);
     for (index, (icon, tip, video)) in buttons.into_iter().enumerate() {
         let rect = Rect::from_center_size(
             pos2(header.right() - 30.0 - 40.0 * index as f32, y),
@@ -88,7 +99,8 @@ pub fn header_button(app: &mut App, ui: &mut Ui, chat: &Chat, header: Rect) {
 }
 
 /// A long chat title runs under the call buttons: fade it out before them.
-fn cover_title(ui: &Ui, header: Rect, left: f32) {
+/// It covers the title from `left` on.
+pub fn cover_title(ui: &Ui, header: Rect, left: f32) {
     // Above the header's bottom line, which stays.
     let (top, bottom) = (header.top(), header.bottom() - 1.0);
     let fade = 24.0;

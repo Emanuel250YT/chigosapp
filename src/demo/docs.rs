@@ -8,6 +8,36 @@ use crate::model::Body;
 pub const ROADMAP: &str = "Roadmap Q1.pdf";
 pub const NOTES: &str = "notas-daily.md";
 pub const BUDGET: &str = "Presupuesto 2027.xlsx";
+/// A PDF sent without its first page drawn: the docs list draws it once it is downloaded.
+pub const REPORT: &str = "Informe anual 2025.pdf";
+
+/// `--demo-chat shared-docs`: the report as if downloaded, so the docs list draws its first
+/// page from the file.
+pub fn download_report(app: &mut App) {
+    let dir = std::env::temp_dir()
+        .join("chigosapp-demo")
+        .join("shared-docs");
+    let path = dir.join(REPORT);
+    if std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(&path, roadmap_pdf()))
+        .is_err()
+    {
+        return;
+    }
+    let found = app
+        .db
+        .messages(crate::demo::TRABAJO, None, crate::app::PAGE)
+        .ok()
+        .and_then(|messages| {
+            messages
+                .into_iter()
+                .find(|m| matches!(&m.body, Body::Document { name, .. } if name == REPORT))
+        });
+    if let Some(message) = found {
+        app.media
+            .insert((message.chat, message.id), Media::Ready(path));
+    }
+}
 
 /// `--demo-chat pdf | pdf-broken | textfile | file`: that document of the docs chat downloaded
 /// and open in the viewer (`pdf-broken` swaps the PDF for a damaged one).

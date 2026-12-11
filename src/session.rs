@@ -1739,6 +1739,25 @@ pub fn preview_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{stem}.preview.png"))
 }
 
+/// Where `Ingest::download` keeps a video's or a document's file, when it is there already
+/// (downloaded by this run or an earlier one). Pictures and stickers are not looked for: they
+/// download by themselves when shown, which costs no network once they are on disk.
+pub fn downloaded_file(id: &str, body: &crate::model::Body) -> Option<PathBuf> {
+    use crate::model::Body;
+
+    let dir = media_dir();
+    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if safe.is_empty() {
+        return None;
+    }
+    let path = match body {
+        Body::Video { .. } => dir.join(format!("{safe}.mp4")),
+        Body::Document { name, .. } => dir.join(&safe).join(sanitize_file_name(name)),
+        _ => return None,
+    };
+    path.is_file().then_some(path)
+}
+
 pub(crate) fn write_preview(bytes: &[u8], side: u32, path: &Path) -> Result<()> {
     let image = image::load_from_memory(bytes).context("decode picture")?;
     let small = if image.width() > side || image.height() > side {

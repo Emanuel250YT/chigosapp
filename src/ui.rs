@@ -23,6 +23,7 @@ mod me;
 mod photo;
 mod player;
 mod profile;
+mod search;
 pub mod stickers;
 
 /// The widest and tallest texture (see Chigocord): keeps egui's font atlas from growing huge.
@@ -33,6 +34,7 @@ impl eframe::App for App {
         self.zoom_input(ctx);
         self.pump(ctx);
         self.poll_profile(ctx);
+        self.poll_search(ctx);
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -239,6 +241,44 @@ pub fn ticks(ui: &Ui, right: f32, y: f32, status: Status, size: f32) -> f32 {
         color,
     );
     size
+}
+
+/// A rounded search field with a magnifier, `width` wide.
+fn search_field(
+    ui: &mut Ui,
+    text: &mut String,
+    id: egui::Id,
+    hint: &str,
+    width: f32,
+) -> egui::Response {
+    Frame::new()
+        .fill(theme::INPUT)
+        .corner_radius(18.0)
+        .inner_margin(Margin {
+            left: 12,
+            right: 12,
+            top: 6,
+            bottom: 6,
+        })
+        .show(ui, |ui| {
+            ui.set_width(width - 24.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(glyph::SEARCH)
+                        .font(theme::icon(13.0))
+                        .color(theme::MUTED),
+                );
+                ui.add(
+                    TextEdit::singleline(text)
+                        .id(id)
+                        .hint_text(hint)
+                        .frame(Frame::NONE)
+                        .desired_width(ui.available_width()),
+                )
+            })
+            .inner
+        })
+        .inner
 }
 
 fn icon_button(ui: &mut Ui, glyph: &str, tooltip: &str, size: f32) -> egui::Response {
@@ -608,7 +648,10 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
                         .frame(Frame::NONE)
                         .desired_width(ui.available_width()),
                 );
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+                // With a chat open, Ctrl+F searches its messages instead.
+                if app.open.is_none()
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F))
+                {
                     response.request_focus();
                 }
                 if response.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -1145,6 +1188,9 @@ mod tests {
             };
             // What eframe's raw input hook does in the real window.
             crate::clipboard::translate(&mut self.app, &self.ctx, &mut input);
+            // What `logic` does before each frame: answers from the panels' threads.
+            self.app.poll_profile(&self.ctx);
+            self.app.poll_search(&self.ctx);
             let app = &mut self.app;
             let mut output = self.ctx.run_ui(input, |ui| main_view(app, ui));
             // No renderer here to hand the textures to.
@@ -1209,6 +1255,137 @@ mod tests {
             .expect("Ctrl+C copied nothing");
         assert!(copied.contains("Te dejo el link"), "{copied}");
         assert!(copied.contains("Salimos a las 10"), "{copied}");
+    }
+
+    fn key(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    impl Window {
+        /// Draws frames until `done` holds (the search and the info panel answer from threads).
+        fn until(&mut self, done: impl Fn(&App) -> bool) {
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !done(&self.app) {
+                assert!(std::time::Instant::now() < give_up, "timed out");
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                self.frame(Vec::new());
+            }
+        }
+
+        fn drawn(&self, id: egui::Id) -> Option<Rect> {
+            self.ctx.read_response(id).map(|r| r.rect)
+        }
+    }
+
+    #[test]
+    fn ctrl_f_searches_the_open_chat_and_a_result_shows_its_message() {
+        let mut window = Window::demo();
+        window.frame(vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+            key(Key::F, egui::Modifiers::COMMAND),
+        ]);
+        window.frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        assert!(
+            window.app.message_search.is_some(),
+            "Ctrl+F opened the search"
+        );
+        window.frame(vec![egui::Event::Text("CANCION".into())]);
+        assert!(
+            window.app.search.is_empty(),
+            "the chat list's field kept out of it"
+        );
+        window.until(|app| {
+            app.message_search
+                .as_ref()
+                .is_some_and(|s| !s.busy && s.results.len() >= 3)
+        });
+        let results: Vec<(String, String)> = window
+            .app
+            .message_search
+            .as_ref()
+            .unwrap()
+            .results
+            .iter()
+            .map(|m| (m.id.clone(), m.body.summary()))
+            .collect();
+        // Newest first; accents and case do not matter.
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert!(results[0].1.contains("canción que te dije"), "{results:?}");
+        assert!(results[1].1.contains("Ensayando"), "{results:?}");
+        assert!(results[2].1.contains("canción del verano"), "{results:?}");
+        // Bubbles mark what is searched while the panel is open.
+        assert_eq!(window.app.search_highlight(), Some("cancion"));
+        // The oldest result, a month back, is out of view until it is clicked.
+        let (oldest, _) = &results[2];
+        let chat = window.app.open.clone().unwrap();
+        let bubble = egui::Id::unique(("bubble", &chat, oldest));
+        assert!(window.drawn(bubble).is_none(), "already in view");
+        window.frame(Vec::new());
+        let row = window
+            .drawn(egui::Id::unique(("search-result", &chat, oldest)))
+            .expect("result drawn");
+        window.press(row.center(), true);
+        window.press(row.center(), false);
+        assert!(
+            window
+                .app
+                .flash
+                .as_ref()
+                .is_some_and(|(_, id, _)| id == oldest),
+            "it flashes"
+        );
+        for _ in 0..20 {
+            window.frame(Vec::new());
+        }
+        let shown = window.drawn(bubble).expect("the message came into view");
+        assert!(shown.top() >= 60.0 && shown.bottom() <= 820.0, "{shown:?}");
+        // Esc closes the panel.
+        window.frame(vec![key(Key::Escape, egui::Modifiers::NONE)]);
+        assert!(window.app.message_search.is_none());
+        assert_eq!(window.app.search_highlight(), None);
+    }
+
+    #[test]
+    fn the_links_tab_searches_the_store() {
+        let mut window = Window::demo();
+        let ctx = window.ctx.clone();
+        window.app.toggle_profile(&ctx);
+        if let Some(view) = window.app.profile.as_mut() {
+            view.tab = crate::profile::ProfileTab::Links;
+        }
+        window.until(|app| {
+            app.profile
+                .as_ref()
+                .is_some_and(|v| v.lists[2].asked && !v.lists[2].busy)
+        });
+        let all = window.app.profile.as_ref().unwrap().lists[2].items.len();
+        assert_eq!(all, 5, "every link of the chat");
+        if let Some(view) = window.app.profile.as_mut() {
+            view.lists[2].typed = "COSTA".to_owned();
+            view.lists[2].edited();
+        }
+        window.until(|app| {
+            app.profile.as_ref().is_some_and(|v| {
+                let list = &v.lists[2];
+                !list.settling() && !list.busy && list.query == "costa"
+            })
+        });
+        let found: Vec<String> = window.app.profile.as_ref().unwrap().lists[2]
+            .items
+            .iter()
+            .map(|m| m.body.summary())
+            .collect();
+        // By address, by the preview's title, and by the text.
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found[0].contains("maps.example.com/costa"), "{found:?}");
+        assert!(found.iter().any(|t| t.contains("cabanas")), "{found:?}");
+        assert!(found.iter().any(|t| t.contains("guia-costa")), "{found:?}");
     }
 
     #[test]

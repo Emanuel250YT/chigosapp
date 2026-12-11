@@ -334,7 +334,7 @@ impl Db {
     /// Forgets everything: used when the phone unlinks this device.
     pub fn wipe(&self) -> Result<()> {
         self.lock().execute_batch(
-            "DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases;",
+            "DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts;",
         )?;
         Ok(())
     }
@@ -557,7 +557,8 @@ impl Batch<'_> {
     }
 
     /// Keeps the furthest receipt one group member sent for one of our messages, and says how
-    /// many members got, read and played it so far.
+    /// many members got, read and played it so far. Receipts for messages that are not ours
+    /// (or not stored) are not kept: the server cannot fill the store with made-up ids.
     pub fn member_receipt(
         &self,
         chat: &str,
@@ -566,7 +567,9 @@ impl Batch<'_> {
         status: Status,
     ) -> Result<ReceiptCounts> {
         self.conn.execute(
-            "INSERT INTO receipts (chat, id, reader, status) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO receipts (chat, id, reader, status)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE EXISTS (SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 AND from_me = 1)
              ON CONFLICT (chat, id, reader) DO UPDATE SET status = max(status, excluded.status)",
             params![chat, id, reader, status.code()],
         )?;
@@ -875,6 +878,22 @@ mod tests {
     fn member_receipts_keep_the_furthest_state_per_member() {
         let db = Db::memory().unwrap();
         let (group, id) = ("1@g.us", "A");
+        for (id, from_me) in [("A", true), ("B", true), ("THEIRS", false)] {
+            db.write(|b| {
+                b.insert_message(&Stored {
+                    chat: group,
+                    id,
+                    sender: "9@s.whatsapp.net",
+                    push_name: None,
+                    from_me,
+                    ts: 1,
+                    status: Status::Sent,
+                    raw: Some(&wa::Message::text("hola")),
+                    notice: None,
+                })
+            })
+            .unwrap();
+        }
         let counts = db
             .write(|b| {
                 b.member_receipt(group, id, "2@s.whatsapp.net", Status::Read)?;
@@ -897,6 +916,28 @@ mod tests {
             .unwrap();
         assert_eq!(other.delivered, 1);
         assert_eq!(other.read, 0);
+        // Not ours, or not there at all: nothing is kept.
+        for id in ["THEIRS", "MADE-UP"] {
+            let counts = db
+                .write(|b| b.member_receipt(group, id, "2@s.whatsapp.net", Status::Read))
+                .unwrap();
+            assert_eq!(counts, ReceiptCounts::default(), "{id}");
+        }
+        let kept: i64 = db
+            .write(|b| {
+                Ok(b.conn
+                    .query_row("SELECT COUNT(*) FROM receipts", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(kept, 4);
+        db.wipe().unwrap();
+        let left: i64 = db
+            .write(|b| {
+                Ok(b.conn
+                    .query_row("SELECT COUNT(*) FROM receipts", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     #[test]

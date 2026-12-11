@@ -28,8 +28,6 @@ use crate::theme::{self, glyph};
 use crate::ui::attach::{caption, modal, muted, small_button, title};
 use crate::ui::icon_button;
 
-/// How tall the tab is, in the expressions panel or the temporary host.
-pub const HEIGHT: f32 = 320.0;
 const CELL: f32 = 78.0;
 const GAP: f32 = 4.0;
 /// Each section shows at most this many stickers.
@@ -47,8 +45,6 @@ const PACK_NAME: &str = "Chigosapp";
 /// The tab's lists, the sounds of chat stickers and the maker.
 #[derive(Default)]
 pub struct StickerPanel {
-    /// TEMP host until the expressions panel lands: the composer's sticker button shows the tab.
-    pub host_open: bool,
     lists: Option<Rc<Lists>>,
     /// Stickers whose download was asked for this run, and the ones that failed.
     requested: HashSet<String>,
@@ -378,33 +374,6 @@ fn delete(app: &mut App, sticker: &Sticker) {
         return;
     }
     app.send(Command::DeleteSticker(sticker.hash.clone()));
-}
-
-// ---- TEMP host until the expressions panel lands ----------------------------------------------
-
-/// TEMP host until the expressions panel lands: the sticker button next to the paperclip.
-pub fn temp_host_button(app: &mut App, ui: &mut Ui) {
-    let open = app.stickers.host_open;
-    let response = icon_button(ui, glyph::STICKER, "Stickers", 38.0);
-    if open {
-        ui.painter().circle_stroke(
-            response.rect.center(),
-            18.0,
-            Stroke::new(1.5, theme::ACCENT),
-        );
-    }
-    if response.clicked() {
-        app.stickers.host_open = !open;
-    }
-}
-
-/// TEMP host until the expressions panel lands: the tab above the composer, full chat width.
-pub fn temp_host(app: &mut App, ui: &mut Ui, chat_id: &str) {
-    ui.allocate_ui(vec2(ui.available_width(), HEIGHT), |ui| {
-        ui.set_min_size(vec2(ui.available_width(), HEIGHT));
-        tab(app, ui, chat_id);
-    });
-    ui.add_space(6.0);
 }
 
 // ---- Sound stickers in chats -----------------------------------------------------------------
@@ -850,14 +819,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     {
         app.stickers.maker = None;
     }
-    if open.is_none() {
-        app.stickers.host_open = false;
-    }
-    let showing = app.stickers.maker.is_some() || app.stickers.host_open;
-    if showing && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        if app.stickers.maker.take().is_none() {
-            app.stickers.host_open = false;
-        }
+    if app.stickers.maker.is_some()
+        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+    {
+        app.stickers.maker = None;
         app.focus_composer = true;
     }
     if app.stickers.maker.is_none() {
@@ -1238,7 +1203,7 @@ fn checkerboard(ui: &Ui, rect: Rect) {
 
 // ---- Demo scenes -----------------------------------------------------------------------------
 
-/// `--demo-chat stickers`: the tab open in the temporary host. `--demo-chat sticker-maker`: the
+/// `--demo-chat stickers`: the smiley panel open on its stickers tab. `--demo-chat sticker-maker`: the
 /// maker with a picture, a caption and a sound.
 pub fn demo(app: &mut App, scene: &str) {
     let Some(chat) = app.open.clone() else {
@@ -1249,7 +1214,8 @@ pub fn demo(app: &mut App, scene: &str) {
             if let Some((key, sound)) = crate::demo::stickers::fill(app) {
                 app.stickers.sounds.insert(key, SoundFile::Ready(sound));
             }
-            app.stickers.host_open = true;
+            app.expressions
+                .open(chat, crate::ui::expressions::Tab::Stickers);
             app.stickers.changed();
         }
         "sticker-maker" => {

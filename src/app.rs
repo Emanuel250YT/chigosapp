@@ -162,6 +162,10 @@ pub struct App {
     pub attach_menu: crate::ui::attach::AttachMenu,
     /// The stickers tab's lists, the sticker maker and the sounds of sound stickers.
     pub stickers: crate::ui::stickers::StickerPanel,
+    /// The emoji, GIF and sticker panel above the composer.
+    pub expressions: crate::ui::expressions::Expressions,
+    /// Downloads nobody clicked (the GIF panel's tiles): a failure shows no notice.
+    pub quiet_downloads: HashSet<(ChatId, String)>,
 }
 
 /// The interface can shrink to half and grow to double.
@@ -340,6 +344,8 @@ impl App {
             expanded: HashSet::new(),
             attach_menu: Default::default(),
             stickers: Default::default(),
+            expressions: Default::default(),
+            quiet_downloads: HashSet::new(),
         };
         app.reload();
         app.me = app.db.my_jid();
@@ -507,6 +513,8 @@ impl App {
                 self.media.clear();
                 self.viewer = None;
                 self.playback.clear();
+                self.expressions.close();
+                self.expressions.gifs_changed();
                 self.voice = None;
                 self.call = None;
                 self.profile = None;
@@ -609,10 +617,13 @@ impl App {
                         Media::Ready(path)
                     }
                     Err(error) => {
-                        self.notify(format!("Download failed: {error}"));
+                        if !self.quiet_downloads.contains(&(chat.clone(), id.clone())) {
+                            self.notify(format!("Download failed: {error}"));
+                        }
                         Media::Failed(error)
                     }
                 };
+                self.quiet_downloads.remove(&(chat.clone(), id.clone()));
                 self.media.insert((chat, id), state);
             }
             Event::Notice(text) => self.notify(text),
@@ -622,11 +633,21 @@ impl App {
                 crate::ui::stickers::sound_arrived(self, ctx, chat, id, result)
             }
             Event::Call(update) => self.apply_call(ctx, update),
+            Event::GifSent { token, result } => {
+                self.expressions.sent(token);
+                if let Err(error) = result {
+                    self.notify(format!("GIF not sent: {error}"));
+                }
+            }
+            Event::GifsFound => self.expressions.gifs_changed(),
         }
     }
 
     fn message_arrived(&mut self, ctx: &egui::Context, message: Message) {
         let open = self.open.as_deref() == Some(message.chat.as_str());
+        if matches!(message.body, Body::Video { gif: true, .. }) {
+            self.expressions.gifs_changed();
+        }
         if !message.from_me {
             self.typing.remove(&message.chat);
             let muted = self
@@ -890,6 +911,7 @@ impl App {
         self.open = Some(chat.clone());
         self.reply_to = None;
         self.viewer = None;
+        self.expressions.close();
         self.reload_open_chat();
         self.scroll_to_bottom = 3;
         self.scroll_to_message = None;
@@ -1311,6 +1333,21 @@ impl App {
                 });
             }
         }
+    }
+
+    /// Downloads a message's media that is on screen without being asked for (a GIF panel
+    /// tile): a failure leaves the thumbnail and shows no notice.
+    pub fn download_quietly(&mut self, chat: &str, id: &str) {
+        let key = (chat.to_owned(), id.to_owned());
+        if self.media.contains_key(&key) {
+            return;
+        }
+        self.media.insert(key.clone(), Media::Downloading);
+        self.quiet_downloads.insert(key);
+        self.send(Command::Download {
+            chat: chat.to_owned(),
+            id: id.to_owned(),
+        });
     }
 
     pub fn screenshot_tick(&mut self, ctx: &egui::Context) {

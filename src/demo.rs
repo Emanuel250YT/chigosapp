@@ -91,6 +91,37 @@ fn video(seconds: u32, gif: bool, caption: Option<&str>) -> wa::Message {
     message
 }
 
+/// A demo GIF file: (seed, size, colors from and to).
+type DemoGif = (u8, (u32, u32), [u8; 3], [u8; 3]);
+
+/// GIFs in the demo chats: (file seed, size, thumbnail colors). Messages with the same seed carry
+/// the same file, so the GIF panel lists it once.
+const GIFS: [DemoGif; 6] = [
+    (1, (320, 240), [120, 60, 200], [240, 120, 160]),
+    (2, (480, 270), [20, 120, 70], [150, 220, 90]),
+    (3, (300, 300), [220, 120, 30], [250, 210, 80]),
+    (4, (400, 300), [30, 70, 160], [90, 190, 240]),
+    (5, (480, 270), [170, 30, 60], [250, 110, 90]),
+    (6, (320, 320), [60, 60, 70], [170, 170, 190]),
+];
+
+/// A GIF message carrying the demo file `seed` (see [`GIFS`]).
+fn gif(seed: u8) -> wa::Message {
+    let (_, (w, h), from, to) = GIFS
+        .iter()
+        .copied()
+        .find(|(s, ..)| *s == seed)
+        .unwrap_or(GIFS[0]);
+    let mut message = video(3, true, None);
+    if let Some(video) = message.video_message.as_option_mut() {
+        video.file_sha256 = Some(vec![seed; 32]);
+        video.width = Some(w);
+        video.height = Some(h);
+        video.jpeg_thumbnail = Some(gradient(160, 160 * h / w, from, to));
+    }
+    message
+}
+
 fn sticker(animated: bool) -> wa::Message {
     let mut message = wa::Message::default();
     message.sticker_message = MessageField::some({
@@ -556,19 +587,20 @@ pub fn fill(db: &Db) {
             text("Mirá lo que encontré 😂"),
             Status::None,
         )?;
-        put(
-            CAMI,
-            CAMI,
-            minutes(day * 2 + 29),
-            video(3, true, None),
-            Status::None,
-        )?;
+        put(CAMI, CAMI, minutes(day * 2 + 29), gif(1), Status::None)?;
         put(
             CAMI,
             ME,
             minutes(day * 2 + 27),
             text("JAJAJA"),
             Status::Read,
+        )?;
+        put(
+            CAMI,
+            CAMI,
+            minutes(day * 2 + 26),
+            text("😂🙌"),
+            Status::None,
         )?;
         put(
             CAMI,
@@ -704,6 +736,18 @@ pub fn fill(db: &Db) {
             Status::None,
         )?;
 
+        // GIFs in other chats, for the GIF panel (`--demo-chat gifs`); Cami's comes back once more.
+        for (chat, sender, days, seed) in [
+            (FUTBOL, LEO, 3, 2),
+            (SOFI, SOFI, 4, 3),
+            (LEO, ME, 5, 4),
+            (ANA, ANA, 6, 5),
+            (FUTBOL, JUAN, 7, 6),
+            (SOFI, ME, 8, 1),
+        ] {
+            put(chat, sender, minutes(day * days), gif(seed), Status::Read)?;
+        }
+
         // A community: its groups sit inside one folder.
         b.set_community_name(DEVS, Some("Devs del Norte"))?;
         for (group, name) in [
@@ -786,6 +830,8 @@ pub fn fill(db: &Db) {
 /// paperclip's menu, `contact-picker` its contact picker and `location` its location dialog;
 /// `pdf`, `pdf-broken`, `textfile` and `file` open one of the docs chat's documents in the viewer.
 /// `search` searches Ana's chat for "cancion" and shows the newest result.
+/// `emoji` opens the expressions panel on its emoji (searching "heart", or what
+/// `CHIGOSAPP_DEMO_SEARCH` says) and `gifs` on its GIFs, playing.
 pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.demo = true;
     // Screenshots at the normal size, unless CHIGOSAPP_DEMO_ZOOM asks for another.
@@ -838,6 +884,12 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         Some("search") => search(app, ctx),
         Some("shared" | "shared-links") => old_media(app),
         Some("shared-docs") => docs::download_report(app),
+        Some(scene @ ("emoji" | "gifs")) => {
+            if scene == "gifs" {
+                gif_files(app);
+            }
+            crate::ui::expressions::demo(app, scene);
+        }
         _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));
@@ -1188,6 +1240,80 @@ fn portrait(width: u32, height: u32, backdrop: [u8; 3], shirt: [u8; 3]) -> Vec<u
         }
     }
     rgba
+}
+
+/// `--demo-chat gifs`: an animated GIF for each demo GIF file, made and converted to MP4 by the
+/// same code that sends .gif files, so the GIF panel's tiles play.
+fn gif_files(app: &mut App) {
+    let dir = std::env::temp_dir().join("chigosapp-demo").join("gifs");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(seen) = app.db.gifs(20) else {
+        return;
+    };
+    for shown in seen {
+        let seed = app
+            .db
+            .raw(&shown.chat, &shown.id)
+            .ok()
+            .flatten()
+            .and_then(|raw| crate::db::gif_file(&raw))
+            .and_then(|sha| sha.first().copied());
+        let Some((seed, size, from, to)) = GIFS.iter().copied().find(|g| Some(g.0) == seed) else {
+            continue;
+        };
+        let mp4 = dir.join(format!("gif{seed}-v1.mp4"));
+        if !mp4.exists() {
+            let source = dir.join(format!("gif{seed}.gif"));
+            let made = write_demo_gif(&source, size, from, to)
+                .and_then(|_| crate::playback::transcode::gif_to_mp4(&source, &mp4));
+            if let Err(error) = made {
+                paths::debug_log(&format!("demo: GIF {seed} not made: {error:#}"));
+                continue;
+            }
+        }
+        app.media.insert((shown.chat, shown.id), Media::Ready(mp4));
+    }
+}
+
+/// A small looping GIF: the thumbnail's colors sliding by, and a white dot going back and forth.
+fn write_demo_gif(
+    path: &Path,
+    (width, height): (u32, u32),
+    from: [u8; 3],
+    to: [u8; 3],
+) -> anyhow::Result<()> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image::{Delay, Frame, Rgba, RgbaImage};
+    let (w, h) = (160, 160 * height / width);
+    let mut encoder = GifEncoder::new_with_speed(std::fs::File::create(path)?, 30);
+    encoder.set_repeat(Repeat::Infinite)?;
+    let frames = 12;
+    for frame in 0..frames {
+        let phase = frame as f32 / frames as f32;
+        let turn = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+        let center = (w as f32 * (0.2 + 0.6 * turn), h as f32 * 0.5);
+        let radius = h as f32 * 0.16;
+        let picture = RgbaImage::from_fn(w, h, |x, y| {
+            let (dx, dy) = (x as f32 - center.0, y as f32 - center.1);
+            if dx * dx + dy * dy < radius * radius {
+                return Rgba([255, 255, 255, 255]);
+            }
+            let t = (x as f32 / w as f32 + y as f32 / h as f32) / 2.0 + phase;
+            let t = 1.0 - (2.0 * t.fract() - 1.0).abs();
+            let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t) as u8;
+            Rgba([
+                mix(from[0], to[0]),
+                mix(from[1], to[1]),
+                mix(from[2], to[2]),
+                255,
+            ])
+        });
+        let delay = Delay::from_numer_denom_ms(90, 1);
+        encoder.encode_frame(Frame::from_parts(picture, 0, 0, delay))?;
+    }
+    Ok(())
 }
 
 /// Files for the media chat's messages, from the folder in `CHIGOSAPP_DEMO_MEDIA`: `gif.mp4`,

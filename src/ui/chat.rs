@@ -74,6 +74,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             bottom: 10,
         }))
         .show(ui, |ui| composer(app, ui, &chat_id));
+    crate::ui::expressions::panel(app, ui, &chat_id);
     egui::CentralPanel::no_frame()
         .frame(fill(theme::CHAT))
         .show(ui, |ui| messages(app, ui, &chat));
@@ -613,6 +614,15 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
     let rich = text.as_deref().map(|t| {
         let (t, names) = app.mention_marks(t, &m.mentions);
         let mut rich = markup::layout(&t, 14.5, text_color, inner_max, &names);
+        // One to three emoji alone are drawn big, like on the phone.
+        let jumbo = matches!(m.body, Body::Text(_))
+            .then(|| crate::emoji::jumbo_size(&t))
+            .flatten();
+        if let Some(size) = jumbo {
+            for section in &mut rich.job.sections {
+                section.format.font_id = theme::emoji(size);
+            }
+        }
         if italic {
             for section in &mut rich.job.sections {
                 section.format.italics = true;
@@ -1503,12 +1513,22 @@ pub(super) fn save_as(path: &std::path::Path) {
     }
 }
 
+/// The composer's text box, which the expressions panel types emoji into.
+pub(crate) fn composer_id(chat_id: &str) -> egui::Id {
+    egui::Id::unique(("composer", chat_id))
+}
+
 fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
-    // TEMP host until the expressions panel lands
-    if app.stickers.host_open {
-        crate::ui::stickers::temp_host(app, ui, chat_id);
+    // Escape closes the expressions panel first, then the reply, and only then the pending
+    // files (the viewer, drawn over everything, takes it before all of them).
+    if app.expressions.is_open_in(chat_id)
+        && app.viewer.is_none()
+        && app.photo.is_none()
+        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+    {
+        app.expressions.close();
+        app.focus_composer = true;
     }
-    // Escape closes the reply first, and only then the pending files.
     let replying = app.reply_to.is_some();
     if let Some(reply) = app.reply_to.clone() {
         let mut close = false;
@@ -1553,7 +1573,7 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
         ui.add_space(6.0);
     }
     attachments(app, ui, chat_id, replying);
-    let id = egui::Id::unique(("composer", chat_id));
+    let id = composer_id(chat_id);
     let mut send = false;
     if ui.memory(|m| m.has_focus(id))
         && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
@@ -1564,8 +1584,8 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
     let has_files = app.pending.contains_key(chat_id);
     let mut changed = crate::ui::formatting::shortcuts(ui, id, &mut draft);
     ui.horizontal(|ui| {
+        crate::ui::expressions::button(app, ui, chat_id);
         crate::ui::attach::button(app, ui);
-        crate::ui::stickers::temp_host_button(app, ui); // TEMP host until the expressions panel lands
         let send_room = 46.0;
         Frame::new()
             .fill(theme::INPUT)

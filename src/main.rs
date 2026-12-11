@@ -11,6 +11,7 @@ mod convert;
 mod db;
 mod demo;
 mod docview;
+mod emoji;
 mod locate;
 mod markup;
 mod model;

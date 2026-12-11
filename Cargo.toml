@@ -31,6 +31,8 @@ egui = { version = "0.38", default-features = false }
 # that never reach the browser.
 egui-winit = { version = "0.38", default-features = false, features = ["clipboard", "links"] }
 egui_extras = { version = "0.38", default-features = false, features = ["file", "image"] }
+# The emoji picker's data: every emoji with its CLDR name, group, GitHub shortcodes and skin tones.
+emojis = "0.9"
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 log = "0.4"
@@ -50,6 +52,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 webp = { version = "0.3", default-features = false }
 # Message search ignores accents: "cancion" finds "Canción" (decompose, drop the marks).
 unicode-normalization = "0.1"
+# Grapheme clusters: messages of only one to three emojis are drawn big.
+unicode-segmentation = "1"
 # The 0.8.0 release fails group sends since WhatsApp's 2026-12-07 server change (upstream #2233,
 # #2256); main carries the fixes until 0.9 is published.
 # `voip` brings calls: the media engine, the relay transport and Opus (libopus, built with CMake).

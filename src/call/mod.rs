@@ -134,6 +134,7 @@ struct Ringing {
 
 struct Active {
     id: String,
+    group: bool,
     handle: Arc<CallHandle>,
     mixer: Arc<Mixer>,
     muted: Arc<AtomicBool>,
@@ -223,10 +224,11 @@ impl Calls {
                     return;
                 }
                 let state = self.state.lock().await;
-                if let Some(active) = state.active.as_ref().filter(|a| a.id == id) {
+                // The library ends the call on its own too; this also closes one answered while
+                // the hang-up was on its way. Not for groups: there it can be one person leaving.
+                if let Some(active) = state.active.as_ref().filter(|a| a.id == id && !a.group) {
                     let handle = active.handle.clone();
                     drop(state);
-                    // The other side hung up or declined; the watcher cleans up after this.
                     handle.hangup_local().await;
                 }
             }
@@ -517,6 +519,7 @@ impl Calls {
         };
         state.active = Some(Active {
             id: id.clone(),
+            group,
             handle: handle.clone(),
             mixer: media.mixer.clone(),
             muted: media.muted,

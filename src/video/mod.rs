@@ -5,18 +5,20 @@
 //!
 //! - [`decoder::H264Decoder`]: a peer's access units → RGBA pictures (Media Foundation,
 //!   software).
-//! - [`share::ScreenShare`]: one monitor ([`capture::monitors`]) captured with DXGI Desktop
-//!   Duplication and encoded as Constrained Baseline, at most 1280x720 and 15-20 fps, hardware
-//!   encoder first ([`encoder::H264Encoder`]).
-//! - [`call::ScreenShareSource`] and [`call::CallVideoSink`]: the two as whatsapp-rust's
+//! - [`share::VideoStream`]: pictures from a [`share::Pictures`] source encoded as Constrained
+//!   Baseline, at most 1280x720 and 15-20 fps, hardware encoder first ([`encoder::H264Encoder`]).
+//!   The sources: one monitor ([`capture::monitors`]) captured with DXGI Desktop Duplication, or a
+//!   webcam ([`camera::cameras`]) read through Media Foundation.
+//! - [`call::StreamSource`] and [`call::CallVideoSink`]: the two as whatsapp-rust's
 //!   `VideoSource` and `VideoSink`, with [`call::PeerFrames`] holding each peer's latest picture
-//!   for the UI.
+//!   (and our camera's, for the self-preview) for the UI.
 //!
 //! Windows only: Desktop Duplication and Media Foundation. Media Foundation is loaded when video
 //! first starts, so Windows N editions without the Media Feature Pack still run the app.
 #![cfg(windows)]
 
 pub mod call;
+pub mod camera;
 pub mod capture;
 pub mod clock;
 pub mod color;

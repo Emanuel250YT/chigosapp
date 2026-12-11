@@ -185,11 +185,18 @@ pub struct CallView {
     pub peer_muted: HashSet<String>,
     pub muted: bool,
     pub sharing: bool,
+    /// Our camera is on.
+    pub camera: bool,
     #[cfg(windows)]
     pub frames: Option<crate::video::call::PeerFrames>,
     /// The other side's newest picture (its serial, its texture).
     pub picture: Option<(u64, egui::TextureHandle)>,
     pub big_picture: bool,
+    /// Our camera's pictures, for the self-preview.
+    #[cfg(windows)]
+    pub own_frames: Option<crate::video::call::PeerFrames>,
+    /// Our camera's newest picture (its serial, its texture).
+    pub own_picture: Option<(u64, egui::TextureHandle)>,
 }
 
 impl CallView {
@@ -207,10 +214,14 @@ impl CallView {
             peer_muted: HashSet::new(),
             muted: false,
             sharing: false,
+            camera: false,
             #[cfg(windows)]
             frames: None,
             picture: None,
             big_picture: false,
+            #[cfg(windows)]
+            own_frames: None,
+            own_picture: None,
         }
     }
 }
@@ -640,6 +651,16 @@ impl App {
                     call.sharing = on;
                 }
             }
+            #[cfg(windows)]
+            CallUpdate::Camera(frames) => {
+                if let Some(call) = self.call.as_mut() {
+                    call.camera = frames.is_some();
+                    if frames.is_none() {
+                        call.own_picture = None;
+                    }
+                    call.own_frames = frames;
+                }
+            }
             CallUpdate::Problem(text) => self.notify(text),
             CallUpdate::Ended { id, reason } => {
                 let ours = self.call.as_ref().is_some_and(|call| call.id == id);
@@ -659,14 +680,17 @@ impl App {
         }
     }
 
-    /// Shows the call card right away while the session places the call.
-    pub fn call_placed(&mut self, chat: &Chat) {
-        self.call = Some(CallView::new(
+    /// Shows the call card right away while the session places the call (a video call when
+    /// `video`).
+    pub fn call_placed(&mut self, chat: &Chat, video: bool) {
+        let mut call = CallView::new(
             String::new(),
             chat.id.clone(),
             chat.kind == ChatKind::Group,
             CallPhase::Calling,
-        ));
+        );
+        call.video = video;
+        self.call = Some(call);
     }
 
     /// The title of the chat with this id: the group's name or the person's.

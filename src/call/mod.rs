@@ -1,5 +1,5 @@
 //! Calls, direct and group: ringing, answering, the microphone and speakers, a volume per
-//! person and screen sharing. Runs inside the session, next to the protocol client.
+//! person, the camera and screen sharing. Runs inside the session, next to the protocol client.
 
 pub mod codec;
 pub mod devices;
@@ -27,12 +27,17 @@ const RING_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 pub enum CallCommand {
-    /// Ring this chat: the person, or everyone in the group.
+    /// Ring this chat: the person, or everyone in the group; a video call with our camera on
+    /// when `video`.
     Start {
         chat: ChatId,
         group: bool,
+        video: bool,
     },
-    Accept,
+    /// Answer the ringing call; with our camera on when `video` (a video call only).
+    Accept {
+        video: bool,
+    },
     Decline,
     Hangup,
     Mute(bool),
@@ -42,7 +47,10 @@ pub enum CallCommand {
         volume: f32,
     },
     /// Share this screen (an index into `video::capture::monitors()`), or stop with `None`.
+    /// Turns the camera off: one picture goes out at a time.
     Share(Option<usize>),
+    /// Turn our camera on or off. Turning it on stops a screen share.
+    Camera(bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +91,9 @@ pub enum CallUpdate {
     #[cfg(windows)]
     Video(crate::video::call::PeerFrames),
     Sharing(bool),
+    /// Our camera went on (with its pictures, for the self-preview) or off.
+    #[cfg(windows)]
+    Camera(Option<crate::video::call::PeerFrames>),
     /// Something the person should know, shown as a notice.
     Problem(String),
     Ended {
@@ -102,6 +113,8 @@ impl fmt::Debug for CallUpdate {
             #[cfg(windows)]
             CallUpdate::Video(_) => "Video",
             CallUpdate::Sharing(_) => "Sharing",
+            #[cfg(windows)]
+            CallUpdate::Camera(_) => "Camera",
             CallUpdate::Problem(_) => "Problem",
             CallUpdate::Ended { .. } => "Ended",
         };
@@ -139,13 +152,43 @@ struct Active {
     mixer: Arc<Mixer>,
     muted: Arc<AtomicBool>,
     _devices: Devices,
-    /// Our video is attached to the call (the other side's, or our screen).
+    /// Our video is attached to the call (to watch the other side's, or to send ours).
     video_on: bool,
     /// Keeps an idle picture source open while we only watch.
     _idle_video: Option<async_channel::Sender<Vec<u8>>>,
+    /// The picture we send: our screen or our camera.
     #[cfg(windows)]
-    share: Option<crate::video::share::ShareControl>,
+    sending: Option<Sending>,
 }
+
+/// What we send as our picture: one at a time.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outgoing {
+    Screen,
+    Camera,
+}
+
+#[cfg(windows)]
+struct Sending {
+    what: Outgoing,
+    control: crate::video::share::ShareControl,
+}
+
+/// The video a call starts with: the other side's pictures, the idle source that keeps our
+/// direction open while we only watch, or our camera.
+#[cfg(windows)]
+struct StartVideo {
+    frames: crate::video::call::PeerFrames,
+    idle: Option<async_channel::Sender<Vec<u8>>>,
+    camera: Option<(
+        crate::video::share::ShareControl,
+        Option<crate::video::call::PeerFrames>,
+    )>,
+}
+
+#[cfg(not(windows))]
+type StartVideo = ();
 
 /// What a call needs before it is placed or answered.
 struct Media {
@@ -264,8 +307,8 @@ impl Calls {
         command: CallCommand,
     ) -> Result<()> {
         match command {
-            CallCommand::Start { chat, group } => {
-                let started = self.start(client, chat, group).await;
+            CallCommand::Start { chat, group, video } => {
+                let started = self.start(client, chat, group, video).await;
                 if started.is_err() {
                     // The card shown while placing it has no id yet.
                     (self.notify)(CallUpdate::Ended {
@@ -275,7 +318,7 @@ impl Calls {
                 }
                 started
             }
-            CallCommand::Accept => self.accept(client).await,
+            CallCommand::Accept { video } => self.accept(client, video).await,
             CallCommand::Decline => {
                 let ringing = self.state.lock().await.ringing.take();
                 if let Some(ringing) = ringing {
@@ -326,9 +369,15 @@ impl Calls {
             #[cfg(windows)]
             CallCommand::Share(Some(monitor)) => self.share(monitor).await,
             #[cfg(windows)]
-            CallCommand::Share(None) => self.unshare().await,
+            CallCommand::Share(None) => self.stop_sending(Outgoing::Screen).await,
             #[cfg(not(windows))]
             CallCommand::Share(_) => Err(anyhow!("Screen sharing needs Windows.")),
+            #[cfg(windows)]
+            CallCommand::Camera(true) => self.camera_on().await,
+            #[cfg(windows)]
+            CallCommand::Camera(false) => self.stop_sending(Outgoing::Camera).await,
+            #[cfg(not(windows))]
+            CallCommand::Camera(_) => Err(anyhow!("The camera needs Windows.")),
         }
     }
 
@@ -374,6 +423,7 @@ impl Calls {
         client: &Arc<Client>,
         chat: ChatId,
         group: bool,
+        video: bool,
     ) -> Result<()> {
         let mut state = self.state.lock().await;
         if state.active.is_some() || state.ringing.is_some() {
@@ -382,29 +432,71 @@ impl Calls {
         let jid: Jid = chat.parse().context("chat id")?;
         let media = self.media()?;
         let voip = client.voip();
+        // A video call starts with our camera; without one it is a voice call.
+        let slot: Arc<OnceLock<Weak<CallHandle>>> = Arc::default();
+        #[cfg(windows)]
+        let camera = if video {
+            self.open_camera_or_say_why().await
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let (endpoints, start_video) = match camera {
+            Some(camera) => {
+                let (_, sink, frames, _) = self.video_endpoints(slot.clone())?;
+                let start_video = StartVideo {
+                    frames,
+                    idle: None,
+                    camera: Some((camera.control(), camera.preview())),
+                };
+                (Some((camera, sink)), Some(start_video))
+            }
+            None => (None, None),
+        };
+        #[cfg(not(windows))]
+        let start_video: Option<StartVideo> = {
+            let _ = video;
+            None
+        };
         let started = if group {
             let (source, sink) = codec::group_bridge(media.mic.clone(), media.mixer.clone())?;
-            voip.group_call_by_id(&jid)
-                .encoded_audio(AudioFormat::MLOW_16KHZ_60MS, source, sink)
-                .start()
-                .await
+            let builder = voip.group_call_by_id(&jid).encoded_audio(
+                AudioFormat::MLOW_16KHZ_60MS,
+                source,
+                sink,
+            );
+            #[cfg(windows)]
+            let builder = match endpoints {
+                Some((camera, sink)) => builder.video(camera, sink),
+                None => builder,
+            };
+            builder.start().await
         } else {
             let speaker = speaker(media.mixer.clone(), chat.clone())?;
-            voip.call(&jid)
-                .audio(media.mic.clone(), speaker)
-                .start()
-                .await
+            let builder = voip.call(&jid).audio(media.mic.clone(), speaker);
+            #[cfg(windows)]
+            let builder = match endpoints {
+                Some((camera, sink)) => builder.video(camera, sink),
+                None => builder,
+            };
+            builder.start().await
         };
         let handle = started.map_err(|e| anyhow!("Could not start the call: {e}"))?;
         paths::debug_log(&format!(
-            "call: placed ({})",
-            if group { "group" } else { "direct" }
+            "call: placed ({}, {})",
+            if group { "group" } else { "direct" },
+            if start_video.is_some() {
+                "video"
+            } else {
+                "voice"
+            }
         ));
-        self.begin(&mut state, handle, chat, group, true, media, None);
+        let handle = self.begin(&mut state, handle, chat, group, true, media, start_video);
+        let _ = slot.set(Arc::downgrade(&handle));
         Ok(())
     }
 
-    async fn accept(self: &Arc<Self>, client: &Arc<Client>) -> Result<()> {
+    async fn accept(self: &Arc<Self>, client: &Arc<Client>, video: bool) -> Result<()> {
         let mut state = self.state.lock().await;
         let Some(ringing) = state.ringing.take() else {
             return Ok(());
@@ -423,22 +515,43 @@ impl Calls {
             }
         };
         let voip = client.voip();
-        // A video call shows the other side's camera; we send no picture until we share.
+        // A video call shows the other side's camera; we send our camera when answering with
+        // video, else no picture until we turn it on or share.
         let slot: Arc<OnceLock<Weak<CallHandle>>> = Arc::default();
+        // A group call gets our camera once it is up (see below).
         #[cfg(windows)]
-        let video = if video_offer {
-            Some(self.video_endpoints(slot.clone())?)
+        let camera = if video_offer && video && !ringing.group {
+            self.open_camera_or_say_why().await
         } else {
             None
         };
-        #[cfg(not(windows))]
-        let video: Option<()> = None;
         // The endpoints go into the call; the pictures and the idle source stay with us.
         #[cfg(windows)]
-        let (mut endpoints, watch) = match video {
-            Some((idle, sink, frames, idle_tx)) => (Some((idle, sink)), Some((frames, idle_tx))),
-            None => (None, None),
+        let (mut endpoints, start_video) = if video_offer {
+            let (idle, sink, frames, idle_tx) = self.video_endpoints(slot.clone())?;
+            match camera {
+                Some(camera) => {
+                    let start_video = StartVideo {
+                        frames,
+                        idle: None,
+                        camera: Some((camera.control(), camera.preview())),
+                    };
+                    (Some(AnswerVideo::Camera(camera, sink)), Some(start_video))
+                }
+                None => {
+                    let start_video = StartVideo {
+                        frames,
+                        idle: Some(idle_tx),
+                        camera: None,
+                    };
+                    (Some(AnswerVideo::Idle(idle, sink)), Some(start_video))
+                }
+            }
+        } else {
+            (None, None)
         };
+        #[cfg(not(windows))]
+        let start_video: Option<StartVideo> = None;
         let started = if ringing.group {
             let (source, sink) = codec::group_bridge(media.mic.clone(), media.mixer.clone())?;
             match voip
@@ -463,7 +576,8 @@ impl Calls {
             let builder = voip.accept(call).audio(media.mic.clone(), speaker);
             #[cfg(windows)]
             let builder = match endpoints.take() {
-                Some((idle, sink)) => builder.video(idle, sink),
+                Some(AnswerVideo::Idle(idle, sink)) => builder.video(idle, sink),
+                Some(AnswerVideo::Camera(camera, sink)) => builder.video(camera, sink),
                 None => builder,
             };
             builder.start().await
@@ -478,13 +592,28 @@ impl Calls {
                 return Err(anyhow!("Could not answer the call: {error}"));
             }
         };
-        paths::debug_log("call: answered");
-        #[cfg(not(windows))]
-        let watch = video;
+        paths::debug_log(&format!(
+            "call: answered ({})",
+            if video_offer && video {
+                "with video"
+            } else {
+                "voice"
+            }
+        ));
         let chat = ringing.chat.clone();
         let group = ringing.group;
-        let handle = self.begin(&mut state, handle, chat, group, false, media, watch);
+        // A group call's camera has no endpoints to ride in the answer: it is added once the
+        // call is up, which a group allows without asking.
+        let camera_later = video_offer && video && group;
+        #[cfg(not(windows))]
+        let _ = camera_later;
+        let handle = self.begin(&mut state, handle, chat, group, false, media, start_video);
         let _ = slot.set(Arc::downgrade(&handle));
+        drop(state);
+        #[cfg(windows)]
+        if camera_later && let Err(error) = self.camera_on().await {
+            (self.notify)(CallUpdate::Problem(format!("{error:#}")));
+        }
         Ok(())
     }
 
@@ -497,20 +626,17 @@ impl Calls {
         group: bool,
         outgoing: bool,
         media: Media,
-        #[cfg(windows)] video: Option<(
-            crate::video::call::PeerFrames,
-            async_channel::Sender<Vec<u8>>,
-        )>,
-        #[cfg(not(windows))] video: Option<()>,
+        video: Option<StartVideo>,
     ) -> Arc<CallHandle> {
         let handle = Arc::new(handle);
         let id = handle.call_id().to_owned();
         let events = handle.take_events();
         let connected = Arc::new(AtomicBool::new(false));
+        let video_on = video.is_some();
         #[cfg(windows)]
-        let (frames, idle) = match video {
-            Some((frames, idle)) => (Some(frames), Some(idle)),
-            None => (None, None),
+        let (frames, idle, camera) = match video {
+            Some(video) => (Some(video.frames), video.idle, video.camera),
+            None => (None, None, None),
         };
         #[cfg(not(windows))]
         let idle = {
@@ -524,10 +650,13 @@ impl Calls {
             mixer: media.mixer.clone(),
             muted: media.muted,
             _devices: media.devices,
-            video_on: idle.is_some(),
+            video_on,
             _idle_video: idle,
             #[cfg(windows)]
-            share: None,
+            sending: camera.as_ref().map(|(control, _)| Sending {
+                what: Outgoing::Camera,
+                control: control.clone(),
+            }),
         });
         (self.notify)(CallUpdate::Started {
             id: id.clone(),
@@ -539,6 +668,11 @@ impl Calls {
         #[cfg(windows)]
         if let Some(frames) = frames {
             (self.notify)(CallUpdate::Video(frames));
+        }
+        #[cfg(windows)]
+        if let Some((control, preview)) = camera {
+            (self.notify)(CallUpdate::Camera(preview));
+            self.follow(control, Outgoing::Camera);
         }
         let calls = self.clone();
         let watched = handle.clone();
@@ -591,8 +725,9 @@ impl Calls {
         };
         if let Some(active) = ended {
             #[cfg(windows)]
-            if let Some(share) = &active.share {
-                share.stop();
+            if let Some(sending) = &active.sending {
+                // The screen capture or the camera stops now (the camera's light goes off).
+                sending.control.stop();
             }
             // Closing the devices joins their thread: off the async workers.
             let _ = tokio::task::spawn_blocking(move || drop(active)).await;
@@ -657,15 +792,16 @@ impl Calls {
             }
             #[cfg(windows)]
             CallEvent::VideoKeyframeNeeded => {
-                if let Some(share) = self
+                if let Some(control) = self
                     .state
                     .lock()
                     .await
                     .active
                     .as_ref()
-                    .and_then(|a| a.share.clone())
+                    .and_then(|a| a.sending.as_ref())
+                    .map(|s| s.control.clone())
                 {
-                    share.request_keyframe();
+                    control.request_keyframe();
                 }
             }
             CallEvent::RelayAllocateFailed(code) => {
@@ -781,8 +917,8 @@ impl Calls {
         Ok(())
     }
 
-    async fn share(&self, monitor: usize) -> Result<()> {
-        use crate::video::call::ScreenShareSource;
+    async fn share(self: &Arc<Self>, monitor: usize) -> Result<()> {
+        use crate::video::call::StreamSource;
         use crate::video::share::ShareSettings;
         let Some(handle) = self.handle().await else {
             return Ok(());
@@ -792,57 +928,254 @@ impl Calls {
             .nth(monitor)
             .ok_or_else(|| anyhow!("That screen is gone."))?;
         let source = tokio::task::spawn_blocking(move || {
-            ScreenShareSource::start(&screen, ShareSettings::default())
+            StreamSource::screen(&screen, ShareSettings::default())
         })
         .await
         .context("screen capture")??;
-        let control = source.control();
-        let slot: Arc<OnceLock<Weak<CallHandle>>> = Arc::default();
-        let _ = slot.set(Arc::downgrade(&handle));
-        let (_, sink, frames, _) = self.video_endpoints(slot)?;
-        let video_on = self
-            .state
-            .lock()
+        self.send_video(&handle, source, Outgoing::Screen)
             .await
-            .active
-            .as_ref()
-            .is_some_and(|a| a.video_on);
-        if video_on {
-            // We were only watching: swap the idle source for the screen.
-            let _ = handle.stop_video().await;
-        }
-        if let Err(error) = handle.start_video(source, sink).await {
-            control.stop();
-            return Err(anyhow!("Could not share the screen: {error}"));
-        }
-        if let Err(error) = handle.start_screen_share(None).await {
-            paths::debug_log(&format!("call: screen share role: {error}"));
-        }
-        if let Some(active) = self.state.lock().await.active.as_mut() {
-            active.video_on = true;
-            active.share = Some(control);
-        }
+            .map_err(|error| anyhow!("Could not share the screen: {error}"))?;
         paths::debug_log("call: sharing the screen");
-        (self.notify)(CallUpdate::Video(frames));
-        (self.notify)(CallUpdate::Sharing(true));
         Ok(())
     }
 
-    async fn unshare(&self) -> Result<()> {
-        let (handle, share) = {
+    async fn camera_on(self: &Arc<Self>) -> Result<()> {
+        let Some(handle) = self.handle().await else {
+            return Ok(());
+        };
+        let source = self.open_camera().await?;
+        self.send_video(&handle, source, Outgoing::Camera)
+            .await
+            .map_err(|error| anyhow!("Could not send the camera: {error}"))?;
+        paths::debug_log("call: camera on");
+        Ok(())
+    }
+
+    /// Turns the camera on (off the async workers: it takes a moment to start).
+    async fn open_camera(&self) -> Result<crate::video::call::StreamSource> {
+        use crate::video::call::StreamSource;
+        use crate::video::share::{MAX_FPS, ShareSettings};
+        let repaint = self.repaint.clone();
+        let settings = ShareSettings {
+            fps: MAX_FPS,
+            ..ShareSettings::default()
+        };
+        tokio::task::spawn_blocking(move || StreamSource::camera(None, settings, move || repaint()))
+            .await
+            .context("camera")?
+            .map_err(|error| anyhow!("Could not turn on the camera: {error:#}"))
+    }
+
+    /// The camera for a call being placed or answered; when it cannot start, the call goes on
+    /// without it and the person is told why.
+    async fn open_camera_or_say_why(&self) -> Option<crate::video::call::StreamSource> {
+        match self.open_camera().await {
+            Ok(camera) => Some(camera),
+            Err(error) => {
+                paths::debug_log(&format!("call: {error:#}"));
+                (self.notify)(CallUpdate::Problem(format!(
+                    "{error:#}. The call goes on without video."
+                )));
+                None
+            }
+        }
+    }
+
+    /// Sends `source` as our picture instead of whatever went before (one goes out at a time).
+    async fn send_video(
+        self: &Arc<Self>,
+        handle: &Arc<CallHandle>,
+        source: crate::video::call::StreamSource,
+        what: Outgoing,
+    ) -> Result<()> {
+        let control = source.control();
+        let preview = source.preview();
+        let slot: Arc<OnceLock<Weak<CallHandle>>> = Arc::default();
+        let _ = slot.set(Arc::downgrade(handle));
+        let (_, sink, frames, _) = match self.video_endpoints(slot) {
+            Ok(endpoints) => endpoints,
+            Err(error) => {
+                control.stop();
+                return Err(error);
+            }
+        };
+        let (previous, group) = {
+            let mut state = self.state.lock().await;
+            match state.active.as_mut() {
+                Some(active) => (active.sending.take(), active.group),
+                None => {
+                    control.stop();
+                    return Ok(());
+                }
+            }
+        };
+        if previous
+            .as_ref()
+            .is_some_and(|p| p.what == Outgoing::Screen)
+        {
+            let _ = handle.stop_screen_share().await;
+        }
+        let attached = attach_video(handle, source, sink, group).await;
+        if let Some(previous) = &previous {
+            previous.control.stop();
+            if previous.what != what {
+                (self.notify)(match previous.what {
+                    Outgoing::Screen => CallUpdate::Sharing(false),
+                    Outgoing::Camera => CallUpdate::Camera(None),
+                });
+            }
+        }
+        if let Err(error) = attached {
+            control.stop();
+            if let Some(active) = self.state.lock().await.active.as_mut() {
+                active.video_on = false;
+            }
+            if previous.as_ref().is_some_and(|p| p.what == what) {
+                (self.notify)(match what {
+                    Outgoing::Screen => CallUpdate::Sharing(false),
+                    Outgoing::Camera => CallUpdate::Camera(None),
+                });
+            }
+            return Err(error);
+        }
+        if what == Outgoing::Screen
+            && let Err(error) = handle.start_screen_share(None).await
+        {
+            paths::debug_log(&format!("call: screen share role: {error}"));
+        }
+        let current = {
+            let mut state = self.state.lock().await;
+            match state.active.as_mut() {
+                Some(active) => {
+                    active.video_on = true;
+                    active.sending = Some(Sending {
+                        what,
+                        control: control.clone(),
+                    });
+                    true
+                }
+                None => false,
+            }
+        };
+        if !current {
+            // The call ended meanwhile.
+            control.stop();
+            return Ok(());
+        }
+        (self.notify)(CallUpdate::Video(frames));
+        (self.notify)(match what {
+            Outgoing::Screen => CallUpdate::Sharing(true),
+            Outgoing::Camera => CallUpdate::Camera(preview),
+        });
+        self.follow(control, what);
+        Ok(())
+    }
+
+    /// Stops sending our screen or our camera, if that is what goes out.
+    async fn stop_sending(&self, what: Outgoing) -> Result<()> {
+        let taken = {
             let mut state = self.state.lock().await;
             let Some(active) = state.active.as_mut() else {
                 return Ok(());
             };
-            active.video_on = false;
-            (active.handle.clone(), active.share.take())
+            if active.sending.as_ref().is_some_and(|s| s.what == what) {
+                active.video_on = false;
+                active.sending.take().map(|s| (active.handle.clone(), s))
+            } else {
+                None
+            }
         };
-        let _ = handle.stop_screen_share().await;
-        let _ = handle.stop_video().await;
-        if let Some(share) = share {
-            share.stop();
+        if let Some((handle, sending)) = taken {
+            if what == Outgoing::Screen {
+                let _ = handle.stop_screen_share().await;
+            }
+            // Our direction stops; the other side's picture keeps coming.
+            let _ = handle.stop_video().await;
+            sending.control.stop();
+            paths::debug_log(match what {
+                Outgoing::Screen => "call: stopped sharing",
+                Outgoing::Camera => "call: camera off",
+            });
         }
-        (self.notify)(CallUpdate::Sharing(false));
+        (self.notify)(match what {
+            Outgoing::Screen => CallUpdate::Sharing(false),
+            Outgoing::Camera => CallUpdate::Camera(None),
+        });
         Ok(())
     }
+
+    /// Watches what we send: when it stops on its own (the camera was unplugged, the encoder
+    /// failed), the call stops sending it and the person is told.
+    fn follow(self: &Arc<Self>, control: crate::video::share::ShareControl, what: Outgoing) {
+        let calls = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let Some(calls) = calls.upgrade() else {
+                    return;
+                };
+                let still_ours =
+                    calls.state.lock().await.active.as_ref().is_some_and(|a| {
+                        a.sending.as_ref().is_some_and(|s| s.control.same(&control))
+                    });
+                if !still_ours {
+                    return;
+                }
+                if control.is_running() {
+                    continue;
+                }
+                let why = control.error().unwrap_or_else(|| "it stopped".to_owned());
+                paths::debug_log(&format!("call: our video stopped: {why}"));
+                let _ = calls.stop_sending(what).await;
+                (calls.notify)(CallUpdate::Problem(match what {
+                    Outgoing::Screen => format!("Screen sharing stopped: {why}"),
+                    Outgoing::Camera => format!("The camera stopped: {why}"),
+                }));
+                return;
+            }
+        });
+    }
+}
+
+/// What a call answered with video gets as our picture source.
+#[cfg(windows)]
+enum AnswerVideo {
+    /// We only watch: a source that never sends.
+    Idle(
+        async_channel::Receiver<Vec<u8>>,
+        crate::video::call::CallVideoSink,
+    ),
+    Camera(
+        crate::video::call::StreamSource,
+        crate::video::call::CallVideoSink,
+    ),
+}
+
+/// Attaches a new picture source to the call in whichever way its video state allows: a call
+/// that is already video (either way) takes our picture right away, as WhatsApp's clients do
+/// when a camera is turned back on; an audio call is asked to become video.
+#[cfg(windows)]
+async fn attach_video(
+    handle: &CallHandle,
+    source: crate::video::call::StreamSource,
+    sink: crate::video::call::CallVideoSink,
+    group: bool,
+) -> Result<()> {
+    use whatsapp_rust::voip::VideoState;
+    let states = || {
+        handle
+            .video_states()
+            .unwrap_or((VideoState::Disabled, VideoState::Disabled))
+    };
+    if !states().0.is_inactive_for_call_mode() {
+        // Something of ours goes out (or waits to): stop it first, the new source replaces it.
+        let _ = handle.stop_video().await;
+    }
+    let (ours, theirs) = states();
+    let attached = if group || ours == VideoState::Stopped || !theirs.is_inactive_for_call_mode() {
+        handle.resume_video(source, sink).await
+    } else {
+        handle.start_video(source, sink).await
+    };
+    attached.map_err(|error| anyhow!("{error}"))
 }

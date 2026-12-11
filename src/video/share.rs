@@ -1,7 +1,7 @@
-//! Screen sharing for calls: one monitor captured and encoded on its own thread, in WhatsApp's
-//! format (Constrained Baseline, at most 1280x720, 15-20 fps), at a bitrate that can change while
-//! it runs. Access units come out with their RTP timestamps through a channel or any
-//! [`FrameOutput`].
+//! Outgoing call video: pictures from a [`Pictures`] source (a monitor, a camera) encoded on their
+//! own thread in WhatsApp's format (Constrained Baseline, at most 1280x720, 15-20 fps), at a
+//! bitrate that can change while it runs. Access units come out with their RTP timestamps through
+//! any [`FrameOutput`].
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,10 +23,10 @@ pub const MAX_BITRATE: u32 = 2_500_000;
 /// Seconds between scheduled keyframes; the peer asks for more when it needs them.
 const KEYFRAME_SECONDS: u32 = 4;
 
-/// How to share a screen.
+/// How to send a stream (a screen share or a camera).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShareSettings {
-    /// The picture fits in this size, keeping the monitor's aspect ratio (at most 1280x720).
+    /// The picture fits in this size, keeping the source's aspect ratio (at most 1280x720).
     pub max_width: u32,
     pub max_height: u32,
     /// Frames per second, 15 to 20.
@@ -61,7 +61,7 @@ impl ShareSettings {
     }
 }
 
-/// What a running share uses.
+/// What a running stream uses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShareInfo {
     /// The encoder's name ("NVIDIA H.264 Encoder MFT", "Microsoft H.264 Encoder").
@@ -72,7 +72,7 @@ pub struct ShareInfo {
     pub fps: u32,
 }
 
-/// One encoded access unit of a share.
+/// One encoded access unit of a stream.
 #[derive(Clone, Debug)]
 pub struct EncodedFrame {
     /// Annex-B; a keyframe starts with SPS and PPS.
@@ -90,14 +90,14 @@ pub enum Delivery {
     Sent,
     /// The consumer was full: the frame is gone, so the next one is made a keyframe.
     Dropped,
-    /// The consumer is gone: the share stops.
+    /// The consumer is gone: the stream stops.
     Closed,
 }
 
-/// Where a share's access units go.
+/// Where a stream's access units go.
 pub trait FrameOutput: Send + 'static {
-    /// False when the consumer is behind: the share skips capturing this frame (before encoding,
-    /// so every frame that is sent still decodes).
+    /// False when the consumer is behind: the stream skips this frame (before encoding, so every
+    /// frame that is sent still decodes).
     fn ready(&self) -> bool;
     fn deliver(&mut self, frame: EncodedFrame) -> Delivery;
 }
@@ -116,7 +116,27 @@ impl FrameOutput for async_channel::Sender<EncodedFrame> {
     }
 }
 
-/// State shared between a share's thread and its handles.
+/// Where a stream's pictures come from: a screen capture or a camera. Opened and used on the
+/// stream's own thread.
+pub trait Pictures {
+    /// The size of every picture: even, at most 1280x720.
+    fn size(&self) -> (u32, u32);
+    /// The newest picture, NV12 of [`size`](Self::size); asked for once per frame interval. An
+    /// error ends the stream.
+    fn picture(&mut self) -> anyhow::Result<&[u8]>;
+}
+
+impl Pictures for Capturer {
+    fn size(&self) -> (u32, u32) {
+        Capturer::size(self)
+    }
+
+    fn picture(&mut self) -> anyhow::Result<&[u8]> {
+        Ok(self.frame())
+    }
+}
+
+/// State shared between a stream's thread and its handles.
 struct Shared {
     stop: AtomicBool,
     keyframe: AtomicBool,
@@ -126,7 +146,7 @@ struct Shared {
     info: Mutex<Option<ShareInfo>>,
 }
 
-/// Steers a running share from anywhere (cheap to clone).
+/// Steers a running stream from anywhere (cheap to clone).
 #[derive(Clone)]
 pub struct ShareControl(Arc<Shared>);
 
@@ -148,52 +168,72 @@ impl ShareControl {
         self.0.bitrate.load(Ordering::Relaxed)
     }
 
-    /// False once the share ended (stopped, or failed: see `error`).
+    /// False once the stream ended (stopped, or failed: see `error`).
     pub fn is_running(&self) -> bool {
         self.0.running.load(Ordering::Relaxed)
     }
 
-    /// Why the share stopped on its own, if it did.
+    /// Why the stream stopped on its own, if it did.
     pub fn error(&self) -> Option<String> {
         self.0.error.lock().ok().and_then(|e| e.clone())
     }
 
-    /// The encoder and size in use (they can change if a hardware encoder fails mid-share).
+    /// The encoder and size in use (they can change if a hardware encoder fails mid-stream).
     pub fn info(&self) -> Option<ShareInfo> {
         self.0.info.lock().ok().and_then(|i| i.clone())
     }
 
-    /// Asks the share to stop; its thread ends within a frame.
+    /// Asks the stream to stop; its thread ends within a frame and closes its source.
     pub fn stop(&self) {
         self.0.stop.store(true, Ordering::Relaxed);
     }
+
+    /// Whether both steer the same stream.
+    pub fn same(&self, other: &ShareControl) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
-/// A running screen share. Dropping it stops the capture (without waiting for the thread).
-pub struct ScreenShare {
+/// A running stream. Dropping it stops the stream (without waiting for the thread), which closes
+/// its source.
+pub struct VideoStream {
     control: ShareControl,
     info: ShareInfo,
     thread: Option<JoinHandle<()>>,
 }
 
-impl ScreenShare {
-    /// Starts sharing `monitor`; access units arrive on the returned channel (a few frames deep).
-    /// Blocks while the capture and the encoder open (a fraction of a second): call it off the
-    /// UI thread.
-    pub fn start(
-        monitor: &Monitor,
-        settings: ShareSettings,
-    ) -> anyhow::Result<(Self, async_channel::Receiver<EncodedFrame>)> {
-        let (tx, rx) = async_channel::bounded(4);
-        Ok((Self::start_with(monitor, settings, tx)?, rx))
-    }
-
-    /// Starts sharing `monitor` into any output.
-    pub fn start_with(
+impl VideoStream {
+    /// Shares `monitor` into `output`. Blocks while the capture and the encoder open (a fraction
+    /// of a second): call it off the UI thread.
+    pub fn screen(
         monitor: &Monitor,
         settings: ShareSettings,
         output: impl FrameOutput,
     ) -> anyhow::Result<Self> {
+        let settings = settings.clamped();
+        let monitor = monitor.clone();
+        let max = (settings.max_width, settings.max_height);
+        Self::start_with(
+            "screen share",
+            move || Capturer::new(std::slice::from_ref(&monitor), max),
+            settings,
+            output,
+        )
+    }
+
+    /// Starts a stream named `name` (for its thread and the log): `open` makes its picture source
+    /// on the stream's thread, and the encoder opens at the source's size. Returns once both are
+    /// open, or with why one did not.
+    pub fn start_with<P, F>(
+        name: &'static str,
+        open: F,
+        settings: ShareSettings,
+        output: impl FrameOutput,
+    ) -> anyhow::Result<Self>
+    where
+        P: Pictures,
+        F: FnOnce() -> anyhow::Result<P> + Send + 'static,
+    {
         let settings = settings.clamped();
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
@@ -205,14 +245,14 @@ impl ScreenShare {
         });
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let thread = {
-            let (shared, monitor) = (shared.clone(), monitor.clone());
+            let shared = shared.clone();
             std::thread::Builder::new()
-                .name("screen-share".into())
+                .name(name.into())
                 .spawn(move || {
-                    produce(&monitor, settings, output, &shared, started_tx);
+                    produce(name, open, settings, output, &shared, started_tx);
                     shared.running.store(false, Ordering::Relaxed);
                 })
-                .context("screen share thread")?
+                .with_context(|| format!("{name} thread"))?
         };
         let info = match started_rx.recv() {
             Ok(Ok(info)) => info,
@@ -222,7 +262,7 @@ impl ScreenShare {
             }
             Err(_) => {
                 let _ = thread.join();
-                anyhow::bail!("the screen share thread ended while starting");
+                anyhow::bail!("the {name} thread ended while starting");
             }
         };
         Ok(Self {
@@ -232,7 +272,7 @@ impl ScreenShare {
         })
     }
 
-    /// What the share started with.
+    /// What the stream started with.
     pub fn info(&self) -> &ShareInfo {
         &self.info
     }
@@ -249,7 +289,7 @@ impl ScreenShare {
         self.control.set_bitrate(bits);
     }
 
-    /// Stops the share and waits for its thread (at most about one frame).
+    /// Stops the stream and waits for its thread (at most about one frame).
     pub fn stop(mut self) {
         self.control.stop();
         if let Some(thread) = self.thread.take() {
@@ -258,13 +298,13 @@ impl ScreenShare {
     }
 }
 
-impl Drop for ScreenShare {
+impl Drop for VideoStream {
     fn drop(&mut self) {
         self.control.stop();
     }
 }
 
-/// Opens the encoder for a share (`Automatic` falls back to software when no hardware one starts).
+/// Opens the encoder for a stream (`Automatic` falls back to software when no hardware one starts).
 fn open_encoder(
     choice: EncoderChoice,
     size: (u32, u32),
@@ -293,33 +333,31 @@ fn info_of(encoder: &H264Encoder, size: (u32, u32), fps: u32) -> ShareInfo {
     }
 }
 
-/// The share's thread: a picture every frame interval, encoded and handed to the output. When
+/// The stream's thread: a picture every frame interval, encoded and handed to the output. When
 /// the output falls behind, pictures are skipped before encoding.
-fn produce(
-    monitor: &Monitor,
+fn produce<P: Pictures>(
+    name: &str,
+    open: impl FnOnce() -> anyhow::Result<P>,
     settings: ShareSettings,
     mut output: impl FrameOutput,
     shared: &Shared,
     started: std::sync::mpsc::Sender<anyhow::Result<ShareInfo>>,
 ) {
     let fps = settings.fps;
-    let setup = || -> anyhow::Result<(Capturer, H264Encoder)> {
-        let capturer = Capturer::new(
-            std::slice::from_ref(monitor),
-            (settings.max_width, settings.max_height),
-        )?;
-        let encoder = open_encoder(settings.encoder, capturer.size(), fps, settings.bitrate)?;
-        Ok((capturer, encoder))
+    let setup = || -> anyhow::Result<(P, H264Encoder)> {
+        let source = open()?;
+        let encoder = open_encoder(settings.encoder, source.size(), fps, settings.bitrate)?;
+        Ok((source, encoder))
     };
-    let (mut capturer, mut encoder) = match setup() {
+    let (mut source, mut encoder) = match setup() {
         Ok(pair) => pair,
         Err(error) => {
-            log::warn!("screen share setup: {error:#}");
+            log::warn!("{name} setup: {error:#}");
             let _ = started.send(Err(error));
             return;
         }
     };
-    let size = capturer.size();
+    let size = source.size();
     let info = info_of(&encoder, size, fps);
     if let Ok(mut slot) = shared.info.lock() {
         *slot = Some(info.clone());
@@ -327,7 +365,7 @@ fn produce(
     let _ = started.send(Ok(info));
 
     let fail = |error: anyhow::Error| {
-        log::warn!("screen share: {error:#}");
+        log::warn!("{name}: {error:#}");
         if let Ok(mut slot) = shared.error.lock() {
             *slot = Some(format!("{error:#}"));
         }
@@ -369,16 +407,19 @@ fn produce(
         if !output.ready() {
             continue;
         }
-        let picture = capturer.frame();
+        let picture = match source.picture() {
+            Ok(picture) => picture,
+            Err(error) => return fail(error),
+        };
         let force = shared.keyframe.swap(false, Ordering::Relaxed);
         let elapsed = begin.elapsed();
         let units = match encoder.encode(picture, force, (elapsed.as_nanos() / 100) as i64) {
             Ok(units) => units,
             Err(error) if encoder.is_hardware() => {
-                // A driver can fail mid-share (a reset, a game taking the encoder): software
+                // A driver can fail mid-stream (a reset, a game taking the encoder): software
                 // carries on, from a keyframe.
                 log::warn!(
-                    "screen share: {} failed ({error:#}); switching to software",
+                    "{name}: {} failed ({error:#}); switching to software",
                     encoder.name()
                 );
                 match open_encoder(EncoderChoice::Software, size, fps, bitrate) {

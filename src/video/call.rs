@@ -1,4 +1,4 @@
-//! The video ports of a whatsapp-rust call: a screen share as the `VideoSource`, and a
+//! The video ports of a whatsapp-rust call: a screen share or a camera as the `VideoSource`, and a
 //! `VideoSink` that decodes every peer's stream and keeps its latest picture for the UI.
 //!
 //! Wiring, for the call code:
@@ -16,11 +16,12 @@ use anyhow::Context;
 use whatsapp_rust::Jid;
 use whatsapp_rust::voip::{KeyframeUrgency, TimedVideoFrame, VideoFrame, VideoSink, VideoSource};
 
+use crate::video::camera::{Camera, Preview};
 use crate::video::capture::Monitor;
 use crate::video::clock::VIDEO_CLOCK_RATE;
 use crate::video::decoder::H264Decoder;
 use crate::video::share::{
-    Delivery, EncodedFrame, FrameOutput, ScreenShare, ShareControl, ShareInfo, ShareSettings,
+    Delivery, EncodedFrame, FrameOutput, ShareControl, ShareInfo, ShareSettings, VideoStream,
 };
 
 /// Access units waiting for the call's drive loop: a few frames, so a late one is skipped at the
@@ -32,7 +33,7 @@ const SINK_QUEUE: usize = 64;
 /// A peer whose video stopped this long ago gives its decoder back (its last picture stays).
 const IDLE_DECODER: Duration = Duration::from_secs(10);
 
-/// Feeds a share's access units into the call's capture-timestamped input.
+/// Feeds a stream's access units into the call's capture-timestamped input.
 struct TimedOutput(async_channel::Sender<TimedVideoFrame>);
 
 impl FrameOutput for TimedOutput {
@@ -54,40 +55,83 @@ impl FrameOutput for TimedOutput {
     }
 }
 
-/// A screen share as a call's video source. The capture runs while whatsapp-rust holds the
-/// source: replacing or detaching it (or ending the call) stops the share.
-pub struct ScreenShareSource {
-    share: ScreenShare,
+/// Our picture for a call: a screen share or a camera, as the call's video source. It runs while
+/// whatsapp-rust holds the source: replacing or detaching it (or ending the call) stops it, and a
+/// camera is released then.
+pub struct StreamSource {
+    stream: VideoStream,
     frames: async_channel::Receiver<TimedVideoFrame>,
     /// The untimed path is never used (the timed one is), but the trait wants a channel.
     untimed: async_channel::Receiver<Vec<u8>>,
+    /// A camera's own picture, for the self-preview.
+    preview: Option<PeerFrames>,
 }
 
-impl ScreenShareSource {
+impl StreamSource {
     /// Starts sharing `monitor`. Blocks while the capture and encoder open (a fraction of a
     /// second): call it off the UI thread.
-    pub fn start(monitor: &Monitor, settings: ShareSettings) -> anyhow::Result<Self> {
+    pub fn screen(monitor: &Monitor, settings: ShareSettings) -> anyhow::Result<Self> {
         let (tx, frames) = async_channel::bounded(SOURCE_QUEUE);
-        let share = ScreenShare::start_with(monitor, settings, TimedOutput(tx))?;
+        let stream = VideoStream::screen(monitor, settings, TimedOutput(tx))?;
+        Ok(Self::from_stream(stream, frames, None))
+    }
+
+    /// Starts the camera (`device` indexes [`camera::cameras`](crate::video::camera::cameras),
+    /// `None` takes the first). Its picture also goes to [`preview`](Self::preview), and
+    /// `on_preview` runs when a new one is there. Blocks while the camera starts (up to a few
+    /// seconds): call it off the UI thread.
+    pub fn camera(
+        device: Option<usize>,
+        settings: ShareSettings,
+        on_preview: impl Fn() + Send + 'static,
+    ) -> anyhow::Result<Self> {
+        let settings = settings.clamped();
+        let max = (settings.max_width, settings.max_height);
+        let preview = PeerFrames::default();
+        let feed = Preview {
+            frames: preview.clone(),
+            on_frame: Box::new(on_preview),
+        };
+        let (tx, frames) = async_channel::bounded(SOURCE_QUEUE);
+        let stream = VideoStream::start_with(
+            "camera",
+            move || Camera::open(device, max, Some(feed)),
+            settings,
+            TimedOutput(tx),
+        )?;
+        Ok(Self::from_stream(stream, frames, Some(preview)))
+    }
+
+    fn from_stream(
+        stream: VideoStream,
+        frames: async_channel::Receiver<TimedVideoFrame>,
+        preview: Option<PeerFrames>,
+    ) -> Self {
         let (_, untimed) = async_channel::bounded(1);
-        Ok(Self {
-            share,
+        Self {
+            stream,
             frames,
             untimed,
-        })
+            preview,
+        }
     }
 
     /// Keyframe requests, bitrate and status, usable after the source is handed to the call.
     pub fn control(&self) -> ShareControl {
-        self.share.control()
+        self.stream.control()
     }
 
     pub fn info(&self) -> &ShareInfo {
-        self.share.info()
+        self.stream.info()
+    }
+
+    /// The camera's newest picture (under `None`), for the self-preview; `None` for a screen.
+    pub fn preview(&self) -> Option<PeerFrames> {
+        self.preview.clone()
     }
 }
 
-impl VideoSource for ScreenShareSource {
+impl VideoSource for StreamSource {
     fn frames(&self) -> async_channel::Receiver<Vec<u8>> {
         self.untimed.clone()
     }
@@ -97,7 +141,7 @@ impl VideoSource for ScreenShareSource {
     }
 
     fn rtp_timestamp_stride(&self) -> u32 {
-        VIDEO_CLOCK_RATE / self.share.info().fps.max(1)
+        VIDEO_CLOCK_RATE / self.stream.info().fps.max(1)
     }
 }
 
@@ -160,7 +204,8 @@ impl PeerFrames {
         }
     }
 
-    fn publish(&self, peer: PeerKey, width: u32, height: u32, rgba: Vec<u8>, orientation: u8) {
+    /// Makes `rgba` (tightly packed, `width` x `height`) the newest picture of `peer`.
+    pub fn publish(&self, peer: PeerKey, width: u32, height: u32, rgba: Vec<u8>, orientation: u8) {
         let serial = self.serial.fetch_add(1, Ordering::Relaxed) + 1;
         let frame = Arc::new(PeerFrame {
             width,

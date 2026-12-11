@@ -77,6 +77,8 @@ pub mod glyph {
     pub const PHONE: &str = "\u{E717}";
     pub const HANG_UP: &str = "\u{E778}";
     pub const SCREEN: &str = "\u{E7F4}";
+    /// A video camera: video calls and the camera button.
+    pub const VIDEO: &str = "\u{E714}";
     pub const DOWNLOAD: &str = "\u{E896}";
     pub const LOCATION: &str = "\u{E81D}";
     pub const PEOPLE: &str = "\u{E716}";

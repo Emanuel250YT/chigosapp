@@ -64,6 +64,7 @@ mod mf {
 }
 mod pacing;
 pub mod picture;
+mod probe;
 mod sound;
 mod sticker;
 mod video;
@@ -77,6 +78,7 @@ use egui::load::SizedTexture;
 use crate::model::ChatId;
 
 pub use pacing::time_label;
+pub use probe::video_facts;
 pub use video::{Options, Player};
 
 use sticker::Sticker;

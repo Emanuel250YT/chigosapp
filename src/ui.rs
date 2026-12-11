@@ -14,6 +14,7 @@ use crate::model::{Chat, ChatKind, Status, resolve_people};
 use crate::session::{Activity, Command};
 use crate::theme::{self, glyph};
 
+pub mod attach;
 mod call;
 mod chat;
 mod player;

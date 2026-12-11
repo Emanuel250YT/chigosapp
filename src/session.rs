@@ -25,6 +25,7 @@ use crate::convert::{self, Parsed};
 use crate::db::{ChatFlag, ChatMeta, Db, Stored};
 use crate::model::{ChatId, ChatKind, Member, Message, ProfileInfo, Status, bare_jid};
 use crate::paths;
+use crate::share::{Card, Place};
 
 #[derive(Debug)]
 pub enum Command {
@@ -38,6 +39,19 @@ pub enum Command {
         path: PathBuf,
         caption: String,
         /// The message this file answers.
+        quote: Option<String>,
+        /// Sent as a document even when it is a picture or a video, so it arrives untouched.
+        document: bool,
+    },
+    /// One contact card, or several in one message.
+    SendContacts {
+        chat: ChatId,
+        cards: Vec<Card>,
+        quote: Option<String>,
+    },
+    SendLocation {
+        chat: ChatId,
+        place: Place,
         quote: Option<String>,
     },
     React {
@@ -897,8 +911,23 @@ impl Ingest {
                 path,
                 caption,
                 quote,
+                document,
             } => {
-                let mut message = self.upload(client, &path, caption).await?;
+                let mut message = self.upload(client, &path, caption, document).await?;
+                if let Some(quote) = quote {
+                    message = self.quoting(&chat, &quote, message)?;
+                }
+                self.send(client, &chat, message).await
+            }
+            Command::SendContacts { chat, cards, quote } => {
+                let mut message = crate::share::contacts_message(&cards);
+                if let Some(quote) = quote {
+                    message = self.quoting(&chat, &quote, message)?;
+                }
+                self.send(client, &chat, message).await
+            }
+            Command::SendLocation { chat, place, quote } => {
+                let mut message = crate::share::location_message(&place);
                 if let Some(quote) = quote {
                     message = self.quoting(&chat, &quote, message)?;
                 }
@@ -1090,7 +1119,15 @@ impl Ingest {
         Ok(())
     }
 
-    async fn upload(&self, client: &Client, path: &Path, caption: String) -> Result<wa::Message> {
+    /// Uploads a file as the message WhatsApp shows best: photos as photos, MP4 videos phones can
+    /// play as videos, anything else (everything, when `document`) as a document.
+    async fn upload(
+        &self,
+        client: &Client,
+        path: &Path,
+        caption: String,
+        document: bool,
+    ) -> Result<wa::Message> {
         let data = tokio::fs::read(path)
             .await
             .with_context(|| format!("read {}", path.display()))?;
@@ -1104,7 +1141,7 @@ impl Ingest {
             .unwrap_or_default();
         let caption = Some(caption).filter(|c| !c.trim().is_empty());
         let mime = mime_of(&extension);
-        if matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+        if !document && matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") {
             let thumbnail = thumbnail(&data);
             // WhatsApp shows photos as JPEG; convert PNG/WebP so every phone can open them.
             let data = if extension == "jpg" || extension == "jpeg" {
@@ -1122,15 +1159,42 @@ impl Ingest {
             options.jpeg_thumbnail = thumbnail;
             return Ok(media::image_message(upload, options));
         }
-        if extension == "mp4" {
-            let upload = client
-                .upload(data, MediaType::Video, Default::default())
-                .await
-                .context("upload")?;
-            let mut options = VideoOptions::default();
-            options.caption = caption;
-            options.mimetype = Some("video/mp4".to_owned());
-            return Ok(media::video_message(upload, options));
+        if !document && VIDEOS.contains(&extension.as_str()) {
+            // Length, size and a thumbnail, read with Media Foundation off the async threads.
+            let facts = if matches!(extension.as_str(), "mp4" | "m4v") {
+                let probed = path.to_owned();
+                tokio::task::spawn_blocking(move || crate::playback::video_facts(&probed))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|facts| facts)
+            } else {
+                Err(anyhow::anyhow!("not an MP4 file"))
+            };
+            match facts {
+                Ok(facts) => {
+                    let upload = client
+                        .upload(data, MediaType::Video, Default::default())
+                        .await
+                        .context("upload")?;
+                    let mut options = VideoOptions::default();
+                    options.caption = caption;
+                    options.mimetype = Some("video/mp4".to_owned());
+                    options.jpeg_thumbnail = Some(facts.thumbnail);
+                    options.duration_seconds = Some(facts.seconds);
+                    let mut message = media::video_message(upload, options);
+                    if let Some(video) = message.video_message.as_option_mut() {
+                        video.width = Some(facts.width);
+                        video.height = Some(facts.height);
+                    }
+                    return Ok(message);
+                }
+                Err(why) => {
+                    paths::debug_log(&format!("video sent as a document: {why:#}"));
+                    self.out.send(Event::Notice(format!(
+                        "{name} goes as a document: WhatsApp plays only MP4 videos in H.264"
+                    )));
+                }
+            }
         }
         let upload = client
             .upload(data, MediaType::Document, Default::default())
@@ -1461,6 +1525,9 @@ fn normalize_mute(value: i64) -> i64 {
     }
 }
 
+/// Video kinds: MP4s that phones can play go as videos, the rest as documents (with a notice).
+pub const VIDEOS: &[&str] = &["mp4", "m4v", "mov", "3gp", "mkv", "webm", "avi", "wmv"];
+
 fn mime_of(extension: &str) -> &'static str {
     match extension {
         "pdf" => "application/pdf",
@@ -1474,7 +1541,13 @@ fn mime_of(extension: &str) -> &'static str {
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "mp3" => "audio/mpeg",
         "ogg" => "audio/ogg",
-        "mp4" => "video/mp4",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "3gp" => "video/3gpp",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "wmv" => "video/x-ms-wmv",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",

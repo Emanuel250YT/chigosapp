@@ -134,6 +134,8 @@ pub struct App {
     pub announcement_groups: HashMap<String, String>,
     /// Communities opened like folders in the chat list.
     pub expanded: HashSet<String>,
+    /// The paperclip's menu and its contact and location dialogs.
+    pub attach_menu: crate::ui::attach::AttachMenu,
 }
 
 /// The interface can shrink to half and grow to double.
@@ -300,6 +302,7 @@ impl App {
             communities: HashMap::new(),
             announcement_groups: HashMap::new(),
             expanded: HashSet::new(),
+            attach_menu: Default::default(),
         };
         app.reload();
         app.me = app.db.my_jid();
@@ -1082,11 +1085,13 @@ impl App {
         // The text becomes the first file's caption, and the reply quotes that file.
         for (index, path) in files.into_iter().enumerate() {
             let first = index == 0;
+            let document = self.attach_menu.documents.remove(&path);
             self.send(Command::SendFile {
                 chat: chat.clone(),
                 path,
                 caption: if first { text.clone() } else { String::new() },
                 quote: if first { quote.clone() } else { None },
+                document,
             });
         }
     }

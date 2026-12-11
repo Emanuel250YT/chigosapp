@@ -19,6 +19,7 @@ use crate::ui::{avatar, fill, icon_button, paint_text, ticks};
 const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 
 pub fn view(app: &mut App, ui: &mut Ui) {
+    crate::ui::attach::show(app, &ui.ctx().clone());
     let Some(chat_id) = app.open.clone() else {
         empty_state(ui);
         return;
@@ -1331,13 +1332,7 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
     let has_files = app.pending.contains_key(chat_id);
     let mut changed = false;
     ui.horizontal(|ui| {
-        if icon_button(ui, glyph::ATTACH, "Send files", 38.0).clicked()
-            && let Some(files) = rfd::FileDialog::new().set_title("Send files").pick_files()
-        {
-            app.drafts
-                .insert(chat_id.to_owned(), std::mem::take(&mut draft));
-            app.attach(files);
-        }
+        crate::ui::attach::button(app, ui);
         let send_room = 46.0;
         Frame::new()
             .fill(theme::INPUT)
@@ -1459,7 +1454,9 @@ fn attachment_tile(app: &mut App, ui: &mut Ui, path: &std::path::Path) -> egui::
         .unwrap_or_default();
     let small = std::fs::metadata(path).is_ok_and(|m| m.len() <= PREVIEW_MAX_BYTES);
     let mut drawn = false;
-    if PICTURES.contains(&extension.as_str()) && small {
+    // Pictures picked as documents show as files: that is how they go.
+    let document = app.attach_menu.documents.contains(path);
+    if PICTURES.contains(&extension.as_str()) && small && !document {
         let uri = crate::paths::file_uri(path);
         app.loaded_uris.insert(uri.clone());
         let image = egui::Image::from_uri(uri)

@@ -85,6 +85,10 @@ pub mod glyph {
     pub const VIDEO: &str = "\u{E714}";
     pub const DOWNLOAD: &str = "\u{E896}";
     pub const LOCATION: &str = "\u{E81D}";
+    /// The paperclip's menu: photos and videos, a contact card, a map pin.
+    pub const PHOTOS: &str = "\u{E8B9}";
+    pub const CONTACT: &str = "\u{E8D4}";
+    pub const MAP_PIN: &str = "\u{ECAF}";
     pub const PEOPLE: &str = "\u{E716}";
     pub const PERSON: &str = "\u{E77B}";
     pub const SIGN_OUT: &str = "\u{F3B1}";

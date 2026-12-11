@@ -14,6 +14,7 @@ mod paths;
 mod session;
 mod theme;
 mod ui;
+mod video;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;

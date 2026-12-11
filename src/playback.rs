@@ -78,7 +78,7 @@ use egui::load::SizedTexture;
 use crate::model::ChatId;
 
 pub use pacing::time_label;
-pub use probe::video_facts;
+pub use probe::{poster, video_facts};
 pub use video::{Options, Player};
 
 use sticker::Sticker;

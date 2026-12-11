@@ -89,6 +89,21 @@ pub struct App {
     pub messages: Vec<Message>,
     /// Older messages may exist before `messages[0]`.
     pub has_older: bool,
+    /// Newer messages exist after the last loaded one: the chat jumped back to an older
+    /// message (from its search) and shows the part around it.
+    pub has_newer: bool,
+    /// A message to bring into view: its id and how many more frames to keep it there while
+    /// the layout settles.
+    pub scroll_to_message: Option<(String, u8)>,
+    /// A message flashing after a jump to it: chat, id, since when.
+    pub flash: Option<(ChatId, String, Instant)>,
+    /// The open chat's "Search messages" panel.
+    pub message_search: Option<crate::search::MessageSearch>,
+    /// A second connection to the store for threads (searches, the info panel's lists), so the
+    /// window's own reads never wait behind them; the window's own in memory.
+    side_db: Option<Arc<Db>>,
+    /// Small pictures made from downloaded files (a video's frame, a PDF's first page).
+    pub thumbs: crate::thumbs::Thumbs,
     pub drafts: HashMap<ChatId, String>,
     /// Files waiting above the composer, per chat.
     pub pending: HashMap<ChatId, Vec<PathBuf>>,
@@ -273,6 +288,12 @@ impl App {
             open: None,
             messages: Vec::new(),
             has_older: false,
+            has_newer: false,
+            scroll_to_message: None,
+            flash: None,
+            message_search: None,
+            side_db: None,
+            thumbs: Default::default(),
             drafts: HashMap::new(),
             pending: HashMap::new(),
             reply_to: None,
@@ -319,7 +340,25 @@ impl App {
         if !app.chats.is_empty() {
             app.auth = Auth::LoggedIn;
         }
+        fill_in_search(app.db.clone());
         app
+    }
+
+    /// The store for work on other threads: a connection of its own when the store is a file.
+    pub fn side_db(&mut self) -> Arc<Db> {
+        if let Some(db) = &self.side_db {
+            return db.clone();
+        }
+        let db = match self.db.another() {
+            Ok(Some(db)) => Arc::new(db),
+            Ok(None) => self.db.clone(),
+            Err(error) => {
+                paths::debug_log(&format!("store: no second connection: {error:#}"));
+                self.db.clone()
+            }
+        };
+        self.side_db = Some(db.clone());
+        db
     }
 
     pub fn send(&self, command: Command) {
@@ -442,6 +481,10 @@ impl App {
                 self.voice = None;
                 self.call = None;
                 self.profile = None;
+                self.message_search = None;
+                self.has_newer = false;
+                // The pictures made from downloads went with the media folder.
+                self.thumbs = Default::default();
                 self.my_profile = None;
                 self.photo = None;
                 self.communities.clear();
@@ -454,7 +497,7 @@ impl App {
                     self.syncing = progress.filter(|p| *p < 100);
                 }
                 self.reload_soon();
-                if self.open.is_some() && self.messages.len() < PAGE {
+                if self.open.is_some() && self.messages.len() < PAGE && !self.has_newer {
                     // History arrived for the open chat: show it.
                     self.reload_open_chat();
                 }
@@ -566,6 +609,13 @@ impl App {
         if open {
             if let Some(slot) = self.messages.iter_mut().find(|m| m.id == message.id) {
                 *slot = message;
+            } else if self.has_newer {
+                // The chat shows an older part: new messages wait below, except our own, which
+                // brings the newest part back.
+                if message.from_me {
+                    self.reload_open_chat();
+                    self.scroll_to_bottom = 3;
+                }
             } else {
                 let from_me = message.from_me;
                 let (id, sender) = (message.id.clone(), message.sender.clone());
@@ -808,9 +858,14 @@ impl App {
         self.viewer = None;
         self.reload_open_chat();
         self.scroll_to_bottom = 3;
+        self.scroll_to_message = None;
+        self.flash = None;
         self.focus_composer = true;
         if self.profile.as_ref().is_some_and(|p| p.chat != chat) {
             self.profile = None;
+        }
+        if self.message_search.as_ref().is_some_and(|s| s.chat != chat) {
+            self.message_search = None;
         }
         self.subscribe_open_chat();
         self.mark_open_chat_read();
@@ -836,9 +891,62 @@ impl App {
         match self.db.messages(&chat, None, PAGE) {
             Ok(messages) => {
                 self.has_older = messages.len() == PAGE;
+                self.has_newer = false;
                 self.messages = messages;
             }
             Err(error) => paths::debug_log(&format!("messages: {error:#}")),
+        }
+    }
+
+    /// Shows a message of the open chat (a search result): loads the part of the chat around
+    /// it when it is not loaded, scrolls it into view and flashes it.
+    pub fn jump_to(&mut self, id: &str) {
+        let Some(chat) = self.open.clone() else {
+            return;
+        };
+        if !self.messages.iter().any(|m| m.id == id) {
+            match self.db.messages_around(&chat, id, PAGE / 2) {
+                Ok(Some((messages, older, newer))) => {
+                    self.messages = messages;
+                    self.has_older = older;
+                    self.has_newer = newer;
+                }
+                Ok(None) => return,
+                Err(error) => {
+                    paths::debug_log(&format!("messages: {error:#}"));
+                    return;
+                }
+            }
+        }
+        self.scroll_to_bottom = 0;
+        self.scroll_to_message = Some((id.to_owned(), 6));
+        self.flash = Some((chat, id.to_owned(), Instant::now()));
+    }
+
+    /// Loads the page after the newest loaded message, when the chat shows an older part.
+    pub fn load_newer(&mut self) -> usize {
+        let (Some(chat), Some(newest)) = (self.open.clone(), self.messages.last().map(|m| m.ts))
+        else {
+            return 0;
+        };
+        match self.db.messages_from(&chat, newest, PAGE) {
+            Ok(newer) => {
+                let fetched = newer.len();
+                let fresh: Vec<Message> = newer
+                    .into_iter()
+                    .filter(|m| !self.messages.iter().any(|loaded| loaded.id == m.id))
+                    .collect();
+                // A full page of nothing new would ask again forever.
+                self.has_newer = fetched == PAGE && !fresh.is_empty();
+                let count = fresh.len();
+                self.messages.extend(fresh);
+                count
+            }
+            Err(error) => {
+                paths::debug_log(&format!("messages: {error:#}"));
+                self.has_newer = false;
+                0
+            }
         }
     }
 
@@ -1100,6 +1208,10 @@ impl App {
         }
         let quote = self.reply_to.take().map(|m| m.id);
         self.last_typing_sent = None;
+        if self.has_newer {
+            // Back to the newest part, where this message goes.
+            self.reload_open_chat();
+        }
         self.scroll_to_bottom = 3;
         if files.is_empty() {
             self.send(Command::SendText { chat, text, quote });
@@ -1202,6 +1314,43 @@ pub fn plays_inside(body: &Body) -> bool {
             | Body::Audio { .. }
             | Body::Document { .. }
     )
+}
+
+/// Fills in, on a thread and a connection of its own, the search text of messages an older
+/// version stored without it. A quick count first: once done, later launches skip the walk.
+fn fill_in_search(db: Arc<Db>) {
+    let spawned = std::thread::Builder::new()
+        .name("search-index".into())
+        .spawn(move || {
+            let side = match db.another() {
+                Ok(Some(side)) => side,
+                Ok(None) => return,
+                Err(error) => {
+                    paths::debug_log(&format!("search: no connection: {error:#}"));
+                    return;
+                }
+            };
+            drop(db);
+            match side.search_is_complete() {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(error) => {
+                    paths::debug_log(&format!("search: {error:#}"));
+                    return;
+                }
+            }
+            let started = Instant::now();
+            match side.index_search(None) {
+                Ok(count) => paths::debug_log(&format!(
+                    "search: filled in {count} messages in {:?}",
+                    started.elapsed()
+                )),
+                Err(error) => paths::debug_log(&format!("search: filling in failed: {error:#}")),
+            }
+        });
+    if let Err(error) = spawned {
+        paths::debug_log(&format!("search: no thread: {error}"));
+    }
 }
 
 pub fn avatar_uri(jid: &str) -> String {

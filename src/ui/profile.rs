@@ -1,17 +1,20 @@
 //! The contact and group info panel beside the open chat: picture, full number, About or
-//! description, members, and the chat's media, docs and links.
+//! description, members, and the chat's media, docs and links, each list with a search field,
+//! under month headers and loading more as it scrolls.
 
 use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Sense, Stroke, Ui,
     UiBuilder, pos2, vec2,
 };
 
-use crate::app::App;
-use crate::model::{Body, Chat, ChatKind, Message, clock, phone_label};
-use crate::profile::{ProfileTab, ProfileView};
+use crate::app::{App, Media};
+use crate::model::{Body, Chat, ChatKind, Message, clock, link_domain, phone_label};
+use crate::profile::{ProfileTab, ProfileView, SharedList, month_label, month_of};
 use crate::theme::{self, glyph};
+use crate::thumbs::{Kind, Thumb};
 use crate::ui::chat::{last_seen, picture_size, size_label};
-use crate::ui::{avatar, icon_button, paint_text};
+use crate::ui::docview::type_color;
+use crate::ui::{avatar, icon_button, paint_text, search_field};
 
 const PICTURE: f32 = 200.0;
 const SIDE: f32 = 24.0;
@@ -29,10 +32,12 @@ enum Action {
     OpenChat(String),
     /// The profile photo, full size.
     Photo(String, std::sync::Arc<[u8]>),
+    /// The end of a list came into view: its next page.
+    More(ProfileTab),
 }
 
 pub fn panel(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
-    let Some(view) = app.profile.take() else {
+    let Some(mut view) = app.profile.take() else {
         return;
     };
     let mut actions = Vec::new();
@@ -47,20 +52,33 @@ pub fn panel(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
             .show(ui, |ui| overview(app, ui, chat, title, &view, &mut actions));
     } else {
         tabs(ui, &view, &mut actions);
-        egui::ScrollArea::vertical()
-            .id_salt(("profile-shared", view.tab as u8))
-            .auto_shrink([false, false])
-            .show(ui, |ui| match view.tab {
-                ProfileTab::Media => media_grid(app, ui, &view, &mut actions),
-                ProfileTab::Docs => docs(ui, &view, &mut actions),
-                _ => links(app, ui, &view),
-            });
+        let tab = view.tab;
+        if let Some((slot, _)) = tab.list() {
+            filter_field(ui, tab, &mut view.lists[slot]);
+            let list = &view.lists[slot];
+            let sorting = view.sorting;
+            egui::ScrollArea::vertical()
+                .id_salt(("profile-shared", tab as u8))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if !empty_or_loading(ui, list, sorting, tab) {
+                        return;
+                    }
+                    match tab {
+                        ProfileTab::Media => media_grid(app, ui, list, &mut actions),
+                        ProfileTab::Docs => docs(app, ui, list, &mut actions),
+                        _ => links(app, ui, list),
+                    }
+                    list_end(ui, list, tab, &mut actions);
+                });
+        }
     }
     app.profile = Some(view);
     let ctx = ui.ctx().clone();
     for action in actions {
         match action {
             Action::Close => app.profile = None,
+            Action::More(tab) => app.more_shared(tab),
             Action::Tab(tab) => {
                 if let Some(view) = app.profile.as_mut() {
                     view.tab = tab;
@@ -325,8 +343,8 @@ fn shared_preview(app: &mut App, ui: &mut Ui, view: &ProfileView, actions: &mut 
         // Older messages still being sorted can add to the count.
         let count = match (view.loaded, view.sorting) {
             (false, _) => "…".to_owned(),
-            (true, true) => format!("{}…", view.shared_count),
-            (true, false) => view.shared_count.to_string(),
+            (true, true) => format!("{}…", view.count),
+            (true, false) => view.count.to_string(),
         };
         let chevron = ui.painter().text(
             pos2(row.right(), row.center().y),
@@ -353,13 +371,13 @@ fn shared_preview(app: &mut App, ui: &mut Ui, view: &ProfileView, actions: &mut 
             faint(ui, "Loading…");
             return;
         }
-        if view.media.is_empty() {
+        if view.strip.is_empty() {
             return;
         }
         ui.add_space(10.0);
         let side = ((width - GAP * 3.0) / 4.0).floor();
         let (strip, _) = ui.allocate_exact_size(vec2(width, side), Sense::hover());
-        for (i, message) in view.media.iter().take(4).enumerate() {
+        for (i, message) in view.strip.iter().take(4).enumerate() {
             let cell = Rect::from_min_size(
                 pos2(strip.left() + i as f32 * (side + GAP), strip.top()),
                 vec2(side, side),
@@ -478,35 +496,95 @@ fn tabs(ui: &mut Ui, view: &ProfileView, actions: &mut Vec<Action>) {
     ui.add_space(10.0);
 }
 
-fn media_grid(app: &mut App, ui: &mut Ui, view: &ProfileView, actions: &mut Vec<Action>) {
-    if !empty_or_loading(ui, view, view.media.is_empty(), "No media yet") {
-        return;
-    }
-    let width = ui.available_width() - 2.0 * (SIDE - 12.0);
-    let side = ((width - GAP * (COLUMNS as f32 - 1.0)) / COLUMNS as f32).floor();
-    for row in view.media.chunks(COLUMNS) {
-        let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
-        if ui.is_rect_visible(strip) {
-            for (i, message) in row.iter().enumerate() {
-                let cell = Rect::from_min_size(
-                    pos2(
-                        strip.left() + (SIDE - 12.0) + i as f32 * (side + GAP),
-                        strip.top(),
-                    ),
-                    vec2(side, side),
-                );
-                if thumbnail(app, ui, message, cell) {
-                    actions.push(Action::View(message.clone()));
-                }
-            }
+/// The tab's search field, under the tabs: what is typed narrows the list (on the store, not
+/// only what is loaded) once typing settles.
+fn filter_field(ui: &mut Ui, tab: ProfileTab, list: &mut SharedList) {
+    let hint = match tab {
+        ProfileTab::Media => "Search by caption or sender",
+        ProfileTab::Docs => "Search by file name or caption",
+        _ => "Search by address, title or text",
+    };
+    ui.horizontal(|ui| {
+        ui.add_space(SIDE - 8.0);
+        let width = ui.available_width() - (SIDE - 8.0);
+        let id = egui::Id::unique(("profile-filter", tab as u8));
+        let response = search_field(ui, &mut list.typed, id, hint, width);
+        if response.changed() {
+            list.edited();
         }
-        ui.add_space(GAP);
-    }
-    more_in_chat(ui, view.media.len(), view.shared_count);
+        if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            list.typed.clear();
+            list.edited();
+        }
+    });
+    ui.add_space(8.0);
 }
 
-/// One square picture, cropped from the middle like the phone's grid. Returns whether it was
-/// clicked.
+/// Items under a header per month ("This month", "November", "December 2025"): the index of
+/// each month's first item and its header.
+fn months(items: &[Message]) -> Vec<(usize, String)> {
+    let today = chrono::Local::now().date_naive();
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut last = None;
+    for (index, message) in items.iter().enumerate() {
+        let month = month_of(message.ts);
+        if month != last {
+            last = month;
+            out.push((index, month_label(message.ts, today)));
+        }
+    }
+    out
+}
+
+fn month_header(ui: &mut Ui, label: &str) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().text(
+            pos2(rect.left() + SIDE, rect.center().y + 3.0),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(13.0),
+            theme::MUTED,
+        );
+    }
+}
+
+fn media_grid(app: &mut App, ui: &mut Ui, list: &SharedList, actions: &mut Vec<Action>) {
+    let width = ui.available_width() - 2.0 * (SIDE - 12.0);
+    let side = ((width - GAP * (COLUMNS as f32 - 1.0)) / COLUMNS as f32).floor();
+    let months = months(&list.items);
+    for (n, (start, label)) in months.iter().enumerate() {
+        let end = months
+            .get(n + 1)
+            .map_or(list.items.len(), |(next, _)| *next);
+        month_header(ui, label);
+        for row in list.items[*start..end].chunks(COLUMNS) {
+            let (strip, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
+            if ui.is_rect_visible(strip) {
+                for (i, message) in row.iter().enumerate() {
+                    let cell = Rect::from_min_size(
+                        pos2(
+                            strip.left() + (SIDE - 12.0) + i as f32 * (side + GAP),
+                            strip.top(),
+                        ),
+                        vec2(side, side),
+                    );
+                    if thumbnail(app, ui, message, cell) {
+                        actions.push(Action::View(message.clone()));
+                    }
+                }
+            }
+            ui.add_space(GAP);
+        }
+    }
+}
+
+/// One square picture, cropped from the middle like the phone's grid: the message's own
+/// thumbnail, else the downloaded file (its still preview, or a frame of a video), else the
+/// download on its way. Photos and GIFs download by themselves once in view. Returns whether
+/// it was clicked.
 fn thumbnail(app: &mut App, ui: &mut Ui, message: &Message, cell: Rect) -> bool {
     let response = ui.interact(
         cell,
@@ -522,6 +600,11 @@ fn thumbnail(app: &mut App, ui: &mut Ui, message: &Message, cell: Rect) -> bool 
         Body::Image { thumb, .. } | Body::Video { thumb, .. } => thumb.clone(),
         _ => None,
     };
+    let video = matches!(message.body, Body::Video { .. });
+    let gif = matches!(message.body, Body::Video { gif: true, .. });
+    let mut waiting = false;
+    let mut failed = false;
+    let mut state_broken = false;
     if let Some(bytes) = thumb {
         let uri = format!("bytes://thumb/{}/{}.jpg", message.chat, message.id);
         app.loaded_uris.insert(uri.clone());
@@ -534,6 +617,78 @@ fn thumbnail(app: &mut App, ui: &mut Ui, message: &Message, cell: Rect) -> bool 
             .corner_radius(radius)
             .show_loading_spinner(false)
             .paint_at(ui, cell);
+    } else {
+        let key = (message.chat.clone(), message.id.clone());
+        let mut state = app.media.get(&key).cloned();
+        if state.is_none()
+            && video
+            && let Some(path) = app.thumbs.stored_file(app.demo, message)
+        {
+            state = Some(Media::Ready(path));
+        }
+        // Photos and GIFs download by themselves, like the chat's.
+        let auto = matches!(message.body, Body::Image { .. }) || gif;
+        if auto && state.is_none() && !app.demo {
+            app.download(message);
+            state = Some(Media::Downloading);
+        }
+        match &state {
+            Some(Media::Ready(path)) if video => {
+                match app.thumbs.get(ui.ctx(), path, Kind::Poster) {
+                    Thumb::Ready(poster) => {
+                        waiting = paint_file(app, ui, &poster, cell, radius, Crop::Middle)
+                            == Painted::Loading;
+                    }
+                    Thumb::Making => waiting = true,
+                    Thumb::Failed => {}
+                }
+            }
+            Some(Media::Ready(path)) => {
+                let preview = crate::session::preview_path(path);
+                let shown = if preview.is_file() {
+                    preview
+                } else {
+                    path.clone()
+                };
+                match paint_file(app, ui, &shown, cell, radius, Crop::Middle) {
+                    Painted::Yes => {}
+                    Painted::Loading => waiting = true,
+                    // Not a picture after all: the stand-in below.
+                    Painted::Broken => state_broken = true,
+                }
+            }
+            Some(Media::Downloading) => waiting = true,
+            Some(Media::Failed(_)) => failed = true,
+            None => {}
+        }
+        let painted = matches!(state, Some(Media::Ready(_))) && !video && !state_broken;
+        if !waiting && !failed && !video && !painted {
+            ui.painter().text(
+                cell.center(),
+                Align2::CENTER_CENTER,
+                glyph::PHOTOS,
+                theme::icon(20.0),
+                theme::FAINT,
+            );
+        }
+    }
+    if waiting {
+        ui.painter()
+            .circle_filled(cell.center(), 18.0, Color32::from_black_alpha(140));
+        let spinner = Rect::from_center_size(cell.center(), vec2(20.0, 20.0));
+        egui::Spinner::new()
+            .color(Color32::WHITE)
+            .paint_at(ui, spinner);
+    } else if failed {
+        ui.painter()
+            .circle_filled(cell.center(), 16.0, Color32::from_black_alpha(140));
+        ui.painter().text(
+            cell.center(),
+            Align2::CENTER_CENTER,
+            glyph::DOWNLOAD,
+            theme::icon(14.0),
+            Color32::WHITE,
+        );
     }
     if let Body::Video { seconds, gif, .. } = &message.body {
         let label = if *gif {
@@ -561,8 +716,56 @@ fn thumbnail(app: &mut App, ui: &mut Ui, message: &Message, cell: Rect) -> bool 
     response.clicked()
 }
 
+/// Which square of a picture a tile shows.
+#[derive(Clone, Copy)]
+enum Crop {
+    /// The middle, like the phone's media grid.
+    Middle,
+    /// The top, where a page's title is.
+    Top,
+}
+
+/// What came of painting a picture file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Painted {
+    Yes,
+    Loading,
+    /// Not a picture egui can read: the caller draws its stand-in.
+    Broken,
+}
+
+/// Paints a picture file into `cell`, cropped to its shape.
+fn paint_file(
+    app: &mut App,
+    ui: &Ui,
+    path: &std::path::Path,
+    cell: Rect,
+    radius: CornerRadius,
+    crop: Crop,
+) -> Painted {
+    let uri = crate::paths::file_uri(path);
+    app.loaded_uris.insert(uri.clone());
+    let image = egui::Image::from_uri(uri);
+    match image.load_for_size(ui.ctx(), cell.size()) {
+        Ok(egui::load::TexturePoll::Ready { texture }) => {
+            let [w, h] = [texture.size.x as u32, texture.size.y as u32];
+            let uv = match crop {
+                Crop::Middle => square_crop(w, h),
+                Crop::Top => top_crop(w, h, cell.size()),
+            };
+            egui::Image::from_texture(texture)
+                .uv(uv)
+                .corner_radius(radius)
+                .paint_at(ui, cell);
+            Painted::Yes
+        }
+        Ok(egui::load::TexturePoll::Pending { .. }) => Painted::Loading,
+        Err(_) => Painted::Broken,
+    }
+}
+
 /// The texture coordinates of the middle square of a `w` x `h` picture.
-fn square_crop(w: u32, h: u32) -> Rect {
+pub(super) fn square_crop(w: u32, h: u32) -> Rect {
     if w == 0 || h == 0 {
         return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     }
@@ -578,12 +781,125 @@ fn square_crop(w: u32, h: u32) -> Rect {
     }
 }
 
-fn docs(ui: &mut Ui, view: &ProfileView, actions: &mut Vec<Action>) {
-    if !empty_or_loading(ui, view, view.docs.is_empty(), "No documents yet") {
+/// The texture coordinates of the top part of a `w` x `h` picture shaped like `cell`: a page
+/// shows its title, not its middle.
+fn top_crop(w: u32, h: u32, cell: egui::Vec2) -> Rect {
+    if w == 0 || h == 0 || cell.x <= 0.0 || cell.y <= 0.0 {
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    }
+    let picture = w as f32 / h as f32;
+    let wanted = cell.x / cell.y;
+    if picture > wanted {
+        // Wider than the cell: keep the middle columns.
+        let part = wanted / picture;
+        let left = (1.0 - part) / 2.0;
+        Rect::from_min_max(pos2(left, 0.0), pos2(left + part, 1.0))
+    } else {
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, picture / wanted))
+    }
+}
+
+/// The lower-case extension of a file name, or "".
+fn extension_of(name: &str) -> String {
+    std::path::Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// "3 pages · PDF · 1.2 MB · 04/12/2026": what the docs list says under a file's name.
+fn doc_details(name: &str, size: u64, pages: u32, ts: i64) -> String {
+    let extension = extension_of(name).to_ascii_uppercase();
+    let pages = match pages {
+        0 => String::new(),
+        1 => "1 page".to_owned(),
+        n => format!("{n} pages"),
+    };
+    [
+        pages,
+        if extension.is_empty() {
+            "File".to_owned()
+        } else {
+            extension
+        },
+        size_label(size),
+        list_date(ts),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+/// A document's tile: the first page the sender's phone drew, else the first page of the
+/// downloaded PDF, else a badge in the file type's color with its extension.
+fn doc_tile(app: &mut App, ui: &Ui, message: &Message, tile: Rect) {
+    let Body::Document { name, thumb, .. } = &message.body else {
+        return;
+    };
+    let radius = CornerRadius::same(6);
+    if let Some(bytes) = thumb {
+        let uri = format!("bytes://doc-thumb/{}/{}.jpg", message.chat, message.id);
+        app.loaded_uris.insert(uri.clone());
+        let uv = picture_size(bytes).map_or(
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            |(w, h)| top_crop(w, h, tile.size()),
+        );
+        ui.painter().rect_filled(tile, radius, Color32::WHITE);
+        egui::Image::from_bytes(uri, egui::load::Bytes::Shared(bytes.clone()))
+            .uv(uv)
+            .corner_radius(radius)
+            .show_loading_spinner(false)
+            .paint_at(ui, tile);
         return;
     }
-    for message in &view.docs {
-        let Body::Document { name, size, .. } = &message.body else {
+    let extension = extension_of(name);
+    if extension == "pdf" {
+        let key = (message.chat.clone(), message.id.clone());
+        let path = match app.media.get(&key) {
+            Some(Media::Ready(path)) => Some(path.clone()),
+            _ => app.thumbs.stored_file(app.demo, message),
+        };
+        if let Some(path) = path
+            && let Thumb::Ready(page) = app.thumbs.get(ui.ctx(), &path, Kind::FirstPage)
+        {
+            ui.painter().rect_filled(tile, radius, Color32::WHITE);
+            if paint_file(app, ui, &page, tile, radius, Crop::Top) == Painted::Yes {
+                return;
+            }
+        }
+    }
+    let color = type_color(&extension);
+    ui.painter().rect_filled(tile, radius, color);
+    let label: String = if extension.is_empty() {
+        "FILE".to_owned()
+    } else {
+        extension.to_ascii_uppercase().chars().take(4).collect()
+    };
+    let size = if label.chars().count() > 3 {
+        10.5
+    } else {
+        12.0
+    };
+    ui.painter().text(
+        tile.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::bold(size),
+        Color32::WHITE,
+    );
+}
+
+fn docs(app: &mut App, ui: &mut Ui, list: &SharedList, actions: &mut Vec<Action>) {
+    let months = months(&list.items);
+    for (index, message) in list.items.iter().enumerate() {
+        if let Some((_, label)) = months.iter().find(|(start, _)| *start == index) {
+            month_header(ui, label);
+        }
+        let Body::Document {
+            name, size, pages, ..
+        } = &message.body
+        else {
             continue;
         };
         let width = ui.available_width();
@@ -595,19 +911,12 @@ fn docs(ui: &mut Ui, view: &ProfileView, actions: &mut Vec<Action>) {
             ui.painter().rect_filled(rect, 0.0, theme::HOVER);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let icon = Rect::from_center_size(
+        let tile = Rect::from_center_size(
             pos2(rect.left() + SIDE + 20.0, rect.center().y),
-            vec2(40.0, 40.0),
+            vec2(40.0, 44.0),
         );
-        ui.painter().rect_filled(icon, 8.0, theme::INPUT);
-        ui.painter().text(
-            icon.center(),
-            Align2::CENTER_CENTER,
-            glyph::DOCUMENT,
-            theme::icon(18.0),
-            theme::MUTED,
-        );
-        let left = icon.right() + 14.0;
+        doc_tile(app, ui, message, tile);
+        let left = tile.right() + 14.0;
         let right = rect.right() - SIDE;
         paint_text(
             ui,
@@ -617,15 +926,10 @@ fn docs(ui: &mut Ui, view: &ProfileView, actions: &mut Vec<Action>) {
             theme::BRIGHT,
             right - left,
         );
-        let details = [size_label(*size), list_date(message.ts)]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
         paint_text(
             ui,
             pos2(left, rect.center().y + 11.0),
-            &details,
+            &doc_details(name, *size, *pages, message.ts),
             FontId::proportional(12.5),
             theme::MUTED,
             right - left,
@@ -639,22 +943,79 @@ fn docs(ui: &mut Ui, view: &ProfileView, actions: &mut Vec<Action>) {
             actions.push(Action::OpenDoc(message.clone()));
         }
     }
-    more_in_chat(ui, view.docs.len(), view.shared_count);
 }
 
-fn links(app: &App, ui: &mut Ui, view: &ProfileView) {
-    if !empty_or_loading(ui, view, view.links.is_empty(), "No links yet") {
+/// A link's tile: the preview picture the sender's phone made, else the domain's first letter.
+/// Nothing is ever fetched from the address.
+fn link_tile(app: &mut App, ui: &Ui, message: &Message, url: &str, tile: Rect) {
+    let radius = CornerRadius::same(6);
+    if let Some(bytes) = message.link.as_ref().and_then(|l| l.thumb.clone()) {
+        let uri = format!("bytes://link-thumb/{}/{}.jpg", message.chat, message.id);
+        app.loaded_uris.insert(uri.clone());
+        let uv = picture_size(&bytes).map_or(
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            |(w, h)| square_crop(w, h),
+        );
+        ui.painter().rect_filled(tile, radius, theme::SELECTED);
+        egui::Image::from_bytes(uri, egui::load::Bytes::Shared(bytes))
+            .uv(uv)
+            .corner_radius(radius)
+            .show_loading_spinner(false)
+            .paint_at(ui, tile);
         return;
     }
-    for message in &view.links {
-        let Body::Text(text) = &message.body else {
+    ui.painter().rect_filled(tile, radius, theme::INPUT);
+    let letter: String = link_domain(url)
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
+    ui.painter().text(
+        tile.center(),
+        Align2::CENTER_CENTER,
+        letter,
+        theme::bold(18.0),
+        theme::LINK,
+    );
+}
+
+/// The address a links-list item opens: the preview's, else the first one in the text.
+fn link_url(message: &Message) -> Option<String> {
+    if let Some(link) = &message.link {
+        return Some(link.url.clone());
+    }
+    let Body::Text(text) = &message.body else {
+        return None;
+    };
+    crate::markup::links(text)
+        .into_iter()
+        .next()
+        .map(|(_, url)| url)
+}
+
+fn links(app: &mut App, ui: &mut Ui, list: &SharedList) {
+    let months = months(&list.items);
+    for (index, message) in list.items.iter().enumerate() {
+        if let Some((_, label)) = months.iter().find(|(start, _)| *start == index) {
+            month_header(ui, label);
+        }
+        let Some(url) = link_url(message) else {
             continue;
         };
-        let Some((_, url)) = crate::markup::links(text).into_iter().next() else {
-            continue;
+        let text = match &message.body {
+            Body::Text(text) => text.as_str(),
+            _ => "",
         };
+        let title = message.link.as_ref().and_then(|l| l.title.clone());
+        // The text's first line, unless it says no more than the address.
+        let line = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .filter(|l| l.trim_end_matches('/') != url.trim_end_matches('/'))
+            .unwrap_or("");
         let width = ui.available_width();
-        let (rect, response) = ui.allocate_exact_size(vec2(width, 72.0), Sense::click());
+        let height = if line.is_empty() { 70.0 } else { 88.0 };
+        let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
         if !ui.is_rect_visible(rect) {
             continue;
         }
@@ -662,41 +1023,52 @@ fn links(app: &App, ui: &mut Ui, view: &ProfileView) {
             ui.painter().rect_filled(rect, 0.0, theme::HOVER);
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let icon = Rect::from_center_size(
-            pos2(rect.left() + SIDE + 20.0, rect.center().y),
-            vec2(40.0, 40.0),
+        let tile = Rect::from_min_size(
+            pos2(rect.left() + SIDE, rect.top() + 12.0),
+            vec2(46.0, 46.0),
         );
-        ui.painter().rect_filled(icon, 8.0, theme::INPUT);
-        ui.painter().text(
-            icon.center(),
-            Align2::CENTER_CENTER,
-            glyph::LINK,
-            theme::icon(18.0),
-            theme::LINK,
-        );
-        let left = icon.right() + 14.0;
+        link_tile(app, ui, message, &url, tile);
+        let left = tile.right() + 14.0;
         let right = rect.right() - SIDE;
-        let who = app.person_name(&message.sender);
+        let mut y = rect.top() + 20.0;
+        let heading = title.as_deref().unwrap_or(url.as_str());
         paint_text(
             ui,
-            pos2(left, rect.center().y - 18.0),
-            &url,
-            FontId::proportional(14.0),
+            pos2(left, y),
+            heading,
+            FontId::proportional(14.5),
+            theme::BRIGHT,
+            right - left,
+        );
+        y += 19.0;
+        paint_text(
+            ui,
+            pos2(left, y),
+            &link_domain(&url),
+            FontId::proportional(12.5),
             theme::LINK,
             right - left,
         );
-        let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        y += 19.0;
+        if !line.is_empty() {
+            paint_text(
+                ui,
+                pos2(left, y),
+                line,
+                FontId::proportional(13.0),
+                theme::TEXT,
+                right - left,
+            );
+            y += 18.0;
+        }
+        let who = if message.from_me {
+            "You".to_owned()
+        } else {
+            app.person_name(&message.sender)
+        };
         paint_text(
             ui,
-            pos2(left, rect.center().y + 1.0),
-            line,
-            FontId::proportional(13.0),
-            theme::TEXT,
-            right - left,
-        );
-        paint_text(
-            ui,
-            pos2(left, rect.center().y + 19.0),
+            pos2(left, y),
             &format!("{who} · {}", list_date(message.ts)),
             FontId::proportional(12.0),
             theme::MUTED,
@@ -711,37 +1083,49 @@ fn links(app: &App, ui: &mut Ui, view: &ProfileView) {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
         }
     }
-    more_in_chat(ui, view.links.len(), view.shared_count);
 }
 
 /// Draws the loading or empty note; returns whether there is a list to draw.
-fn empty_or_loading(ui: &mut Ui, view: &ProfileView, empty: bool, nothing: &str) -> bool {
-    if view.loaded && !empty {
+fn empty_or_loading(ui: &mut Ui, list: &SharedList, sorting: bool, tab: ProfileTab) -> bool {
+    if !list.items.is_empty() {
         return true;
     }
     ui.add_space(40.0);
     ui.vertical_centered(|ui| {
-        let text = if view.loaded && !view.sorting {
-            nothing
+        let text = if !list.asked || list.busy || list.settling() {
+            "Loading…".to_owned()
+        } else if !list.query.is_empty() {
+            format!("No results for “{}”", list.typed.trim())
+        } else if sorting {
+            "Loading…".to_owned()
         } else {
-            "Loading…"
+            match tab {
+                ProfileTab::Media => "No media yet",
+                ProfileTab::Docs => "No documents yet",
+                _ => "No links yet",
+            }
+            .to_owned()
         };
-        ui.label(RichText::new(text).color(theme::MUTED));
+        ui.set_max_width(ui.available_width() - 2.0 * SIDE);
+        ui.add(egui::Label::new(RichText::new(text).color(theme::MUTED)).wrap());
     });
     false
 }
 
-/// The panel lists the newest few hundred; say so when there are more.
-fn more_in_chat(ui: &mut Ui, shown: usize, total: usize) {
-    if shown >= 200 && total > shown {
-        ui.add_space(12.0);
-        ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new("Older ones are in the chat")
-                    .size(12.5)
-                    .color(theme::FAINT),
-            );
-        });
+/// The end of a list: when more items exist, a spinner that asks for them once it comes into
+/// view.
+fn list_end(ui: &mut Ui, list: &SharedList, tab: ProfileTab, actions: &mut Vec<Action>) {
+    if list.more {
+        let width = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            egui::Spinner::new()
+                .color(theme::MUTED)
+                .paint_at(ui, Rect::from_center_size(rect.center(), vec2(20.0, 20.0)));
+            if !list.busy {
+                actions.push(Action::More(tab));
+            }
+        }
     }
     ui.add_space(16.0);
 }

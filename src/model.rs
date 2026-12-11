@@ -143,6 +143,10 @@ pub enum Body {
         name: String,
         size: u64,
         caption: Option<String>,
+        /// The first page as the sender's phone drew it (PDFs mostly), when it sent one.
+        thumb: Option<Arc<[u8]>>,
+        /// Pages, when the sender's phone counted them (0 = unknown).
+        pages: u32,
     },
     Sticker {
         animated: bool,
@@ -254,6 +258,26 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
     pub edited: bool,
     pub mentions: Vec<String>,
+    /// The link preview the sender's phone attached to a text message (never fetched here).
+    pub link: Option<Arc<LinkPreview>>,
+}
+
+/// A link's preview as the sender's phone made it: what the message carries, nothing more.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkPreview {
+    pub url: String,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub thumb: Option<Arc<[u8]>>,
+}
+
+/// The host of a link without `www.`: `example.com` for `https://www.example.com/a?b`.
+pub fn link_domain(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let host = host.split(':').next().unwrap_or(host);
+    host.trim_start_matches("www.").to_ascii_lowercase()
 }
 
 /// The user part of a JID, without the device suffix: `5491112345678` for
@@ -495,6 +519,12 @@ mod tests {
         assert_eq!(ChatKind::of("1203630@g.us"), ChatKind::Group);
         assert_eq!(ChatKind::of("123@newsletter"), ChatKind::Channel);
         assert_eq!(ChatKind::of("123@lid"), ChatKind::Direct);
+        assert_eq!(link_domain("https://www.Example.com/a?b=1"), "example.com");
+        assert_eq!(
+            link_domain("http://user@maps.example.com:8080"),
+            "maps.example.com"
+        );
+        assert_eq!(link_domain("example.org"), "example.org");
     }
 
     #[test]

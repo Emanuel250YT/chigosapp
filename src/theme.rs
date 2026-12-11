@@ -64,7 +64,6 @@ pub mod glyph {
     pub const BACK: &str = "\u{E72B}";
     pub const CHEVRON_RIGHT: &str = "\u{E76C}";
     pub const CHEVRON_DOWN: &str = "\u{E70D}";
-    pub const LINK: &str = "\u{E71B}";
     pub const ATTACH: &str = "\u{E723}";
     pub const SEND: &str = "\u{E724}";
     pub const CLOSE: &str = "\u{E711}";

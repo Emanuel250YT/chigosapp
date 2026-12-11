@@ -17,9 +17,11 @@ mod model;
 mod paths;
 mod playback;
 mod profile;
+mod search;
 mod session;
 mod share;
 mod theme;
+mod thumbs;
 mod ui;
 mod video;
 

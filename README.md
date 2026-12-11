@@ -36,11 +36,21 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   volume per person.
 - Contact and group info (click the chat's name): the full number, About or description, members
   with their admins, and the chat's media, docs and links. Click the picture to see it full size.
+  Media, docs and links each have a search field (captions and senders, file names, addresses and
+  titles), sit under month headers and load more as you scroll. Every item has a picture: the
+  thumbnail the phone sent, else the downloaded photo, a video's frame or a PDF's first page, else
+  a badge in the file type's color (links show the preview the sender's phone made, or the site's
+  letter; no address is ever fetched).
+- Search inside a chat: the magnifier in the chat's header or Ctrl+F. It finds text, captions,
+  file, contact and place names, poll questions and link titles, ignoring case and accents
+  ("cancion" finds "Canción"); a result shows its message in the chat. Esc closes it.
+- Links come with the preview the sender's phone attached: picture, title and site.
 - Your profile (click your picture above the chats): change your photo, name and About.
 - Communities: their groups sit inside one folder row in the chat list.
 - Windows clipboard keys everywhere: Ctrl+C/X/V, Shift+Delete, Ctrl+Insert, Shift+Insert. Drag
   over messages to select their text; Ctrl+V pastes the latest copy, so copied pictures and files
-  become attachments and text goes into the message box. Ctrl+F searches the chats.
+  become attachments and text goes into the message box. Ctrl+F searches the chats, or the open
+  chat's messages.
 
 ## Run
 
@@ -60,7 +70,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|shared-docs\|shared-links\|search\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `shared-docs`: a group's documents; `shared-links`: links searched for "costa"; `search`: the chat searched for "cancion", the newest result shown; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
@@ -77,11 +87,13 @@ and sound frames played when a player closes.
 | File | Role |
 | --- | --- |
 | `src/session.rs` | Runs the protocol client, stores what arrives, turns commands from the window into requests. |
-| `src/db.rs` | The message store (SQLite, WAL): chats, messages with their decrypted protocol bytes, reactions, names, LID-to-number aliases. |
+| `src/db.rs` | The message store (SQLite, WAL): chats, messages with their decrypted protocol bytes, reactions, names, LID-to-number aliases, and each message's text folded for searching. |
+| `src/search.rs`, `src/ui/search.rs` | Searching a chat: folding case and accents, what a message is found by, snippets, and the search panel. |
+| `src/thumbs.rs` | Pictures for lists made from downloaded files (a video's frame, a PDF's first page), on their own thread. |
 | `src/convert.rs` | Protocol messages into what the window draws. |
 | `src/app.rs` | State between frames and the event pump. |
 | `src/ui.rs`, `src/ui/chat.rs` | The link screen, the chat list and the chat. |
-| `src/profile.rs`, `src/ui/profile.rs` | The contact and group info panel: what WhatsApp answers, and the chat's media, docs and links from the store. |
+| `src/profile.rs`, `src/ui/profile.rs` | The contact and group info panel: what WhatsApp answers, and the chat's media, docs and links from the store, page by page and searchable. |
 | `src/ui/me.rs`, `src/ui/photo.rs` | Your profile's settings, and profile photos full size. |
 | `src/clipboard.rs` | Clipboard keys; Ctrl+V reads files, pictures and text from the latest copy. |
 | `src/markup.rs` | WhatsApp text formatting and links. |

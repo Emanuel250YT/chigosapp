@@ -267,6 +267,21 @@ impl PdfView {
     }
 }
 
+/// The first page of the PDF at `path`, `width` pixels wide, rendered on the calling thread:
+/// lists show it for PDFs that came without a thumbnail.
+pub fn first_page(path: &Path, width: u32) -> Result<ColorImage, String> {
+    let _apartment = native::Apartment::enter();
+    let (document, sizes) = native::open(path).map_err(|error| match error {
+        PdfError::Password => "locked with a password".to_owned(),
+        PdfError::Broken(reason) => reason,
+    })?;
+    let size = *sizes.first().ok_or("no pages")?;
+    let scale = width.max(1) as f32 / size.x;
+    let [w, h] = page_pixels(size, scale);
+    let bytes = native::render(&document, 0, [0, 0, w, h], scale)?;
+    bmp_image(&bytes).map_err(str::to_owned)
+}
+
 /// A rendered page as Windows wrote it (a BMP: 32-bit blue, green, red, unused or 24-bit, rows
 /// bottom-up unless the height is negative) into an opaque egui image.
 pub fn bmp_image(bytes: &[u8]) -> Result<ColorImage, &'static str> {
@@ -570,6 +585,23 @@ mod tests {
             [512, 512]
         );
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Lists get the first page small, on the calling thread.
+    #[cfg(windows)]
+    #[test]
+    fn the_first_page_comes_small() {
+        let path = crate::demo::docs::roadmap_file();
+        let page = crate::docview::pdf::first_page(&path, 120).expect("first page");
+        let [width, height] = page.resolution();
+        assert_eq!(width, 120);
+        // A4's shape.
+        assert!((height as f32 / width as f32 - 842.0 / 595.0).abs() < 0.02);
+        let band = page.pixels()[2 * width + 2];
+        assert!(band.g() > band.r() + 40, "{band:?}");
+        let _ = std::fs::remove_file(path);
+        let dir = std::env::temp_dir().join("chigosapp-test-docview");
+        assert!(crate::docview::pdf::first_page(&dir.join("missing.pdf"), 120).is_err());
     }
 
     #[cfg(windows)]

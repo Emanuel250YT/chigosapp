@@ -32,19 +32,32 @@ pub fn video_facts(path: &Path) -> Result<VideoFacts> {
     }
 }
 
+/// A still of a video's (or a GIF's) pictures a moment in, at most `side` pixels on its longer
+/// side: lists show it for videos that came without a thumbnail. Any format Windows decodes,
+/// unlike [`video_facts`].
+pub fn poster(path: &Path, side: u32) -> Result<egui::ColorImage> {
+    #[cfg(windows)]
+    {
+        use crate::playback::mf::{Decoder, Runtime};
+
+        let _runtime = Runtime::start()?;
+        let mut decoder = Decoder::open(path, [side, side], None)?;
+        anyhow::ensure!(decoder.has_video(), "no pictures in this file");
+        early_frame(&mut decoder)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, side);
+        anyhow::bail!("reading videos needs Windows")
+    }
+}
+
+/// A frame a moment in (the very first one is often black).
 #[cfg(windows)]
-fn windows_facts(path: &Path) -> Result<VideoFacts> {
+fn early_frame(decoder: &mut crate::playback::mf::Decoder) -> Result<egui::ColorImage> {
     use anyhow::Context as _;
 
-    use crate::playback::mf::{Decoder, Runtime};
-
-    let _runtime = Runtime::start()?;
-    let [width, height] = playable_size(path)?;
-    let mut decoder = Decoder::open(path, [THUMBNAIL_SIDE, THUMBNAIL_SIDE], None)?;
-    anyhow::ensure!(decoder.has_video(), "no pictures in this video");
-    let duration = decoder.duration();
-    // A moment in: the very first frame is often black.
-    let at = (duration / 4.0).min(1.0);
+    let at = (decoder.duration() / 4.0).min(1.0);
     if at > 0.0 {
         decoder.seek(at)?;
     }
@@ -60,7 +73,19 @@ fn windows_facts(path: &Path) -> Result<VideoFacts> {
             break;
         }
     }
-    let picture = frame.context("no frames in this video")?.picture()?;
+    frame.context("no frames in this video")?.picture()
+}
+
+#[cfg(windows)]
+fn windows_facts(path: &Path) -> Result<VideoFacts> {
+    use crate::playback::mf::{Decoder, Runtime};
+
+    let _runtime = Runtime::start()?;
+    let [width, height] = playable_size(path)?;
+    let mut decoder = Decoder::open(path, [THUMBNAIL_SIDE, THUMBNAIL_SIDE], None)?;
+    anyhow::ensure!(decoder.has_video(), "no pictures in this video");
+    let duration = decoder.duration();
+    let picture = early_frame(&mut decoder)?;
     Ok(VideoFacts {
         seconds: if duration > 0.0 {
             duration.round().max(1.0) as u32
@@ -161,6 +186,14 @@ mod tests {
     fn sideways_videos_report_their_upright_size() {
         let facts = video_facts(&fixture("turned.mp4")).unwrap();
         assert_eq!((facts.width, facts.height), (90, 160));
+    }
+
+    #[test]
+    fn a_poster_is_a_small_still() {
+        let still = super::poster(&fixture("tone.mp4"), 64).unwrap();
+        let [w, h] = still.resolution();
+        assert!(w <= 64 && h <= 64 && w > h, "{w}x{h}");
+        assert!(super::poster(&fixture("voice.ogg"), 64).is_err());
     }
 
     #[test]

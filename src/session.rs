@@ -374,10 +374,17 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
 /// store stays free for everything else. Done once per store.
 fn index_gifs(db: &Db, out: &Out) {
     let mut found = 0;
+    let mut busy = 0;
     loop {
         match db.index_gifs_chunk(5_000) {
             Ok(Some(count)) => found += count,
             Ok(None) => break,
+            // Other start-up work (filling in search text) can hold the store for a while: wait
+            // for it instead of giving up until the next launch.
+            Err(error) if busy < 30 && format!("{error:#}").contains("database is locked") => {
+                busy += 1;
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
             Err(error) => {
                 paths::debug_log(&format!("store: GIF listing failed: {error:#}"));
                 break;

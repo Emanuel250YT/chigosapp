@@ -30,8 +30,10 @@ use crate::ui::icon_button;
 
 const CELL: f32 = 78.0;
 const GAP: f32 = 4.0;
-/// Each section shows at most this many stickers.
-const SECTION_LIMIT: usize = 60;
+/// Recent shows at most this many stickers (chats hold thousands); favorites and the ones made
+/// here show all, up to a bound no one reaches by hand.
+const RECENT_LIMIT: usize = 60;
+const KEPT_LIMIT: usize = 2_000;
 /// The previews the tab draws (written next to each sticker file).
 const PREVIEW_SIDE: u32 = 160;
 /// Pictures the maker opens.
@@ -66,7 +68,12 @@ struct Lists {
 impl Lists {
     fn read(db: &Db) -> Self {
         let read = |section| {
-            db.stickers(section, SECTION_LIMIT)
+            let limit = if section == Section::Recent {
+                RECENT_LIMIT
+            } else {
+                KEPT_LIMIT
+            };
+            db.stickers(section, limit)
                 .unwrap_or_default()
                 .into_iter()
                 // Nothing to draw or send: not here, and no way to download it.

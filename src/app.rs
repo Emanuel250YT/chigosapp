@@ -447,7 +447,9 @@ impl App {
                 self.qr = None;
                 self.pair_code = None;
                 self.reload();
-                // Asked before the connection was up, these failed: ask again now.
+                // Asked before the connection was up, these failed: ask again now. Pictures known
+                // to be missing answer from the disk cache without asking the server.
+                self.avatars.retain(|_, bytes| bytes.is_some());
                 self.send(Command::Available(self.focused));
                 self.subscribe_open_chat();
             }

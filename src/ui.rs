@@ -13,6 +13,7 @@ use crate::session::{Activity, Command};
 use crate::theme::{self, glyph};
 
 mod chat;
+mod player;
 
 /// The widest and tallest texture (see Chigocord): keeps egui's font atlas from growing huge.
 pub const MAX_TEXTURE_SIDE: usize = 2048;
@@ -39,6 +40,8 @@ impl eframe::App for App {
         }
         confirm_logout(self, &ui.ctx().clone());
         notice(self, ui);
+        // GIFs, stickers and the viewer's video that were not drawn this frame stop here.
+        self.playback.end_frame();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

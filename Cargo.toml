@@ -15,6 +15,8 @@ anyhow = "1"
 # The call ports (`whatsapp_rust::voip::VideoSource`/`VideoSink`) are async-channel endpoints.
 async-channel = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Video sound and calls through the speakers and microphone (WASAPI on Windows).
+cpal = "0.18"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
 egui = { version = "0.38", default-features = false }
 egui_extras = { version = "0.38", default-features = false, features = ["file", "image"] }
@@ -34,7 +36,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 # `voip` brings calls: the media engine, the relay transport and Opus (libopus, built with CMake).
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "70fd9c61d1caabebb55ebb62a09fb43af7546d93", features = ["voip"] }
 
-# Call video: DXGI Desktop Duplication for screen sharing, Media Foundation for H.264.
+# DXGI Desktop Duplication for screen sharing; Media Foundation (Windows' own decoders) for
+# call video, videos and GIFs.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -45,6 +48,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Variant",

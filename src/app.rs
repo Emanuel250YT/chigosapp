@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::db::{Db, Names};
 use crate::model::{Body, Chat, ChatId, ChatKind, Message, jid_user, mention_tokens, phone_label};
 use crate::paths;
+use crate::playback::Playback;
 use crate::session::{Activity, Command, Event};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +110,8 @@ pub struct App {
     reload_due: Option<Instant>,
     /// Image URIs handed to egui for the open chat, forgotten when it closes.
     pub loaded_uris: HashSet<String>,
+    /// GIFs, animated stickers and the viewer's video, playing while on screen.
+    pub playback: Playback,
 }
 
 impl App {
@@ -155,6 +158,7 @@ impl App {
             confirm_logout: false,
             reload_due: None,
             loaded_uris: HashSet::new(),
+            playback: Playback::default(),
         };
         app.reload();
         app.me = app.db.my_jid();
@@ -268,6 +272,8 @@ impl App {
                 self.my_lid = None;
                 self.avatars.clear();
                 self.media.clear();
+                self.viewer = None;
+                self.playback.clear();
                 self.names = Names::default();
                 self.qr = None;
                 self.pair_code = None;
@@ -329,10 +335,13 @@ impl App {
             Event::Media { chat, id, result } => {
                 let state = match result {
                     Ok(path) => {
-                        // Documents, audio and video open in the system's app.
-                        let open_now = self.messages.iter().find(|m| m.id == id).is_some_and(|m| {
-                            !matches!(m.body, Body::Image { .. } | Body::Sticker { .. })
-                        });
+                        // Documents and audio open in the system's app; pictures, stickers and
+                        // videos play here.
+                        let open_now = self
+                            .messages
+                            .iter()
+                            .find(|m| m.id == id)
+                            .is_some_and(|m| !plays_inside(&m.body));
                         if open_now {
                             open_file(&path);
                         }
@@ -406,6 +415,7 @@ impl App {
         for uri in self.loaded_uris.drain() {
             ctx.forget_image(&uri);
         }
+        self.playback.clear();
         self.open = Some(chat.clone());
         self.reply_to = None;
         self.viewer = None;
@@ -740,7 +750,7 @@ impl App {
         match self.media.get(&key) {
             Some(Media::Downloading) => {}
             Some(Media::Ready(path)) if path.exists() => {
-                if !matches!(message.body, Body::Image { .. } | Body::Sticker { .. }) {
+                if !plays_inside(&message.body) {
                     open_file(path);
                 }
             }
@@ -776,6 +786,14 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(callback));
         ctx.request_repaint();
     }
+}
+
+/// Media shown inside the window once downloaded, instead of opening in another program.
+pub fn plays_inside(body: &Body) -> bool {
+    matches!(
+        body,
+        Body::Image { .. } | Body::Sticker { .. } | Body::Video { .. }
+    )
 }
 
 pub fn avatar_uri(jid: &str) -> String {

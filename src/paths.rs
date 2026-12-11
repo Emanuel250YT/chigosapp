@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `%LOCALAPPDATA%\Chigosapp`: the linked-device session, the message store and settings.
@@ -35,11 +36,21 @@ pub fn now_secs() -> i64 {
 }
 
 static LOG: Mutex<()> = Mutex::new(());
+/// Demo runs log to the temporary folder: they never touch a real session's folder.
+static DEMO_LOG: AtomicBool = AtomicBool::new(false);
+
+pub fn log_to_temp() {
+    DEMO_LOG.store(true, Ordering::Relaxed);
+}
 
 /// Appends one line to `debug.log`. Never message text or phone numbers: only states and errors.
 pub fn debug_log(line: &str) {
     let _guard = LOG.lock();
-    let dir = data_dir();
+    let dir = if DEMO_LOG.load(Ordering::Relaxed) {
+        std::env::temp_dir().join("chigosapp-demo")
+    } else {
+        data_dir()
+    };
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("debug.log");
     // Keep the log small: start over past 2 MB.

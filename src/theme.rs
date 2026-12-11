@@ -69,6 +69,10 @@ pub mod glyph {
     pub const MUTE: &str = "\u{E74F}";
     pub const DOCUMENT: &str = "\u{E8A5}";
     pub const PLAY: &str = "\u{E768}";
+    pub const PAUSE: &str = "\u{E769}";
+    pub const REPLAY: &str = "\u{E72C}";
+    pub const VOLUME: &str = "\u{E767}";
+    pub const OPEN_OUTSIDE: &str = "\u{E8A7}";
     pub const MIC: &str = "\u{E720}";
     pub const DOWNLOAD: &str = "\u{E896}";
     pub const LOCATION: &str = "\u{E81D}";

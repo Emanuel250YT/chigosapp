@@ -27,6 +27,8 @@ enum Action {
     View(Message),
     OpenDoc(Message),
     OpenChat(String),
+    /// The profile photo, full size.
+    Photo(String, std::sync::Arc<[u8]>),
 }
 
 pub fn panel(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
@@ -72,6 +74,7 @@ pub fn panel(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
             }
             Action::OpenDoc(message) => app.download(&message),
             Action::OpenChat(jid) => app.open_chat(&ctx, jid),
+            Action::Photo(title, bytes) => app.show_photo(&title, bytes),
         }
     }
 }
@@ -132,6 +135,23 @@ fn overview(
     ui.add_space(28.0);
     let (slot, _) = ui.allocate_exact_size(vec2(width, PICTURE), Sense::hover());
     let picture = Rect::from_center_size(slot.center(), vec2(PICTURE, PICTURE));
+    // The big picture when WhatsApp sent it, else the small one the chat list has.
+    let full = info
+        .and_then(|i| i.picture.clone())
+        .or_else(|| app.avatars.get(&chat.id).cloned().flatten());
+    if let Some(bytes) = full {
+        let click = ui
+            .interact(
+                picture,
+                egui::Id::unique(("profile-photo", &chat.id)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("View photo");
+        if click.clicked() {
+            actions.push(Action::Photo(title.to_owned(), bytes));
+        }
+    }
     match info.and_then(|i| i.picture.clone()) {
         Some(bytes) => {
             let uri = format!("bytes://profile/{}.jpg", chat.id);

@@ -91,6 +91,8 @@ pub mod glyph {
     pub const CHECK: &str = "\u{E73E}";
     pub const CLOCK: &str = "\u{E823}";
     pub const ERROR: &str = "\u{E783}";
+    pub const EDIT: &str = "\u{E70F}";
+    pub const CAMERA: &str = "\u{E722}";
 }
 
 pub fn icon(size: f32) -> FontId {

@@ -128,6 +128,10 @@ pub struct App {
     zoom_save_due: Option<Instant>,
     /// The contact or group info panel.
     pub profile: Option<crate::profile::ProfileView>,
+    /// Our own profile's settings, in place of the chat list.
+    pub my_profile: Option<crate::profile::MyProfileView>,
+    /// A profile photo shown full size.
+    pub photo: Option<crate::profile::PhotoView>,
     /// Community names by the community's JID.
     pub communities: HashMap<String, String>,
     /// Each community's announcements group, whose picture stands in for the community's.
@@ -297,6 +301,8 @@ impl App {
             zoom_applied: false,
             zoom_save_due: None,
             profile: None,
+            my_profile: None,
+            photo: None,
             communities: HashMap::new(),
             announcement_groups: HashMap::new(),
             expanded: HashSet::new(),
@@ -429,6 +435,8 @@ impl App {
                 self.voice = None;
                 self.call = None;
                 self.profile = None;
+                self.my_profile = None;
+                self.photo = None;
                 self.communities.clear();
                 self.names = Names::default();
                 self.qr = None;
@@ -476,6 +484,8 @@ impl App {
                     .insert(jid, (online, last_seen.filter(|t| *t > 0).or(known)));
             }
             Event::Profile(info) => self.profile_arrived(*info),
+            Event::MyProfile(mine) => self.my_profile_arrived(*mine),
+            Event::ProfileEdited { what, result } => self.profile_edited(what, result),
             Event::Avatar { jid, bytes } => {
                 let uri = avatar_uri(&jid);
                 ctx.forget_image(&uri);

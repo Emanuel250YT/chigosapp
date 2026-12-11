@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::app::{App, Media, open_file};
 use crate::markup;
-use crate::model::{Body, Chat, ChatKind, Message, clock, phone_label, resolve_people};
+use crate::model::{Body, Chat, ChatKind, Message, clock, resolve_people};
 use crate::playback::picture;
 use crate::session::Activity;
 use crate::theme::{self, glyph};
@@ -131,7 +131,7 @@ fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
         title,
     );
     let left = rect.left() + 68.0;
-    let subtitle = subtitle(app, chat, title);
+    let subtitle = subtitle(app, chat);
     match subtitle {
         Some((text, color)) => {
             paint_text(
@@ -176,7 +176,7 @@ fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
     crate::ui::call::header_button(app, ui, chat, rect);
 }
 
-fn subtitle(app: &App, chat: &Chat, title: &str) -> Option<(String, Color32)> {
+fn subtitle(app: &App, chat: &Chat) -> Option<(String, Color32)> {
     if let Some((who, activity, _)) = app.typing.get(&chat.id) {
         let doing = if *activity == Activity::Recording {
             "recording audio…"
@@ -199,11 +199,9 @@ fn subtitle(app: &App, chat: &Chat, title: &str) -> Option<(String, Color32)> {
             Some((false, Some(seen))) if *seen > 0 => {
                 Some((format!("last seen {}", last_seen(*seen)), theme::MUTED))
             }
-            _ => {
-                let phone = phone_label(&chat.id);
-                (phone != title && chat.id.ends_with("@s.whatsapp.net"))
-                    .then_some((phone, theme::MUTED))
-            }
+            // Like WhatsApp: until (or unless) they share it, point at the info panel, which
+            // has the number.
+            _ => Some(("click here for contact info".to_owned(), theme::MUTED)),
         },
     }
 }

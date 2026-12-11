@@ -16,6 +16,8 @@ use crate::theme::{self, glyph};
 
 mod call;
 mod chat;
+mod me;
+mod photo;
 mod player;
 mod profile;
 
@@ -47,6 +49,7 @@ impl eframe::App for App {
         }
         confirm_logout(self, &ui.ctx().clone());
         call::show(self, &ui.ctx().clone());
+        photo::show(self, &ui.ctx().clone());
         notice(self, ui);
         // GIFs, stickers and the viewer's video that were not drawn this frame stop here.
         self.playback.end_frame();
@@ -86,6 +89,12 @@ fn paint_text(
 }
 
 /// A round profile picture, or initials on a color picked from the JID while there is none.
+/// A `bytes://` address for these picture bytes: a new picture gets a new address, so egui never
+/// shows the old one from its cache.
+pub fn bytes_uri(kind: &str, bytes: &std::sync::Arc<[u8]>) -> String {
+    format!("bytes://{kind}/{:p}-{}.jpg", bytes.as_ptr(), bytes.len())
+}
+
 pub fn avatar(app: &mut App, ui: &Ui, rect: Rect, jid: &str, title: &str) {
     avatar_shaped(app, ui, rect, jid, title, rect.width() / 2.0);
 }
@@ -483,7 +492,13 @@ fn main_view(app: &mut App, ui: &mut Ui) {
         .resizable(false)
         .show_separator_line(false)
         .frame(fill(theme::LIST))
-        .show(ui, |ui| chat_list(app, ui));
+        .show(ui, |ui| {
+            if app.my_profile.is_some() {
+                me::view(app, ui);
+            } else {
+                chat_list(app, ui);
+            }
+        });
     egui::CentralPanel::no_frame()
         .frame(fill(theme::CHAT))
         .show(ui, |ui| chat::view(app, ui));
@@ -539,6 +554,16 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
         color,
         full.width() - 120.0,
     );
+    // Our picture and name open the profile settings.
+    let mine = Rect::from_min_max(header.min, pos2(header.right() - 56.0, header.max.y));
+    if ui
+        .interact(mine, egui::Id::unique("my-profile-open"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Profile")
+        .clicked()
+    {
+        app.open_my_profile();
+    }
     let menu_rect = Rect::from_center_size(
         pos2(header.right() - 28.0, header.center().y),
         vec2(34.0, 34.0),

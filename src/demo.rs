@@ -160,6 +160,32 @@ fn sunset() -> Vec<u8> {
     jpeg(&image)
 }
 
+/// A made-up 640 px profile photo: a head and shoulders over a soft backdrop.
+pub fn profile_photo() -> Vec<u8> {
+    let side = 640u32;
+    let image = image::RgbImage::from_fn(side, side, |x, y| {
+        let (fx, fy) = (x as f32, y as f32);
+        let head = ((fx - 320.0).powi(2) + (fy - 250.0).powi(2)).sqrt() < 110.0;
+        let hair = ((fx - 320.0).powi(2) + (fy - 215.0).powi(2)).sqrt() < 118.0 && fy < 225.0;
+        let body = ((fx - 320.0) / 230.0).powi(2) + ((fy - 640.0) / 260.0).powi(2) < 1.0;
+        if hair {
+            image::Rgb([70, 45, 35])
+        } else if head {
+            image::Rgb([232, 190, 160])
+        } else if body {
+            image::Rgb([200, 90, 70])
+        } else {
+            let t = fy / side as f32;
+            image::Rgb([
+                (110.0 + t * 60.0) as u8,
+                (160.0 - t * 30.0) as u8,
+                (190.0 - t * 40.0) as u8,
+            ])
+        }
+    });
+    jpeg(&image)
+}
+
 /// A diagonal blend between two colors, standing in for a video's thumbnail.
 fn gradient(w: u32, h: u32, from: [u8; 3], to: [u8; 3]) -> Vec<u8> {
     let image = image::RgbImage::from_fn(w, h, |x, y| {
@@ -636,6 +662,22 @@ fn info_scene(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             app.open_chat(ctx, DEVS_GENERAL.to_owned());
             return;
         }
+        Some("me") => {
+            app.open_my_profile();
+            if let Some(info) = app.my_profile.as_mut().and_then(|v| v.info.as_mut()) {
+                info.picture = Some(profile_photo().into());
+            }
+            return;
+        }
+        Some("photo") => (
+            ANA,
+            ProfileInfo {
+                chat: ANA.to_owned(),
+                about: Some("En la playa hasta el lunes 🏖️".to_owned()),
+                picture: Some(profile_photo().into()),
+                ..Default::default()
+            },
+        ),
         _ => return,
     };
     app.open_chat(ctx, open.to_owned());
@@ -647,6 +689,9 @@ fn info_scene(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         && let Some(view) = app.profile.as_mut()
     {
         view.tab = ProfileTab::Media;
+    }
+    if chat == Some("photo") {
+        app.show_photo("Ana Pérez", profile_photo().into());
     }
 }
 

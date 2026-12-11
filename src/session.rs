@@ -23,7 +23,7 @@ use whatsapp_rust::{
 
 use crate::convert::{self, Parsed};
 use crate::db::{ChatFlag, ChatMeta, Db, Stored};
-use crate::model::{ChatId, ChatKind, Member, Message, ProfileInfo, Status, bare_jid};
+use crate::model::{ChatId, ChatKind, Member, Message, MyProfile, ProfileInfo, Status, bare_jid};
 use crate::paths;
 
 #[derive(Debug)]
@@ -66,6 +66,10 @@ pub enum Command {
     Call(crate::call::CallCommand),
     /// A person's About and big picture, or a group's description and members.
     Profile(ChatId),
+    /// Our own name, About and big picture, for the profile settings.
+    MyProfile,
+    /// Changes our own profile.
+    EditProfile(ProfileEdit),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -80,7 +84,29 @@ impl Command {
                 | Command::Available(_)
                 | Command::MarkRead { .. }
                 | Command::Profile(_)
+                | Command::MyProfile
         )
+    }
+}
+
+/// A change to our own profile.
+#[derive(Debug)]
+pub enum ProfileEdit {
+    Name(String),
+    About(String),
+    /// A picture file: cropped to its centre square and sent as a 640 px JPEG.
+    Picture(PathBuf),
+    RemovePicture,
+}
+
+impl ProfileEdit {
+    /// What changed, for the message on screen.
+    pub fn label(&self) -> &'static str {
+        match self {
+            ProfileEdit::Name(_) => "Name",
+            ProfileEdit::About(_) => "About",
+            ProfileEdit::Picture(_) | ProfileEdit::RemovePicture => "Profile photo",
+        }
     }
 }
 
@@ -134,6 +160,13 @@ pub enum Event {
     Notice(String),
     Call(crate::call::CallUpdate),
     Profile(Box<ProfileInfo>),
+    /// Answer to [`Command::MyProfile`].
+    MyProfile(Box<MyProfile>),
+    /// A [`Command::EditProfile`] ended: what changed, or why it failed.
+    ProfileEdited {
+        what: &'static str,
+        result: Result<(), String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -511,6 +544,30 @@ impl Ingest {
             }
             Event_::Presence(update) => {
                 let jid = self.chat_key(client, &update.from).await;
+                // No numbers in the log: only what kind of answer came.
+                paths::debug_log(&format!(
+                    "presence: from a {}, {}, {}, last seen {}",
+                    if update.from.is_lid() {
+                        "LID"
+                    } else {
+                        "number"
+                    },
+                    if jid.ends_with("@lid") {
+                        "no number known"
+                    } else {
+                        "matched"
+                    },
+                    if matches!(update.status, PresenceStatus::Available) {
+                        "online"
+                    } else {
+                        "offline"
+                    },
+                    if update.last_seen.is_some() {
+                        "shared"
+                    } else {
+                        "not shared"
+                    },
+                ));
                 self.out.send(Event::Presence {
                     jid,
                     online: matches!(update.status, PresenceStatus::Available),
@@ -892,6 +949,23 @@ impl Ingest {
                 self.out.send(Event::Profile(Box::new(info)));
                 Ok(())
             }
+            Command::MyProfile => {
+                let mine = self.my_profile(client).await;
+                self.out.send(Event::MyProfile(Box::new(mine)));
+                Ok(())
+            }
+            Command::EditProfile(edit) => {
+                let what = edit.label();
+                let result = self
+                    .edit_profile(client, edit)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                if let Err(error) = &result {
+                    paths::debug_log(&format!("profile edit failed: {error}"));
+                }
+                self.out.send(Event::ProfileEdited { what, result });
+                Ok(())
+            }
             Command::SendFile {
                 chat,
                 path,
@@ -993,6 +1067,17 @@ impl Ingest {
             }
             Command::Subscribe(jid) => {
                 let jid: Jid = jid.parse().context("jid")?;
+                // Contacts moved to LIDs answer presence asked for their LID, where the privacy
+                // token is kept; the number covers the rest.
+                let lid = match client.get_lid_pn_entry(&jid).await {
+                    Ok(Some(entry)) if !jid.is_lid() => {
+                        format!("{}@lid", entry.lid).parse::<Jid>().ok()
+                    }
+                    _ => None,
+                };
+                if let Some(lid) = lid {
+                    client.presence().subscribe(lid).await.context("presence")?;
+                }
                 client.presence().subscribe(jid).await.context("presence")?;
                 Ok(())
             }
@@ -1274,6 +1359,93 @@ impl Ingest {
     }
 
     /// The full-size profile picture (the list uses the small preview).
+    async fn my_profile(&self, client: &Client) -> MyProfile {
+        let snapshot = client.persistence_manager().get_device_snapshot();
+        let mut mine = MyProfile {
+            name: snapshot.push_name.clone(),
+            ..Default::default()
+        };
+        let Some(me) = snapshot.pn.as_ref().map(Jid::to_non_ad) else {
+            mine.error = Some("Not linked".to_owned());
+            return mine;
+        };
+        match client
+            .contacts()
+            .get_user_info(std::slice::from_ref(&me))
+            .await
+        {
+            Ok(infos) => mine.about = infos.values().find_map(|info| info.status.clone()),
+            Err(error) => mine.error = Some(format!("{error}")),
+        }
+        match self.big_picture(client, &me.to_string(), &me).await {
+            Ok(picture) => mine.picture = picture.map(Arc::from),
+            Err(error) => paths::debug_log(&format!("my picture: {error:#}")),
+        }
+        mine.loaded = true;
+        mine
+    }
+
+    async fn edit_profile(&self, client: &Client, edit: ProfileEdit) -> Result<()> {
+        let profile = client.profile();
+        match edit {
+            ProfileEdit::Name(name) => {
+                let name = name.trim();
+                anyhow::ensure!(!name.is_empty(), "the name cannot be empty");
+                // The phone and contacts see the presence at once; the other linked devices
+                // learn it through app state, which can lag: try that part once more.
+                if let whatsapp_rust::PushNameOutcome::SyncPending { source } =
+                    profile.set_push_name(name).await.context("name")?
+                {
+                    paths::debug_log(&format!("name sync pending: {source}"));
+                    if let Err(error) = profile.sync_push_name(name).await {
+                        paths::debug_log(&format!("name sync failed again: {error}"));
+                    }
+                }
+            }
+            ProfileEdit::About(about) => {
+                let about = about.trim();
+                if about.is_empty() {
+                    profile.clear_text_status().await.context("about")?;
+                } else {
+                    profile
+                        .set_text_status(about, None, whatsapp_rust::TextStatusExpiry::Never)
+                        .await
+                        .context("about")?;
+                }
+                // The classic About too: it is what the profile read answers with.
+                if let Err(error) = profile.set_status_text(about).await {
+                    paths::debug_log(&format!("classic about: {error}"));
+                }
+            }
+            ProfileEdit::Picture(path) => {
+                let jpeg = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                    let data = std::fs::read(&path).context("read picture")?;
+                    profile_jpeg(&data)
+                })
+                .await??;
+                profile.set_profile_picture(jpeg).await.context("photo")?;
+                self.forget_my_avatar(client);
+            }
+            ProfileEdit::RemovePicture => {
+                profile.remove_profile_picture().await.context("photo")?;
+                self.forget_my_avatar(client);
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the cached small copy of our picture so the window fetches the new one.
+    fn forget_my_avatar(&self, client: &Client) {
+        let snapshot = client.persistence_manager().get_device_snapshot();
+        if let Some(me) = snapshot.pn.as_ref().map(|j| j.to_non_ad().to_string()) {
+            let _ = std::fs::remove_file(avatar_dir().join(avatar_file(&me)));
+            self.out.send(Event::Avatar {
+                jid: me,
+                bytes: None,
+            });
+        }
+    }
+
     async fn big_picture(&self, client: &Client, chat: &str, jid: &Jid) -> Result<Option<Vec<u8>>> {
         let target = if ChatKind::of(chat) == ChatKind::Group {
             ProfilePictureTarget::Group(jid)
@@ -1496,6 +1668,29 @@ fn thumbnail(data: &[u8]) -> Option<Vec<u8>> {
 
 fn to_jpeg(data: &[u8]) -> Result<Vec<u8>> {
     let picture = image::load_from_memory(data).context("decode picture")?;
+    encode_jpeg(&picture)
+}
+
+/// A profile photo: the picture's centre square at most 640 px wide, as the phone sends it.
+fn profile_jpeg(data: &[u8]) -> Result<Vec<u8>> {
+    let picture = image::load_from_memory(data).context("decode picture")?;
+    let side = picture.width().min(picture.height());
+    anyhow::ensure!(side > 0, "the picture is empty");
+    let square = picture.crop_imm(
+        (picture.width() - side) / 2,
+        (picture.height() - side) / 2,
+        side,
+        side,
+    );
+    let square = if side > 640 {
+        square.resize_exact(640, 640, image::imageops::FilterType::Lanczos3)
+    } else {
+        square
+    };
+    encode_jpeg(&square)
+}
+
+fn encode_jpeg(picture: &image::DynamicImage) -> Result<Vec<u8>> {
     // JPEG has no transparency: see-through parts turn white, as on the phone, not black.
     let image = if picture.color().has_alpha() {
         let rgba = picture.to_rgba8();
@@ -1685,6 +1880,36 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn profile_photos_are_the_centre_square_at_most_640_px() {
+        let picture = |w: u32, h: u32| {
+            let image = image::RgbaImage::from_fn(w, h, |x, _| {
+                // Red in the middle third, blue at the sides: the crop must keep the middle.
+                if x > w / 3 && x < 2 * w / 3 {
+                    image::Rgba([255, 0, 0, 255])
+                } else {
+                    image::Rgba([0, 0, 255, 255])
+                }
+            });
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image)
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let big =
+            image::load_from_memory(&super::profile_jpeg(&picture(3000, 1500)).unwrap()).unwrap();
+        assert_eq!((big.width(), big.height()), (640, 640));
+        let middle = big.to_rgb8().get_pixel(320, 320).0;
+        assert!(
+            middle[0] > 200 && middle[2] < 60,
+            "kept the middle: {middle:?}"
+        );
+        let small =
+            image::load_from_memory(&super::profile_jpeg(&picture(500, 300)).unwrap()).unwrap();
+        assert_eq!((small.width(), small.height()), (300, 300));
+    }
     use super::{mark_from_internet, sanitize_file_name};
 
     #[cfg(windows)]

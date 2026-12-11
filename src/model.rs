@@ -359,6 +359,17 @@ impl Shared {
     }
 }
 
+/// Our own profile, as the settings show it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MyProfile {
+    pub name: String,
+    pub about: Option<String>,
+    pub picture: Option<Arc<[u8]>>,
+    /// WhatsApp answered (even with nothing).
+    pub loaded: bool,
+    pub error: Option<String>,
+}
+
 /// What the profile panel shows beyond the chat list: asked from WhatsApp when the panel opens.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProfileInfo {

@@ -26,7 +26,8 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
 - Voice and video calls, direct and in groups: the webcam with a self-preview, screen sharing, a
   volume per person.
 - Contact and group info (click the chat's name): the full number, About or description, members
-  with their admins, and the chat's media, docs and links.
+  with their admins, and the chat's media, docs and links. Click the picture to see it full size.
+- Your profile (click your picture above the chats): change your photo, name and About.
 - Communities: their groups sit inside one folder row in the chat list.
 - Windows clipboard keys everywhere: Ctrl+C/X/V, Shift+Delete, Ctrl+Insert, Shift+Insert. Drag
   over messages to select their text; Ctrl+V pastes the latest copy, so copied pictures and files
@@ -50,7 +51,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders\|me\|photo` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list; `me`: your profile settings; `photo`: a profile photo full size). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
@@ -72,6 +73,7 @@ and sound frames played when a player closes.
 | `src/app.rs` | State between frames and the event pump. |
 | `src/ui.rs`, `src/ui/chat.rs` | The link screen, the chat list and the chat. |
 | `src/profile.rs`, `src/ui/profile.rs` | The contact and group info panel: what WhatsApp answers, and the chat's media, docs and links from the store. |
+| `src/ui/me.rs`, `src/ui/photo.rs` | Your profile's settings, and profile photos full size. |
 | `src/clipboard.rs` | Clipboard keys; Ctrl+V reads files, pictures and text from the latest copy. |
 | `src/markup.rs` | WhatsApp text formatting and links. |
 | `src/playback.rs`, `src/playback/` | Videos, GIFs and animated stickers: Media Foundation decoding, sound through `cpal`, frame pacing. |

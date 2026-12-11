@@ -1,14 +1,17 @@
 //! The contact and group info panel's state: what WhatsApp answered about the chat, and its
-//! media, docs and links from the store.
+//! media, docs and links from the store. Also our own profile's settings and the full-size
+//! profile photo.
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use crate::app::App;
 use crate::db::Db;
-use crate::model::{ChatId, ChatKind, Message, ProfileInfo, Shared};
+use crate::model::{ChatId, ChatKind, Message, MyProfile, ProfileInfo, Shared};
 use crate::paths;
-use crate::session::Command;
+use crate::session::{Command, ProfileEdit};
 
 /// How many of each the panel lists; older ones stay in the chat.
 const MEDIA_LIMIT: usize = 300;
@@ -185,6 +188,125 @@ impl App {
         if let Some(view) = self.profile.as_mut().filter(|view| view.chat == info.chat) {
             view.info = Some(info);
         }
+    }
+}
+
+/// Our own profile's settings page, in place of the chat list.
+#[derive(Default)]
+pub struct MyProfileView {
+    /// What WhatsApp answered; `None` while asking.
+    pub info: Option<MyProfile>,
+    /// The name being typed, while editing it.
+    pub name: Option<String>,
+    /// The About being typed, while editing it.
+    pub about: Option<String>,
+    /// What is being saved right now.
+    pub saving: Option<&'static str>,
+}
+
+/// A profile photo shown full size over the window.
+pub struct PhotoView {
+    pub title: String,
+    pub bytes: Arc<[u8]>,
+}
+
+/// The longest name and About WhatsApp takes.
+pub const NAME_LIMIT: usize = 25;
+pub const ABOUT_LIMIT: usize = 139;
+
+impl App {
+    pub fn open_my_profile(&mut self) {
+        let mut view = MyProfileView::default();
+        if self.demo {
+            view.info = Some(MyProfile {
+                name: self.my_name.clone(),
+                about: Some("Hey there! I am using WhatsApp.".to_owned()),
+                picture: None,
+                loaded: true,
+                error: None,
+            });
+        } else {
+            self.send(Command::MyProfile);
+        }
+        self.my_profile = Some(view);
+    }
+
+    /// Saves a change to our profile; the answer comes back as [`App::profile_edited`].
+    pub fn edit_my_profile(&mut self, edit: ProfileEdit) {
+        let Some(view) = self.my_profile.as_mut() else {
+            return;
+        };
+        view.saving = Some(edit.label());
+        if self.demo {
+            let info = view.info.get_or_insert_with(MyProfile::default);
+            match &edit {
+                ProfileEdit::Name(name) => {
+                    info.name = name.trim().to_owned();
+                    self.my_name = info.name.clone();
+                }
+                ProfileEdit::About(about) => info.about = Some(about.trim().to_owned()),
+                ProfileEdit::Picture(_) | ProfileEdit::RemovePicture => {}
+            }
+            view.saving = None;
+            return;
+        }
+        if let ProfileEdit::Name(name) = &edit {
+            // Shown at once; WhatsApp rarely refuses a name.
+            self.my_name = name.trim().to_owned();
+        }
+        self.send(Command::EditProfile(edit));
+    }
+
+    /// Picks a picture file for our profile photo.
+    pub fn pick_my_picture(&mut self) {
+        let picked: Option<PathBuf> = rfd::FileDialog::new()
+            .set_title("Profile photo")
+            .add_filter("Pictures", &["jpg", "jpeg", "png", "webp", "gif", "bmp"])
+            .pick_file();
+        if let Some(path) = picked {
+            self.edit_my_profile(ProfileEdit::Picture(path));
+        }
+    }
+
+    pub fn my_profile_arrived(&mut self, mine: MyProfile) {
+        if !mine.name.is_empty() {
+            self.my_name = mine.name.clone();
+        }
+        if let Some(view) = self.my_profile.as_mut() {
+            view.info = Some(mine);
+        }
+    }
+
+    pub fn profile_edited(&mut self, what: &'static str, result: Result<(), String>) {
+        if let Some(view) = self.my_profile.as_mut() {
+            view.saving = None;
+        }
+        match result {
+            Ok(()) => {
+                self.notice = Some((format!("{what} updated"), Instant::now()));
+                // The chat list's small copy: ask for it again, even if there was none before.
+                if what == "Profile photo"
+                    && let Some(me) = self.me.clone()
+                {
+                    self.avatars.remove(&me);
+                }
+                // Read it back: the picture WhatsApp keeps, the About it took.
+                if self.my_profile.is_some() {
+                    self.send(Command::MyProfile);
+                }
+            }
+            Err(error) => {
+                self.notice = Some((format!("{what} not changed: {error}"), Instant::now()));
+            }
+        }
+    }
+
+    /// Shows a profile photo full size.
+    pub fn show_photo(&mut self, title: &str, bytes: Arc<[u8]>) {
+        self.photo = Some(PhotoView {
+            title: title.to_owned(),
+            bytes,
+        });
     }
 }
 

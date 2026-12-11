@@ -116,6 +116,8 @@ pub struct App {
     pub loaded_uris: HashSet<String>,
     /// GIFs, animated stickers and the viewer's video, playing while on screen.
     pub playback: Playback,
+    /// The document open in the viewer (PDF pages, text), kept while it is shown.
+    pub documents: crate::docview::Documents,
     /// The call ringing or going on.
     pub call: Option<CallView>,
     /// The voice note or audio playing inside its bubble.
@@ -292,6 +294,7 @@ impl App {
             reload_due: None,
             loaded_uris: HashSet::new(),
             playback: Playback::default(),
+            documents: Default::default(),
             call: None,
             voice: None,
             play_when_ready: None,
@@ -509,8 +512,8 @@ impl App {
             Event::Media { chat, id, result } => {
                 let state = match result {
                     Ok(path) => {
-                        // Documents and audio open in the system's app; pictures, stickers and
-                        // videos play here.
+                        // Media and documents are shown here; anything else downloadable opens in
+                        // the system's app.
                         let open_now = self
                             .messages
                             .iter()
@@ -591,7 +594,12 @@ impl App {
             ctx.set_zoom_factor(self.zoom);
             self.zoom_applied = true;
         }
-        let zoom = wanted_zoom(ctx, self.zoom);
+        // A PDF in the document viewer takes Ctrl + wheel and Ctrl + plus/minus for its pages.
+        let zoom = if self.documents.takes_zoom() {
+            self.zoom
+        } else {
+            wanted_zoom(ctx, self.zoom)
+        };
         if (zoom - self.zoom).abs() > f32::EPSILON {
             self.zoom = zoom;
             ctx.set_zoom_factor(zoom);
@@ -1183,11 +1191,16 @@ impl App {
     }
 }
 
-/// Media shown inside the window once downloaded, instead of opening in another program.
+/// Media and documents shown inside the window once downloaded (documents in the document
+/// viewer), instead of opening in another program.
 pub fn plays_inside(body: &Body) -> bool {
     matches!(
         body,
-        Body::Image { .. } | Body::Sticker { .. } | Body::Video { .. } | Body::Audio { .. }
+        Body::Image { .. }
+            | Body::Sticker { .. }
+            | Body::Video { .. }
+            | Body::Audio { .. }
+            | Body::Document { .. }
     )
 }
 
@@ -1212,14 +1225,14 @@ pub fn open_file(path: &std::path::Path) {
     }
 }
 
-fn safe_to_open(path: &std::path::Path) -> bool {
+pub fn safe_to_open(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| SAFE_TO_OPEN.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 /// Opens the file's folder in Explorer with the file selected.
-fn reveal_file(path: &std::path::Path) {
+pub fn reveal_file(path: &std::path::Path) {
     let mut command = std::process::Command::new("explorer");
     #[cfg(windows)]
     {

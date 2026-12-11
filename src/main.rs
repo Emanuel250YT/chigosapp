@@ -10,6 +10,7 @@ mod clipboard;
 mod convert;
 mod db;
 mod demo;
+mod docview;
 mod locate;
 mod markup;
 mod model;

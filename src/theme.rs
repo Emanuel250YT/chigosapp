@@ -72,6 +72,12 @@ pub mod glyph {
     pub const PIN: &str = "\u{E718}";
     pub const MUTE: &str = "\u{E74F}";
     pub const DOCUMENT: &str = "\u{E8A5}";
+    /// The document viewer's bar and cards.
+    pub const ZOOM_IN: &str = "\u{E8A3}";
+    pub const ZOOM_OUT: &str = "\u{E71F}";
+    pub const FIT_WIDTH: &str = "\u{E9A6}";
+    pub const FOLDER: &str = "\u{E8B7}";
+    pub const LOCK: &str = "\u{E72E}";
     pub const PLAY: &str = "\u{E768}";
     pub const PAUSE: &str = "\u{E769}";
     pub const REPLAY: &str = "\u{E72C}";

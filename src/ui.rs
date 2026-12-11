@@ -17,6 +17,7 @@ use crate::theme::{self, glyph};
 pub mod attach;
 mod call;
 mod chat;
+mod docview;
 mod me;
 mod photo;
 mod player;
@@ -52,8 +53,10 @@ impl eframe::App for App {
         call::show(self, &ui.ctx().clone());
         photo::show(self, &ui.ctx().clone());
         notice(self, ui);
-        // GIFs, stickers and the viewer's video that were not drawn this frame stop here.
+        // GIFs, stickers and the viewer's video that were not drawn this frame stop here, and so
+        // does a document no longer shown.
         self.playback.end_frame();
+        self.documents.end_frame();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -21,6 +21,11 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   stickers, locations, contacts and polls.
 - Sending text, replies, reactions and files (photos are sent as photos, everything else as a document).
   Drop files on the window to send them.
+- The paperclip's menu: documents (pictures and videos too, sent untouched), photos and videos
+  (MP4s in H.264 go as playable videos with their length and a thumbnail; other videos go as
+  documents), contacts (one or several cards from the people you have a number for) and a location
+  (where Windows location services say you are, or a pasted Google Maps link or "lat, long"; no
+  maps or address lookups leave the computer).
 - Delivery ticks, read receipts, "typing…", online and last seen.
 - Profile pictures, group subjects, saved contact names.
 - Voice and video calls, direct and in groups: the webcam with a self-preview, screen sharing, a
@@ -51,7 +56,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders\|me\|photo` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list; `me`: your profile settings; `photo`: a profile photo full size). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders\|me\|photo\|attach-menu\|contact-picker\|location` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
@@ -76,8 +81,11 @@ and sound frames played when a player closes.
 | `src/ui/me.rs`, `src/ui/photo.rs` | Your profile's settings, and profile photos full size. |
 | `src/clipboard.rs` | Clipboard keys; Ctrl+V reads files, pictures and text from the latest copy. |
 | `src/markup.rs` | WhatsApp text formatting and links. |
-| `src/playback.rs`, `src/playback/` | Videos, GIFs and animated stickers: Media Foundation decoding, sound through `cpal`, frame pacing. |
+| `src/playback.rs`, `src/playback/` | Videos, GIFs and animated stickers: Media Foundation decoding, sound through `cpal`, frame pacing; a video's length, size and thumbnail before it is sent. |
 | `src/ui/player.rs` | The viewer's play, seek and volume controls. |
+| `src/ui/attach.rs` | The paperclip's menu and its contact and location dialogs. |
+| `src/share.rs` | Contact cards (vCards) and locations to send, and reading map links and coordinates. |
+| `src/locate.rs` | Where this computer is, from Windows location services. |
 
 ## Checks
 

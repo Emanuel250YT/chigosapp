@@ -16,8 +16,8 @@ use crate::playback::pacing::plausible_time;
 use crate::playback::picture::{Layout, bgrx_image, fit_within, step_for};
 use crate::playback::sound::plausible_format;
 
-const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-const SOUND: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+pub(super) const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+pub(super) const SOUND: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
 /// Media Foundation counts time in 100-nanosecond units.
 const UNITS: f64 = 10_000_000.0;
 
@@ -89,13 +89,13 @@ fn pack(a: u32, b: u32) -> u64 {
     (u64::from(a) << 32) | u64::from(b)
 }
 
-fn unpack(value: u64) -> [u32; 2] {
+pub(super) fn unpack(value: u64) -> [u32; 2] {
     [(value >> 32) as u32, value as u32]
 }
 
 /// The picture inside a frame that is meant to be seen (frames are often padded to a multiple
 /// of 16 rows), as x, y, width, height.
-unsafe fn aperture(kind: &IMFMediaType, width: usize, height: usize) -> [usize; 4] {
+pub(super) unsafe fn aperture(kind: &IMFMediaType, width: usize, height: usize) -> [usize; 4] {
     let mut area = MFVideoArea::default();
     // SAFETY: `MFVideoArea` is plain data and the buffer is exactly its size.
     let bytes = unsafe {

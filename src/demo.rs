@@ -566,7 +566,8 @@ pub fn fill(db: &Db) {
 /// Puts the window in the state screenshots show: linked, a chat open, someone typing.
 /// `chat` picks the open chat: `group`, `docs`, `voice` or `media`; anything else opens Ana.
 /// `attach` adds files waiting to be sent, `call` a group call going on, `ring` a call ringing,
-/// `video` a video call going on and `video-ring` a video call ringing.
+/// `video` a video call going on and `video-ring` a video call ringing. `attach-menu` opens the
+/// paperclip's menu, `contact-picker` its contact picker and `location` its location dialog.
 pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.demo = true;
     // Screenshots at the normal size, unless CHIGOSAPP_DEMO_ZOOM asks for another.
@@ -600,6 +601,9 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             app.call = Some(call);
         }
         Some(scene @ ("video" | "video-ring")) => video_call(app, scene == "video-ring"),
+        Some(scene @ ("attach-menu" | "contact-picker" | "location")) => {
+            crate::ui::attach::demo(app, scene)
+        }
         _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));

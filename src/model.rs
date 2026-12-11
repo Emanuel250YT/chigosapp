@@ -146,6 +146,8 @@ pub enum Body {
     },
     Sticker {
         animated: bool,
+        /// A sound sticker: it carries a short sound that plays when it is clicked.
+        sound: bool,
     },
     Location {
         latitude: f64,

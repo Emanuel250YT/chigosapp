@@ -103,6 +103,11 @@ pub mod glyph {
     pub const ERROR: &str = "\u{E783}";
     pub const EDIT: &str = "\u{E70F}";
     pub const CAMERA: &str = "\u{E722}";
+    pub const STICKER: &str = "\u{E76E}";
+    pub const STAR: &str = "\u{E734}";
+    pub const STAR_FILLED: &str = "\u{E735}";
+    pub const ADD: &str = "\u{E710}";
+    pub const DELETE: &str = "\u{E74D}";
 }
 
 pub fn icon(size: f32) -> FontId {

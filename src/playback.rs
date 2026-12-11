@@ -62,7 +62,7 @@ mod mf {
         }
     }
 }
-mod pacing;
+pub mod pacing;
 pub mod picture;
 mod probe;
 mod sound;

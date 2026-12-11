@@ -149,6 +149,7 @@ pub fn body_of(message: &wa::Message) -> Body {
     if let Some(sticker) = message.sticker_message.as_option() {
         return Body::Sticker {
             animated: sticker.is_animated.unwrap_or(false),
+            sound: crate::stickers::sound_of(sticker).is_some(),
         };
     }
     if let Some(location) = message.location_message.as_option() {
@@ -330,6 +331,49 @@ mod tests {
             parse(&message),
             Parsed::Revoke {
                 target: "XYZ".into()
+            }
+        );
+    }
+
+    #[test]
+    fn sound_stickers_say_they_have_a_sound() {
+        let sticker = |audio: bool| {
+            let mut sticker = wa::message::StickerMessage::default();
+            sticker.is_animated = Some(true);
+            if audio {
+                let mut sound = wa::message::AudioMessage::default();
+                sound.seconds = Some(4);
+                sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+                    sound,
+                )));
+            }
+            sticker
+        };
+        // As phones send it: the sticker inside `audioStickerMessage`.
+        let mut inner = wa::Message::default();
+        inner.sticker_message = MessageField::some(sticker(true));
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(inner);
+        let mut message = wa::Message::default();
+        message.audio_sticker_message = MessageField::some(wrapper);
+        assert_eq!(
+            parse(&message),
+            Parsed::Content {
+                body: Body::Sticker {
+                    animated: true,
+                    sound: true
+                },
+                quote: None,
+                mentions: vec![]
+            }
+        );
+        let mut plain = wa::Message::default();
+        plain.sticker_message = MessageField::some(sticker(false));
+        assert_eq!(
+            body_of(&plain),
+            Body::Sticker {
+                animated: true,
+                sound: false
             }
         );
     }

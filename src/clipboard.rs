@@ -76,6 +76,16 @@ pub fn translate(app: &mut App, ctx: &egui::Context, raw: &mut RawInput) {
 }
 
 fn paste(app: &mut App, ctx: &egui::Context, raw: &mut RawInput) {
+    // The sticker maker takes a pasted picture itself; text still goes to its caption.
+    if app.stickers.maker_open() {
+        match read(true) {
+            Pasted::Files(files) => crate::ui::stickers::pasted(app, files.into_iter().next()),
+            Pasted::Image(path) => crate::ui::stickers::pasted(app, Some(path)),
+            Pasted::Text(text) => raw.events.push(Event::Paste(text)),
+            Pasted::Nothing => {}
+        }
+        return;
+    }
     let chat = app.open.clone().filter(|_| app.auth == Auth::LoggedIn);
     match read(chat.is_some()) {
         Pasted::Files(files) => app.attach(files),
@@ -123,6 +133,16 @@ fn read(attachments: bool) -> Pasted {
         }
     }
     text.map_or(Pasted::Nothing, Pasted::Text)
+}
+
+/// A copied picture for the sticker maker's Paste button: a copied file, or a copied picture
+/// saved as a PNG.
+pub fn picture() -> Option<PathBuf> {
+    match read(true) {
+        Pasted::Files(files) => files.into_iter().next(),
+        Pasted::Image(path) => Some(path),
+        Pasted::Text(_) | Pasted::Nothing => None,
+    }
 }
 
 /// Browsers put a copied picture's address next to it; that is not text anyone meant to paste.

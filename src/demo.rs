@@ -1,6 +1,7 @@
 //! `--demo`: made-up chats in an in-memory store, for screenshots and UI work without an account.
 
 pub mod docs;
+pub mod stickers;
 
 use whatsapp_rust::prelude::{MessageBuilderExt, MessageField};
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -644,6 +645,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
                 "Dale, mando el *resumen* con el _detalle_ y saco lo ~viejo~".to_owned(),
             );
         }
+        Some(scene @ ("stickers" | "sticker-maker")) => crate::ui::stickers::demo(app, scene),
         _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));

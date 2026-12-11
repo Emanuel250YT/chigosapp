@@ -103,10 +103,28 @@ pub mod glyph {
     pub const ERROR: &str = "\u{E783}";
     pub const EDIT: &str = "\u{E70F}";
     pub const CAMERA: &str = "\u{E722}";
+    /// The composer's expressions button and the emoji tab.
+    pub const SMILE: &str = "\u{E76E}";
+    /// The emoji picker's groups (the Windows emoji panel's own icons where it has them).
+    pub const LEAF: &str = "\u{EC0A}";
+    pub const PIZZA: &str = "\u{ED56}";
+    pub const GAME: &str = "\u{E7FC}";
+    pub const CAR: &str = "\u{ED57}";
+    pub const BULB: &str = "\u{EA80}";
+    pub const SYMBOLS: &str = "\u{ED58}";
+    pub const FLAG: &str = "\u{E7C1}";
 }
 
 pub fn icon(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(ICONS.into()))
+}
+
+/// Color emoji before anything else: Segoe UI draws a few emoji characters (♥, ☺) as plain
+/// symbols, which the emoji picker and big emoji messages must not show.
+pub const EMOJI: &str = "emoji-first";
+
+pub fn emoji(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(EMOJI.into()))
 }
 
 pub fn install(ctx: &egui::Context) {
@@ -176,6 +194,19 @@ pub fn install(ctx: &egui::Context) {
             .font_data
             .insert(ICONS.to_owned(), Arc::new(FontData::from_static(bytes)));
     }
+    let mut emoji_family = fallbacks.clone();
+    emoji_family.extend(
+        proportional
+            .iter()
+            .filter(|f| !fallbacks.contains(f))
+            .cloned(),
+    );
+    if regular {
+        emoji_family.insert(fallbacks.len(), "segoe".to_owned());
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name(EMOJI.into()), emoji_family);
     let mut icon_family: Vec<String> = icons.map(|_| ICONS.to_owned()).into_iter().collect();
     icon_family.extend(proportional);
     fonts

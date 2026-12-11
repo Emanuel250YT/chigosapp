@@ -256,6 +256,19 @@ pub struct Message {
     pub mentions: Vec<String>,
 }
 
+/// A GIF seen in some chat, for the GIF panel: the newest message that carried its file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeenGif {
+    pub chat: ChatId,
+    pub id: String,
+    /// Unix seconds.
+    pub ts: i64,
+    /// The small JPEG the message carried, shown until the file is downloaded.
+    pub thumb: Option<Arc<[u8]>>,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// The user part of a JID, without the device suffix: `5491112345678` for
 /// `5491112345678:3@s.whatsapp.net`.
 pub fn jid_user(jid: &str) -> &str {

@@ -18,10 +18,12 @@ pub mod attach;
 mod call;
 mod chat;
 mod docview;
+pub mod expressions;
 mod me;
 mod photo;
 mod player;
 mod profile;
+mod stickers;
 
 /// The widest and tallest texture (see Chigocord): keeps egui's font atlas from growing huge.
 pub const MAX_TEXTURE_SIDE: usize = 2048;
@@ -1060,19 +1062,19 @@ fn confirm_logout(app: &mut App, ctx: &egui::Context) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Draws the demo window frame by frame and feeds it pointer and keyboard events.
-    struct Window {
-        ctx: egui::Context,
-        app: App,
+    pub(crate) struct Window {
+        pub ctx: egui::Context,
+        pub app: App,
         /// Seconds since the first frame: scrolling animates, so the clock has to move.
         time: f64,
     }
 
     impl Window {
-        fn demo() -> Self {
+        pub fn demo() -> Self {
             let db = std::sync::Arc::new(crate::db::Db::memory().unwrap());
             crate::demo::fill(&db);
             let (commands, _) = tokio::sync::mpsc::unbounded_channel();
@@ -1092,7 +1094,7 @@ mod tests {
             window
         }
 
-        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        pub fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
             self.time += 1.0 / 30.0;
             let mut input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 820.0))),
@@ -1109,7 +1111,7 @@ mod tests {
             output
         }
 
-        fn press(&mut self, at: Pos2, pressed: bool) {
+        pub fn press(&mut self, at: Pos2, pressed: bool) {
             self.frame(vec![
                 egui::Event::PointerMoved(at),
                 egui::Event::PointerButton {

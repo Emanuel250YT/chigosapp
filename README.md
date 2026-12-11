@@ -30,6 +30,17 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   documents), contacts (one or several cards from the people you have a number for) and a location
   (where Windows location services say you are, or a pasted Google Maps link or "lat, long"; no
   maps or address lookups leave the computer).
+- The smiley button opens emoji, GIFs and stickers above the message box. Emoji: every one the
+  Windows emoji font draws, in WhatsApp's groups with a bar to jump between them, the ones you used
+  last (kept in the data folder), a skin tone choice and English search by name and keywords; a
+  click puts the emoji at the cursor. Country flags show as their two letters (the Windows emoji
+  font has no flags) and arrive as flags. GIFs: every GIF seen in any chat, newest first and each
+  file once, playing as they scroll into view; a click uploads the file again and sends it as a
+  GIF, and "From file…" sends a .gif or an H.264 .mp4. A moving .gif picked as a photo, dropped or
+  pasted also goes as a GIF (a still one goes as a photo): Media Foundation's H.264 encoder turns
+  it into the silent MP4 WhatsApp sends (at most 640 px on the long side and 60 s, each frame
+  keeping its delay on a steady frame rate). There is no web GIF search: Giphy and Tenor both need
+  an API key. Messages of one to three emoji are drawn big.
 - Delivery ticks, read receipts, "typing…", online and last seen.
 - Profile pictures, group subjects, saved contact names.
 - Voice and video calls, direct and in groups: the webcam with a self-preview, screen sharing, a
@@ -60,7 +71,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file\|emoji\|gifs` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card; `emoji`: the emoji panel searching "heart"; `gifs`: the GIF panel with made-up GIFs playing, converted from .gif at run time). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
@@ -69,8 +80,9 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 In demo runs, `CHIGOSAPP_DEMO_MEDIA=<folder>` gives the media chat real files (`gif.mp4`,
 `video.mp4`, `sticker.webp`, `photo.jpg`, plus `photo.preview.png` for the bubble); without it the
-bubbles show their thumbnails. `CHIGOSAPP_PLAYER_STATS=1` prints frames decoded, dropped and shown
-and sound frames played when a player closes.
+bubbles show their thumbnails. `CHIGOSAPP_DEMO_SEARCH=<text>` types another emoji search in the
+`emoji` scene (empty for the whole grid). `CHIGOSAPP_PLAYER_STATS=1` prints frames decoded,
+dropped and shown and sound frames played when a player closes.
 
 ## Layout
 
@@ -88,6 +100,8 @@ and sound frames played when a player closes.
 | `src/playback.rs`, `src/playback/` | Videos, GIFs and animated stickers: Media Foundation decoding, sound through `cpal`, frame pacing; a video's length, size and thumbnail before it is sent. |
 | `src/ui/player.rs` | The viewer's play, seek and volume controls. |
 | `src/ui/attach.rs` | The paperclip's menu and its contact and location dialogs. |
+| `src/ui/expressions.rs`, `src/emoji.rs`, `src/ui/stickers.rs` | The emoji, GIF and sticker panel: emoji groups, search and recent ones, and the GIFs seen in your chats. |
+| `src/playback/transcode.rs` | GIF files into the silent H.264 MP4s WhatsApp sends as GIFs (Media Foundation's Sink Writer). |
 | `src/share.rs` | Contact cards (vCards) and locations to send, and reading map links and coordinates. |
 | `src/locate.rs` | Where this computer is, from Windows location services. |
 | `src/docview.rs`, `src/docview/`, `src/ui/docview.rs` | The document viewer: what kind a file is, PDF pages rendered by `Windows.Data.Pdf` on their own thread in tiles, text decoding, and the viewer over the chat. |

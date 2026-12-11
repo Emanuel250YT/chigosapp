@@ -10,12 +10,12 @@ use std::sync::Mutex;
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
-use whatsapp_rust::prelude::ProtoMessage;
+use whatsapp_rust::prelude::{MessageExt, ProtoMessage};
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::convert::{Parsed, body_of, parse};
 use crate::model::{
-    Body, Chat, ChatKind, Message, Reaction, ReceiptCounts, Shared, Status, bare_jid,
+    Body, Chat, ChatKind, Message, Reaction, ReceiptCounts, SeenGif, Shared, Status, bare_jid,
     is_masked_number,
 };
 
@@ -100,6 +100,35 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS messages_shared ON messages (chat, shared, ts) WHERE shared > 0",
     )?;
+    let has_table = |table: &str| -> Result<bool> {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    };
+    if !has_table("gifs")? {
+        // Every GIF message by its file's SHA-256, for the GIF panel. New messages are added as
+        // they are stored; `gif_scan` says how far back the older ones still need a look
+        // ([`Db::index_gifs_chunk`]).
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE gifs (
+                 chat TEXT NOT NULL,
+                 id TEXT NOT NULL,
+                 sha256 BLOB NOT NULL,
+                 ts INTEGER NOT NULL,
+                 PRIMARY KEY (chat, id)
+             ) WITHOUT ROWID;
+             CREATE INDEX gifs_by_file ON gifs (sha256, ts);
+             CREATE TABLE gif_scan (below INTEGER NOT NULL);
+             INSERT INTO gif_scan SELECT COALESCE(MAX(rowid), 0) + 1 FROM messages;
+             COMMIT;",
+        )?;
+    }
     // Masked numbers are not names; drop the ones stored before they were recognised.
     let masked: Vec<String> = {
         let mut stmt = conn.prepare("SELECT id, name FROM chats WHERE name LIKE '+%'")?;
@@ -505,10 +534,109 @@ impl Db {
         )? as usize)
     }
 
+    /// GIFs seen in any chat, each file once (by its SHA-256) as its newest message, newest
+    /// first.
+    pub fn gifs(&self, limit: usize) -> Result<Vec<SeenGif>> {
+        let conn = self.lock();
+        // With one max(), SQLite takes the other columns from the row that holds it.
+        let mut stmt = conn.prepare(
+            "SELECT g.chat, g.id, MAX(g.ts) AS newest, m.raw FROM gifs g
+             JOIN messages m ON m.chat = g.chat AND m.id = g.id
+             WHERE m.deleted = 0
+             GROUP BY g.sha256 ORDER BY newest DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<Vec<u8>>>(3)?,
+            ))
+        })?;
+        Ok(rows
+            .flatten()
+            .map(|(chat, id, ts, raw)| {
+                let video = raw
+                    .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
+                    .and_then(|m| m.get_base_message().video_message.as_option().cloned());
+                SeenGif {
+                    chat,
+                    id,
+                    ts,
+                    thumb: video
+                        .as_ref()
+                        .and_then(|v| v.jpeg_thumbnail.clone())
+                        .filter(|t| !t.is_empty())
+                        .map(Into::into),
+                    width: video.as_ref().and_then(|v| v.width).unwrap_or(0),
+                    height: video.as_ref().and_then(|v| v.height).unwrap_or(0),
+                }
+            })
+            .collect())
+    }
+
+    /// Every message that carried the same GIF file as this one (itself included), newest first.
+    pub fn gif_copies(&self, chat: &str, id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT other.chat, other.id FROM gifs this
+             JOIN gifs other ON other.sha256 = this.sha256
+             JOIN messages m ON m.chat = other.chat AND m.id = other.id
+             WHERE this.chat = ?1 AND this.id = ?2 AND m.deleted = 0
+             ORDER BY other.ts DESC",
+        )?;
+        let rows = stmt.query_map(params![chat, id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Looks for GIFs among messages stored before the GIF list existed, `chunk` rows at a time
+    /// from the newest back. Returns how many it found, or `None` once all were looked at.
+    pub fn index_gifs_chunk(&self, chunk: i64) -> Result<Option<usize>> {
+        self.batch(|b| {
+            let below: Option<i64> = b
+                .conn
+                .query_row("SELECT below FROM gif_scan", [], |r| r.get(0))
+                .optional()?;
+            let Some(below) = below.filter(|below| *below > 1) else {
+                b.conn.execute("DELETE FROM gif_scan", [])?;
+                return Ok(None);
+            };
+            let from = (below - chunk).max(1);
+            // A GIF's `gifPlayback = true` is encoded as the bytes 0x40 0x01: only rows that
+            // hold them are decoded.
+            let rows: Vec<(String, String, i64, Vec<u8>)> = {
+                let mut stmt = b.conn.prepare_cached(
+                    "SELECT chat, id, ts, raw FROM messages
+                     WHERE rowid >= ?1 AND rowid < ?2 AND deleted = 0 AND raw IS NOT NULL
+                       AND instr(raw, X'4001') > 0",
+                )?;
+                let rows = stmt.query_map(params![from, below], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?;
+                rows.flatten().collect()
+            };
+            let mut found = 0;
+            for (chat, id, ts, raw) in rows {
+                let Some(sha) = wa::Message::decode_from_slice(&raw)
+                    .ok()
+                    .and_then(|m| gif_file(&m))
+                else {
+                    continue;
+                };
+                found += b.conn.execute(
+                    "INSERT OR IGNORE INTO gifs (chat, id, sha256, ts) VALUES (?1, ?2, ?3, ?4)",
+                    params![chat, id, sha, ts],
+                )?;
+            }
+            b.conn.execute("UPDATE gif_scan SET below = ?1", [from])?;
+            Ok(Some(found))
+        })
+    }
+
     /// Forgets everything: used when the phone unlinks this device.
     pub fn wipe(&self) -> Result<()> {
         self.lock().execute_batch(
-            "DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities;",
+            "DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities; DELETE FROM gifs; DELETE FROM gif_scan;",
         )?;
         Ok(())
     }
@@ -615,6 +743,17 @@ fn apply_edit(original: Body, edit: Body) -> Body {
     }
 }
 
+/// The file's SHA-256 when a message is a GIF (a video sent to play as one).
+pub fn gif_file(message: &wa::Message) -> Option<Vec<u8>> {
+    message
+        .get_base_message()
+        .video_message
+        .as_option()
+        .filter(|video| video.gif_playback == Some(true))
+        .and_then(|video| video.file_sha256.clone())
+        .filter(|sha| !sha.is_empty())
+}
+
 /// Where a stored protocol message belongs in "Media, links and docs".
 fn shared_of(message: &wa::Message) -> Shared {
     match parse(message) {
@@ -638,6 +777,12 @@ impl Batch<'_> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![m.chat, m.id, m.sender, m.push_name, m.from_me as i64, m.ts, m.status.code(), m.notice, raw, shared.code()],
         )? > 0;
+        if inserted && let Some(sha) = m.raw.and_then(gif_file) {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO gifs (chat, id, sha256, ts) VALUES (?1, ?2, ?3, ?4)",
+                params![m.chat, m.id, sha, m.ts],
+            )?;
+        }
         if inserted {
             let preview = match (m.notice, m.raw) {
                 (Some(notice), _) => notice.to_owned(),
@@ -993,6 +1138,12 @@ impl Batch<'_> {
             )?;
             self.conn
                 .execute("DELETE FROM reactions WHERE chat = ?1", [lid])?;
+            self.conn.execute(
+                "UPDATE OR IGNORE gifs SET chat = ?2 WHERE chat = ?1",
+                params![lid, pn],
+            )?;
+            self.conn
+                .execute("DELETE FROM gifs WHERE chat = ?1", [lid])?;
             let exists: bool = self
                 .conn
                 .query_row("SELECT 1 FROM chats WHERE id = ?1", [pn], |_| Ok(true))
@@ -1106,6 +1257,96 @@ mod tests {
             })
         })
         .unwrap();
+    }
+
+    fn gif(sha: u8, thumb: u8) -> wa::Message {
+        use whatsapp_rust::prelude::MessageField;
+        let mut message = wa::Message::default();
+        message.video_message = MessageField::some({
+            let mut video = wa::message::VideoMessage::default();
+            video.gif_playback = Some(true);
+            video.file_sha256 = Some(vec![sha; 32]);
+            video.jpeg_thumbnail = Some(vec![thumb]);
+            video.width = Some(320);
+            video.height = Some(240);
+            video
+        });
+        message
+    }
+
+    #[test]
+    fn gifs_are_listed_once_per_file_newest_first() {
+        let db = Db::memory().unwrap();
+        let (ana, group) = ("1@s.whatsapp.net", "2@g.us");
+        store_raw(&db, ana, "A", 10, &gif(1, 10));
+        store_raw(&db, group, "B", 20, &gif(2, 20));
+        // The first file again, later and in another chat: listed once, as the newer message.
+        store_raw(&db, group, "C", 30, &gif(1, 30));
+        // A video that is not a GIF, and a text.
+        let mut video = gif(3, 40);
+        video.video_message.as_option_mut().unwrap().gif_playback = Some(false);
+        store_raw(&db, ana, "V", 40, &video);
+        store(&db, ana, "T", 50, "hola");
+        let listed: Vec<(String, String, Option<u8>)> = db
+            .gifs(10)
+            .unwrap()
+            .into_iter()
+            .map(|g| (g.chat, g.id, g.thumb.map(|t| t[0])))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (group.to_owned(), "C".to_owned(), Some(30)),
+                (group.to_owned(), "B".to_owned(), Some(20)),
+            ]
+        );
+        assert_eq!(db.gifs(10).unwrap()[0].width, 320);
+        assert_eq!(
+            db.gif_copies(ana, "A").unwrap(),
+            [
+                (group.to_owned(), "C".to_owned()),
+                (ana.to_owned(), "A".to_owned())
+            ]
+        );
+        // A deleted message no longer stands for its file.
+        db.write(|b| b.set_deleted(group, "C")).unwrap();
+        assert_eq!(db.gifs(10).unwrap()[1].id, "A");
+        assert_eq!(db.gifs(1).unwrap().len(), 1);
+        db.wipe().unwrap();
+        assert!(db.gifs(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn gifs_stored_before_the_list_existed_are_found_in_chunks() {
+        let db = Db::memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        for n in 0..25u8 {
+            if n % 5 == 0 {
+                store_raw(&db, chat, &format!("G{n}"), i64::from(n), &gif(n, n));
+            } else {
+                store(&db, chat, &format!("T{n}"), i64::from(n), "texto");
+            }
+        }
+        // As a store written before the list: no GIFs known, everything still to look at.
+        db.lock()
+            .execute_batch(
+                "DELETE FROM gifs; DELETE FROM gif_scan;
+                 INSERT INTO gif_scan SELECT MAX(rowid) + 1 FROM messages;",
+            )
+            .unwrap();
+        assert!(db.gifs(10).unwrap().is_empty());
+        let mut found = 0;
+        let mut chunks = 0;
+        while let Some(count) = db.index_gifs_chunk(10).unwrap() {
+            found += count;
+            chunks += 1;
+        }
+        assert_eq!((found, chunks), (5, 3));
+        assert_eq!(db.gifs(10).unwrap().len(), 5);
+        assert_eq!(db.index_gifs_chunk(10).unwrap(), None, "done for good");
+        // New messages are listed as they are stored.
+        store_raw(&db, chat, "NEW", 99, &gif(200, 1));
+        assert_eq!(db.gifs(10).unwrap()[0].id, "NEW");
     }
 
     #[test]

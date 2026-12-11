@@ -3,7 +3,8 @@
 //!
 //! Only what is on screen plays: bubbles ask for their player or animation every frame they are
 //! drawn, and whatever was not asked for during a frame is stopped and freed at its end. At most
-//! [`MAX_GIFS`] GIFs play at once; the rest show their thumbnail.
+//! [`MAX_GIFS`] GIFs play at once in bubbles and [`MAX_TILES`] in the GIF panel; the rest show
+//! their thumbnail.
 
 #[cfg(windows)]
 mod mf;
@@ -67,6 +68,27 @@ pub mod picture;
 mod probe;
 mod sound;
 mod sticker;
+#[cfg(windows)]
+pub mod transcode;
+#[cfg(not(windows))]
+pub mod transcode {
+    //! GIF conversion uses Media Foundation's H.264 encoder, which only Windows has.
+    use std::path::Path;
+
+    pub struct Converted {
+        pub seconds: f64,
+        pub width: u32,
+        pub height: u32,
+    }
+
+    pub fn is_animated(_: &Path) -> anyhow::Result<bool> {
+        anyhow::bail!("GIF conversion needs Windows")
+    }
+
+    pub fn gif_to_mp4(_: &Path, _: &Path) -> anyhow::Result<Converted> {
+        anyhow::bail!("GIF conversion needs Windows")
+    }
+}
 mod video;
 pub mod voice;
 
@@ -88,6 +110,8 @@ pub type Key = (ChatId, String);
 
 /// GIFs playing in bubbles at the same time.
 pub const MAX_GIFS: usize = 4;
+/// GIFs playing in the GIF panel's tiles at the same time.
+pub const MAX_TILES: usize = 12;
 
 struct Used<T> {
     value: T,
@@ -103,6 +127,7 @@ impl<T> Used<T> {
 
 pub struct Playback {
     gifs: HashMap<Key, Used<Player>>,
+    tiles: HashMap<Key, Used<Player>>,
     stickers: HashMap<Key, Used<Sticker>>,
     viewer: Option<(Key, Used<Player>)>,
     /// The viewer's volume, kept between videos.
@@ -113,6 +138,7 @@ impl Default for Playback {
     fn default() -> Self {
         Self {
             gifs: HashMap::new(),
+            tiles: HashMap::new(),
             stickers: HashMap::new(),
             viewer: None,
             volume: 1.0,
@@ -130,25 +156,18 @@ impl Playback {
         path: &Path,
         size: [u32; 2],
     ) -> Option<SizedTexture> {
-        if !self.gifs.contains_key(key) {
-            if self.gifs.len() >= MAX_GIFS {
-                return None;
-            }
-            let options = Options {
-                looped: true,
-                sound: false,
-                autoplay: true,
-                max_size: size,
-                queue: 2,
-                volume: 0.0,
-            };
-            self.gifs
-                .insert(key.clone(), Used::new(Player::open(ctx, path, options)));
-        }
-        let entry = self.gifs.get_mut(key)?;
-        entry.used = true;
-        entry.value.update(ctx);
-        entry.value.texture()
+        silent_loop(&mut self.gifs, MAX_GIFS, ctx, key, path, size)
+    }
+
+    /// The same for a tile of the GIF panel, which has its own players: [`MAX_TILES`] of them.
+    pub fn tile(
+        &mut self,
+        ctx: &egui::Context,
+        key: &Key,
+        path: &Path,
+        size: [u32; 2],
+    ) -> Option<SizedTexture> {
+        silent_loop(&mut self.tiles, MAX_TILES, ctx, key, path, size)
     }
 
     /// The current frame of an animated sticker; `None` while it decodes or when it cannot be
@@ -206,6 +225,8 @@ impl Playback {
     /// Ends a frame: stops and frees what was not drawn during it.
     pub fn end_frame(&mut self) {
         self.gifs.retain(|_, entry| std::mem::take(&mut entry.used));
+        self.tiles
+            .retain(|_, entry| std::mem::take(&mut entry.used));
         self.stickers
             .retain(|_, entry| std::mem::take(&mut entry.used));
         if self
@@ -220,7 +241,38 @@ impl Playback {
     /// Stops everything (another chat opened, or logged out).
     pub fn clear(&mut self) {
         self.gifs.clear();
+        self.tiles.clear();
         self.stickers.clear();
         self.viewer = None;
     }
+}
+
+/// A looping, silent player from `players` (opened on first use unless `cap` already play): its
+/// current frame, `None` until the first one.
+fn silent_loop(
+    players: &mut HashMap<Key, Used<Player>>,
+    cap: usize,
+    ctx: &egui::Context,
+    key: &Key,
+    path: &Path,
+    size: [u32; 2],
+) -> Option<SizedTexture> {
+    if !players.contains_key(key) {
+        if players.len() >= cap {
+            return None;
+        }
+        let options = Options {
+            looped: true,
+            sound: false,
+            autoplay: true,
+            max_size: size,
+            queue: 2,
+            volume: 0.0,
+        };
+        players.insert(key.clone(), Used::new(Player::open(ctx, path, options)));
+    }
+    let entry = players.get_mut(key)?;
+    entry.used = true;
+    entry.value.update(ctx);
+    entry.value.texture()
 }

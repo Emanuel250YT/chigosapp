@@ -43,6 +43,16 @@ pub enum Command {
         /// Sent as a document even when it is a picture or a video, so it arrives untouched.
         document: bool,
     },
+    /// A GIF, sent as WhatsApp sends them: a silent MP4 uploaded fresh, playing as a GIF.
+    /// Answered with [`Event::GifSent`].
+    SendGif {
+        chat: ChatId,
+        source: GifSource,
+        caption: String,
+        quote: Option<String>,
+        /// Echoed in [`Event::GifSent`], so the GIF panel knows which send ended.
+        token: u64,
+    },
     /// One contact card, or several in one message.
     SendContacts {
         chat: ChatId,
@@ -101,6 +111,16 @@ impl Command {
                 | Command::MyProfile
         )
     }
+}
+
+/// Where a GIF to send comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GifSource {
+    /// A GIF seen in a chat: its file (downloaded first when needed) is uploaded again, never
+    /// forwarded by the old message's media reference.
+    Seen { chat: ChatId, id: String },
+    /// A `.gif` file (converted to an MP4 here) or an H.264 `.mp4`.
+    File(PathBuf),
 }
 
 /// A change to our own profile.
@@ -181,6 +201,14 @@ pub enum Event {
         what: &'static str,
         result: Result<(), String>,
     },
+    /// A [`Command::SendGif`] ended: the message is on its way (its bubble shows how it goes),
+    /// or why it could not be made.
+    GifSent {
+        token: u64,
+        result: Result<(), String>,
+    },
+    /// GIFs found among older stored messages: the GIF panel's list changed.
+    GifsFound,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +246,16 @@ pub fn store_path() -> PathBuf {
 
 pub fn media_dir() -> PathBuf {
     paths::data_dir().join("media")
+}
+
+/// Where a downloaded video (GIFs included) is kept.
+pub fn video_path(id: &str) -> PathBuf {
+    media_dir().join(format!("{}.mp4", safe_name(id)))
+}
+
+/// A message id as a file name: only its ASCII letters and digits.
+fn safe_name(id: &str) -> String {
+    id.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }
 
 pub fn avatar_dir() -> PathBuf {
@@ -258,6 +296,10 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
     if !contacts_marker().exists() && db.chats().map(|c| c.is_empty()).unwrap_or(true) {
         mark_contacts_repaired();
     }
+    tokio::task::spawn_blocking({
+        let (db, out) = (db.clone(), out.clone());
+        move || index_gifs(&db, &out)
+    });
     loop {
         match connect_once(&db, &out, &mut commands).await {
             Ok(Ended::LoggedOut) => {
@@ -280,6 +322,26 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         }
+    }
+}
+
+/// Lists the GIFs among messages stored before the GIF panel existed, a chunk at a time so the
+/// store stays free for everything else. Done once per store.
+fn index_gifs(db: &Db, out: &Out) {
+    let mut found = 0;
+    loop {
+        match db.index_gifs_chunk(5_000) {
+            Ok(Some(count)) => found += count,
+            Ok(None) => break,
+            Err(error) => {
+                paths::debug_log(&format!("store: GIF listing failed: {error:#}"));
+                break;
+            }
+        }
+    }
+    if found > 0 {
+        paths::debug_log(&format!("store: listed {found} older GIFs"));
+        out.send(Event::GifsFound);
     }
 }
 
@@ -987,11 +1049,41 @@ impl Ingest {
                 quote,
                 document,
             } => {
+                // A moving .gif goes as a GIF, like the phone sends it; a still one as a photo.
+                if !document && is_gif_file(&path) {
+                    let probed = path.clone();
+                    let animated = tokio::task::spawn_blocking(move || {
+                        crate::playback::transcode::is_animated(&probed)
+                    })
+                    .await;
+                    if matches!(animated, Ok(Ok(true))) {
+                        return self
+                            .send_gif(client, &chat, GifSource::File(path), caption, quote)
+                            .await;
+                    }
+                }
                 let mut message = self.upload(client, &path, caption, document).await?;
                 if let Some(quote) = quote {
                     message = self.quoting(&chat, &quote, message)?;
                 }
                 self.send(client, &chat, message).await
+            }
+            Command::SendGif {
+                chat,
+                source,
+                caption,
+                quote,
+                token,
+            } => {
+                let result = self
+                    .send_gif(client, &chat, source, caption, quote)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                if let Err(error) = &result {
+                    paths::debug_log(&format!("GIF not sent: {error}"));
+                }
+                self.out.send(Event::GifSent { token, result });
+                Ok(())
             }
             Command::SendContacts { chat, cards, quote } => {
                 let mut message = crate::share::contacts_message(&cards);
@@ -1160,8 +1252,19 @@ impl Ingest {
 
     /// Sends and stores a message, showing it as pending until the server takes it.
     async fn send(&self, client: &Client, chat: &str, message: wa::Message) -> Result<()> {
-        let jid: Jid = chat.parse().context("chat id")?;
         let id = client.generate_message_id();
+        self.send_as(client, chat, message, id).await
+    }
+
+    /// [`Self::send`] with the message id chosen beforehand.
+    async fn send_as(
+        &self,
+        client: &Client,
+        chat: &str,
+        message: wa::Message,
+        id: whatsapp_rust::MessageId,
+    ) -> Result<()> {
+        let jid: Jid = chat.parse().context("chat id")?;
         let me = me(client);
         let ts = paths::now_secs();
         self.db.write(|b| {
@@ -1204,6 +1307,147 @@ impl Ingest {
         Ok(())
     }
 
+    /// Sends a GIF: makes its MP4 (a copy of a seen GIF's file, a converted .gif, or an .mp4
+    /// as it is), uploads it fresh and sends it to play as a GIF. The file is kept as the new
+    /// message's download, so its bubble plays without fetching it back.
+    async fn send_gif(
+        &self,
+        client: &Client,
+        chat: &str,
+        source: GifSource,
+        caption: String,
+        quote: Option<String>,
+    ) -> Result<()> {
+        let (mp4, converted) = match source {
+            GifSource::Seen { chat, id } => (self.seen_gif_file(client, &chat, &id).await?, false),
+            GifSource::File(path) if is_gif_file(&path) => {
+                let target = gif_scratch_path()?;
+                let (from, to) = (path.clone(), target.clone());
+                let made = tokio::task::spawn_blocking(move || {
+                    crate::playback::transcode::gif_to_mp4(&from, &to)
+                })
+                .await?;
+                let made = match made {
+                    Ok(made) => made,
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&target);
+                        return Err(error.context("convert the GIF"));
+                    }
+                };
+                paths::debug_log(&format!(
+                    "GIF converted: {}x{}, {:.1} s",
+                    made.width, made.height, made.seconds
+                ));
+                (target, true)
+            }
+            GifSource::File(path) => {
+                let extension = path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                anyhow::ensure!(
+                    matches!(extension.as_str(), "mp4" | "m4v"),
+                    "GIFs can be .gif or .mp4 files"
+                );
+                (path, false)
+            }
+        };
+        let made = self.gif_message(client, &mp4, caption).await;
+        let message = match made {
+            Ok(message) => message,
+            Err(error) => {
+                if converted {
+                    let _ = std::fs::remove_file(&mp4);
+                }
+                return Err(error);
+            }
+        };
+        let message = match quote {
+            Some(quote) => self.quoting(chat, &quote, message)?,
+            None => message,
+        };
+        let id = client.generate_message_id();
+        let kept = video_path(id.as_str());
+        if let Some(dir) = kept.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let placed = if converted {
+            std::fs::rename(&mp4, &kept).or_else(|_| std::fs::copy(&mp4, &kept).map(|_| ()))
+        } else {
+            std::fs::copy(&mp4, &kept).map(|_| ())
+        };
+        if converted {
+            let _ = std::fs::remove_file(&mp4);
+        }
+        if let Err(error) = placed {
+            paths::debug_log(&format!("GIF file not kept: {error}"));
+        }
+        self.send_as(client, chat, message, id).await
+    }
+
+    /// A GIF's file on this computer: any downloaded copy of the same file, else the newest
+    /// message carrying it, downloaded now (older ones are tried when the server lost it).
+    async fn seen_gif_file(&self, client: &Client, chat: &str, id: &str) -> Result<PathBuf> {
+        let mut copies = self.db.gif_copies(chat, id)?;
+        if copies.is_empty() {
+            copies.push((chat.to_owned(), id.to_owned()));
+        }
+        if let Some(path) = copies
+            .iter()
+            .map(|(_, id)| video_path(id))
+            .find(|path| path.exists())
+        {
+            return Ok(path);
+        }
+        let mut last = None;
+        for (chat, id) in copies.into_iter().take(3) {
+            match self.download(client, &chat, &id).await {
+                Ok(path) => {
+                    self.out.send(Event::Media {
+                        chat,
+                        id,
+                        result: Ok(path.clone()),
+                    });
+                    return Ok(path);
+                }
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last
+            .unwrap_or_else(|| anyhow::anyhow!("no copy of the GIF"))
+            .context("download the GIF"))
+    }
+
+    /// Uploads an MP4 and makes it a GIF message (length, size and thumbnail read from it).
+    async fn gif_message(
+        &self,
+        client: &Client,
+        mp4: &Path,
+        caption: String,
+    ) -> Result<wa::Message> {
+        let probed = mp4.to_owned();
+        let facts = tokio::task::spawn_blocking(move || crate::playback::video_facts(&probed))
+            .await?
+            .context("WhatsApp plays only MP4 GIFs in H.264")?;
+        let data = tokio::fs::read(mp4).await.context("read the GIF")?;
+        let upload = client
+            .upload(data, MediaType::Video, Default::default())
+            .await
+            .context("upload")?;
+        let mut options = VideoOptions::default();
+        options.caption = Some(caption).filter(|c| !c.trim().is_empty());
+        options.mimetype = Some("video/mp4".to_owned());
+        options.jpeg_thumbnail = Some(facts.thumbnail);
+        options.duration_seconds = Some(facts.seconds);
+        options.gif_playback = Some(true);
+        let mut message = media::video_message(upload, options);
+        if let Some(video) = message.video_message.as_option_mut() {
+            video.width = Some(facts.width);
+            video.height = Some(facts.height);
+        }
+        Ok(message)
+    }
+
     /// Uploads a file as the message WhatsApp shows best: photos as photos, MP4 videos phones can
     /// play as videos, anything else (everything, when `document`) as a document.
     async fn upload(
@@ -1226,9 +1470,12 @@ impl Ingest {
             .unwrap_or_default();
         let caption = Some(caption).filter(|c| !c.trim().is_empty());
         let mime = mime_of(&extension);
-        if !document && matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+        // A still GIF is a photo; one that cannot be read goes as a document.
+        let still_gif = extension == "gif" && image::load_from_memory(&data).is_ok();
+        if !document && (matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") || still_gif)
+        {
             let thumbnail = thumbnail(&data);
-            // WhatsApp shows photos as JPEG; convert PNG/WebP so every phone can open them.
+            // WhatsApp shows photos as JPEG; convert PNG/WebP/GIF so every phone can open them.
             let data = if extension == "jpg" || extension == "jpeg" {
                 data
             } else {
@@ -1298,7 +1545,7 @@ impl Ingest {
         std::fs::create_dir_all(&dir)?;
         let raw = self.db.raw(chat, id)?.context("message not stored")?;
         let base = raw.get_base_message();
-        let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let safe = safe_name(id);
         let file = |extension: &str| dir.join(format!("{safe}.{extension}"));
         let (path, preview_side) = if base.image_message.as_option().is_some() {
             (file("jpg"), Some(480))
@@ -1656,6 +1903,20 @@ fn is_format_char(c: char) -> bool {
 
 /// Marks a downloaded file as coming from the internet (Mark of the Web), so Windows warns before
 /// running it and Office opens it in Protected View.
+fn is_gif_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+}
+
+/// A new file name for a GIF being converted, in a temporary folder.
+fn gif_scratch_path() -> Result<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join("chigosapp-gifs");
+    std::fs::create_dir_all(&dir)?;
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(dir.join(format!("{}-{n}.mp4", std::process::id())))
+}
+
 fn mark_from_internet(path: &Path) {
     if cfg!(windows) {
         let mut stream = path.as_os_str().to_owned();

@@ -541,41 +541,63 @@ impl App {
             .map(|name| format!("~{name}"))
     }
 
-    /// Text with each `@number` mention of a known person written `@Name`, plus the `@Name`s put
-    /// in (the bubble colors them). `mentioned` are the JIDs the message says it mentions; other
-    /// numbers are looked up as phone numbers and LIDs.
-    pub fn with_mentions(&self, text: &str, mentioned: &[String]) -> (String, Vec<String>) {
-        let tokens = mention_tokens(text);
-        if tokens.is_empty() {
-            return (text.to_owned(), Vec::new());
+    /// The `@number` mentions in `text` that name a known person, with the name to show (`@Name`,
+    /// or `@~Name` for an unverified profile name). `mentioned` are the JIDs the message says it
+    /// mentions; other numbers are looked up as phone numbers and LIDs.
+    fn mentions_in(
+        &self,
+        text: &str,
+        mentioned: &[String],
+    ) -> Vec<(std::ops::Range<usize>, String)> {
+        mention_tokens(text)
+            .into_iter()
+            .filter_map(|(range, user)| {
+                let candidates = mentioned
+                    .iter()
+                    .filter(|jid| jid_user(jid) == user)
+                    .cloned()
+                    .chain([format!("{user}@s.whatsapp.net"), format!("{user}@lid")]);
+                let name = candidates.into_iter().find_map(|jid| {
+                    if self.is_me(&jid) {
+                        Some(if self.my_name.is_empty() {
+                            "You".to_owned()
+                        } else {
+                            self.my_name.clone()
+                        })
+                    } else {
+                        self.known_name(&jid)
+                    }
+                })?;
+                Some((range, format!("@{name}")))
+            })
+            .collect()
+    }
+
+    /// For text drawn as plain text (previews, quotes): mentions replaced by names.
+    pub fn with_mentions(&self, text: &str, mentioned: &[String]) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0;
+        for (range, name) in self.mentions_in(text, mentioned) {
+            out.push_str(&text[last..range.start]);
+            out.push_str(&name);
+            last = range.end;
         }
+        out.push_str(&text[last..]);
+        out
+    }
+
+    /// For text that goes through [`crate::markup::layout`]: each mention becomes a placeholder
+    /// the layout swaps for its name only after formatting and links were read, so a name (which
+    /// its owner chooses) is never parsed as markup or as a link.
+    pub fn mention_marks(&self, text: &str, mentioned: &[String]) -> (String, Vec<String>) {
         let mut out = String::with_capacity(text.len());
         let mut names = Vec::new();
         let mut last = 0;
-        for (range, user) in tokens {
-            let candidates = mentioned
-                .iter()
-                .filter(|jid| jid_user(jid) == user)
-                .cloned()
-                .chain([format!("{user}@s.whatsapp.net"), format!("{user}@lid")]);
-            let name = candidates.into_iter().find_map(|jid| {
-                if self.is_me(&jid) {
-                    Some(if self.my_name.is_empty() {
-                        "You".to_owned()
-                    } else {
-                        self.my_name.clone()
-                    })
-                } else {
-                    self.known_name(&jid)
-                }
-            });
-            if let Some(name) = name {
-                out.push_str(&text[last..range.start]);
-                let shown = format!("@{}", name.trim_start_matches('~'));
-                out.push_str(&shown);
-                names.push(shown);
-                last = range.end;
-            }
+        for (range, name) in self.mentions_in(text, mentioned) {
+            out.push_str(&text[last..range.start]);
+            out.push_str(&crate::markup::placeholder(names.len()));
+            names.push(name);
+            last = range.end;
         }
         out.push_str(&text[last..]);
         (out, names)

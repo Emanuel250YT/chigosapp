@@ -750,7 +750,7 @@ fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64) {
             text_left += width + 6.0;
         }
         let preview = resolve_people(&chat.preview, |jid| app.person_name(jid));
-        let preview = app.with_mentions(&preview, &[]).0;
+        let preview = app.with_mentions(&preview, &[]);
         paint_text(
             ui,
             pos2(text_left, bottom_y),

@@ -131,8 +131,18 @@ pub struct Rich {
     pub links: Vec<(Range<usize>, String)>,
 }
 
-/// `mentions` are `@Name` strings to color wherever they appear.
-pub fn layout(text: &str, size: f32, color: Color32, wrap: f32, mentions: &[String]) -> Rich {
+const MARK_OPEN: char = '\u{E000}';
+const MARK_CLOSE: char = '\u{E001}';
+
+/// Stands in for the `index`th name of [`layout`]'s `names` inside the text (private-use
+/// characters, so neither formatting nor link detection reads them).
+pub fn placeholder(index: usize) -> String {
+    format!("{MARK_OPEN}{index}{MARK_CLOSE}")
+}
+
+/// Lays out WhatsApp-formatted text. Placeholders from [`placeholder`] are replaced by `names`
+/// after formatting and links were read, drawn in the mention color.
+pub fn layout(text: &str, size: f32, color: Color32, wrap: f32, names: &[String]) -> Rich {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     let mut plain = String::new();
@@ -158,22 +168,18 @@ pub fn layout(text: &str, size: f32, color: Color32, wrap: f32, mentions: &[Stri
         plain.push_str(&span.text);
         job.append(&span.text, 0.0, format);
     }
-    // Color links and mentions in place (sections are split where one starts or ends).
-    let found = links(&plain);
-    let mut tagged: Vec<std::ops::Range<usize>> = Vec::new();
-    for name in mentions.iter().filter(|n| !n.is_empty()) {
-        tagged.extend(
-            plain
-                .match_indices(name.as_str())
-                .map(|(at, n)| at..at + n.len()),
-        );
-    }
-    if !found.is_empty() || !tagged.is_empty() {
+    // Color the links in place (sections are split where a link starts or ends). A "link" that
+    // runs into a mention placeholder is not one.
+    let found: Vec<(Range<usize>, String)> = links(&plain)
+        .into_iter()
+        .filter(|(_, url)| !url.contains([MARK_OPEN, MARK_CLOSE]))
+        .collect();
+    if !found.is_empty() {
         let mut sections = Vec::new();
         for section in job.sections.drain(..) {
             let (start, end) = (section.byte_range.start.0, section.byte_range.end.0);
             let mut cuts: Vec<usize> = vec![start, end];
-            for range in found.iter().map(|(r, _)| r).chain(&tagged) {
+            for (range, _) in &found {
                 for edge in [range.start, range.end] {
                     if edge > start && edge < end {
                         cuts.push(edge);
@@ -191,23 +197,92 @@ pub fn layout(text: &str, size: f32, color: Color32, wrap: f32, mentions: &[Stri
                 {
                     piece.format.color = theme::LINK;
                     piece.format.underline = Stroke::new(1.0, theme::LINK.gamma_multiply(0.6));
-                } else if tagged
-                    .iter()
-                    .any(|range| range.start <= pair[0] && pair[1] <= range.end)
-                {
-                    piece.format.color = theme::LINK;
                 }
                 sections.push(piece);
             }
         }
         job.sections = sections;
     }
-    Rich { job, links: found }
+    if names.is_empty() || !job.text.contains(MARK_OPEN) {
+        return Rich { job, links: found };
+    }
+    swap_in_names(job, found, names)
+}
+
+/// Rebuilds the job with every placeholder replaced by its name (mention color, the surrounding
+/// font), moving link ranges by the length the names added before them.
+fn swap_in_names(job: LayoutJob, found: Vec<(Range<usize>, String)>, names: &[String]) -> Rich {
+    let mut out = job.clone();
+    out.text.clear();
+    out.sections.clear();
+    // (position in the old text, length change) for each placeholder, in order.
+    let mut shifts: Vec<(usize, isize)> = Vec::new();
+    for section in &job.sections {
+        let (start, end) = (section.byte_range.start.0, section.byte_range.end.0);
+        let mut rest = &job.text[start..end];
+        let mut at = start;
+        while let Some(open) = rest.find(MARK_OPEN) {
+            let Some(close) = rest[open..].find(MARK_CLOSE).map(|c| open + c) else {
+                break;
+            };
+            if open > 0 {
+                out.append(&rest[..open], 0.0, section.format.clone());
+            }
+            let after = close + MARK_CLOSE.len_utf8();
+            let marker = &rest[open..after];
+            let shown = rest[open + MARK_OPEN.len_utf8()..close]
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| names.get(i))
+                .map_or(marker, String::as_str);
+            let format = TextFormat {
+                font_id: section.format.font_id.clone(),
+                color: theme::LINK,
+                ..Default::default()
+            };
+            out.append(shown, 0.0, format);
+            shifts.push((at + open, shown.len() as isize - marker.len() as isize));
+            at += after;
+            rest = &rest[after..];
+        }
+        if !rest.is_empty() {
+            out.append(rest, 0.0, section.format.clone());
+        }
+    }
+    let moved = |position: usize| -> usize {
+        let shift: isize = shifts
+            .iter()
+            .filter(|(at, _)| *at < position)
+            .map(|(_, d)| d)
+            .sum();
+        position.saturating_add_signed(shift)
+    };
+    let links = found
+        .into_iter()
+        .map(|(range, url)| (moved(range.start)..moved(range.end), url))
+        .collect();
+    Rich { job: out, links }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mention_names_are_never_parsed() {
+        let names = vec!["@~*www.evil.example*".to_owned()];
+        let text = format!("hey {} see https://a.example/x", placeholder(0));
+        let rich = layout(&text, 14.0, Color32::WHITE, 300.0, &names);
+        assert_eq!(
+            rich.job.text,
+            "hey @~*www.evil.example* see https://a.example/x"
+        );
+        // Only the real link is a link, and its range moved with the name.
+        assert_eq!(rich.links.len(), 1);
+        let (range, url) = &rich.links[0];
+        assert_eq!(url, "https://a.example/x");
+        assert_eq!(&rich.job.text[range.clone()], "https://a.example/x");
+    }
 
     fn styled(text: &str) -> Vec<(String, bool, bool, bool, bool)> {
         spans(text)

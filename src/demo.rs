@@ -456,6 +456,11 @@ pub fn fill(db: &Db) {
 /// `attach` adds files waiting to be sent, `call` a group call going on, `ring` a call ringing.
 pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.demo = true;
+    // Screenshots at the normal size, unless CHIGOSAPP_DEMO_ZOOM asks for another.
+    app.zoom = std::env::var("CHIGOSAPP_DEMO_ZOOM")
+        .ok()
+        .and_then(|zoom| zoom.parse().ok())
+        .unwrap_or(1.0);
     app.auth = Auth::LoggedIn;
     app.connection = Connection::Online;
     app.me = Some(ME.to_owned());
@@ -561,20 +566,28 @@ fn voice_note(app: &mut App, ctx: &egui::Context) {
     });
 }
 
-/// `--demo-chat call`: a group call in Fútbol going on for a while, Leo talking, Sofi muted.
+/// `--demo-chat call`: a group call in Fútbol going on for a while, Leo talking, Sofi muted,
+/// Nico still ringing.
 fn group_call(app: &mut App) {
     let mixer = Arc::new(Mixer::default());
     mixer.set_volume(SOFI, 0.6);
     let mut call = CallView::new("demo".to_owned(), FUTBOL.to_owned(), true, CallPhase::Live);
     call.since = Instant::now().checked_sub(Duration::from_secs(83));
-    call.participants = [ME, LEO, SOFI, JUAN]
-        .iter()
-        .map(|jid| Participant {
-            jid: (*jid).to_owned(),
-            pn: None,
-            state: "connected".to_owned(),
-        })
-        .collect();
+    // Nico was called but has not answered: he is left out of the card.
+    call.participants = [
+        (ME, "connected"),
+        (LEO, "connected"),
+        (SOFI, "connected"),
+        (JUAN, "connected"),
+        (NICO, "ringing"),
+    ]
+    .iter()
+    .map(|(jid, state)| Participant {
+        jid: (*jid).to_owned(),
+        pn: None,
+        state: (*state).to_owned(),
+    })
+    .collect();
     call.peer_muted.insert(SOFI.to_owned());
     call.mixer = Some(mixer.clone());
     app.call = Some(call);

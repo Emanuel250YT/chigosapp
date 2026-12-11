@@ -21,6 +21,7 @@ pub const MAX_TEXTURE_SIDE: usize = 2048;
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.zoom_input(ctx);
         self.pump(ctx);
     }
 

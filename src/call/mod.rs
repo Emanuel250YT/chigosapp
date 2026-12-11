@@ -615,6 +615,15 @@ impl Calls {
                 (self.notify)(CallUpdate::Connected);
             }
             CallEvent::GroupUpdated(update) => {
+                let joined = update
+                    .participants
+                    .iter()
+                    .filter(|p| p.state.as_deref() == Some("connected"))
+                    .count();
+                paths::debug_log(&format!(
+                    "call: roster {} people, {joined} in the call",
+                    update.participants.len()
+                ));
                 let people = update
                     .participants
                     .iter()

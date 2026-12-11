@@ -122,6 +122,40 @@ pub struct App {
     pub voice: Option<VoiceNote>,
     /// An audio message to play as soon as its download finishes.
     pub play_when_ready: Option<(ChatId, String)>,
+    /// How big the whole interface is drawn (Ctrl + wheel, Ctrl + plus/minus, Ctrl + 0).
+    pub zoom: f32,
+    zoom_applied: bool,
+    zoom_save_due: Option<Instant>,
+}
+
+/// The interface can shrink to half and grow to double.
+const ZOOM_MIN: f32 = 0.5;
+const ZOOM_MAX: f32 = 2.0;
+/// One Ctrl + plus or Ctrl + minus.
+const ZOOM_STEP: f32 = 0.1;
+
+fn zoom_file() -> PathBuf {
+    paths::data_dir().join("zoom.txt")
+}
+
+/// The zoom this frame's input asks for, starting from `zoom`.
+fn wanted_zoom(ctx: &egui::Context, zoom: f32) -> f32 {
+    use egui::{Key, Modifiers};
+    ctx.input_mut(|i| {
+        let mut zoom = zoom * i.zoom_delta();
+        if i.consume_key(Modifiers::COMMAND, Key::Plus)
+            || i.consume_key(Modifiers::COMMAND, Key::Equals)
+        {
+            zoom = (zoom * 10.0).round() / 10.0 + ZOOM_STEP;
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::Minus) {
+            zoom = (zoom * 10.0).round() / 10.0 - ZOOM_STEP;
+        }
+        if i.consume_key(Modifiers::COMMAND, Key::Num0) {
+            zoom = 1.0;
+        }
+        zoom.clamp(ZOOM_MIN, ZOOM_MAX)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,6 +270,13 @@ impl App {
             call: None,
             voice: None,
             play_when_ready: None,
+            zoom: std::fs::read_to_string(zoom_file())
+                .ok()
+                .and_then(|text| text.trim().parse::<f32>().ok())
+                .filter(|zoom| zoom.is_finite())
+                .map_or(1.0, |zoom| zoom.clamp(ZOOM_MIN, ZOOM_MAX)),
+            zoom_applied: false,
+            zoom_save_due: None,
         };
         app.reload();
         app.me = app.db.my_jid();
@@ -485,6 +526,35 @@ impl App {
             }
         }
         self.reload_soon();
+    }
+
+    /// Ctrl + wheel (or a touchpad pinch), Ctrl + plus/minus and Ctrl + 0 make the whole
+    /// interface bigger or smaller; the size is kept for the next launch.
+    pub fn zoom_input(&mut self, ctx: &egui::Context) {
+        if !self.zoom_applied {
+            // Handled here instead, so the wheel works too and the size is remembered.
+            ctx.options_mut(|o| o.zoom_with_keyboard = false);
+            ctx.set_zoom_factor(self.zoom);
+            self.zoom_applied = true;
+        }
+        let zoom = wanted_zoom(ctx, self.zoom);
+        if (zoom - self.zoom).abs() > f32::EPSILON {
+            self.zoom = zoom;
+            ctx.set_zoom_factor(zoom);
+            self.zoom_save_due = Some(Instant::now() + Duration::from_millis(600));
+        }
+        if let Some(due) = self.zoom_save_due {
+            if due <= Instant::now() {
+                self.zoom_save_due = None;
+                if !self.demo
+                    && let Err(error) = std::fs::write(zoom_file(), format!("{:.3}", self.zoom))
+                {
+                    paths::debug_log(&format!("zoom: not saved: {error}"));
+                }
+            } else {
+                ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
+            }
+        }
     }
 
     fn apply_call(&mut self, ctx: &egui::Context, update: CallUpdate) {
@@ -1082,6 +1152,61 @@ fn reveal_file(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    use crate::app::{ZOOM_MAX, ZOOM_MIN, wanted_zoom};
+
+    /// The zoom one frame with `events` (Ctrl held) asks for, from `zoom`.
+    fn after(zoom: f32, events: Vec<egui::Event>) -> f32 {
+        let ctx = egui::Context::default();
+        // Ctrl goes down first, as it does on a real keyboard.
+        let mut all = vec![egui::Event::ModifiersChanged(egui::Modifiers::COMMAND)];
+        all.extend(events);
+        let input = egui::RawInput {
+            events: all,
+            ..Default::default()
+        };
+        let mut wanted = zoom;
+        let mut output = ctx.run_ui(input, |ui| wanted = wanted_zoom(ui.ctx(), zoom));
+        // No renderer here to hand the font textures to.
+        output.textures_delta.clear();
+        wanted
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }
+    }
+
+    #[test]
+    fn ctrl_plus_minus_and_zero_zoom() {
+        assert!((after(1.0, vec![key(egui::Key::Plus)]) - 1.1).abs() < 1e-4);
+        assert!((after(1.0, vec![key(egui::Key::Equals)]) - 1.1).abs() < 1e-4);
+        assert!((after(1.0, vec![key(egui::Key::Minus)]) - 0.9).abs() < 1e-4);
+        assert!((after(1.7, vec![key(egui::Key::Num0)]) - 1.0).abs() < 1e-4);
+        // Never past the limits.
+        assert!((after(2.0, vec![key(egui::Key::Plus)]) - ZOOM_MAX).abs() < 1e-4);
+        assert!((after(0.5, vec![key(egui::Key::Minus)]) - ZOOM_MIN).abs() < 1e-4);
+        // No keys, no change.
+        assert!((after(1.3, Vec::new()) - 1.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ctrl_wheel_zooms() {
+        let wheel = |y: f32| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::COMMAND,
+        };
+        assert!(after(1.0, vec![wheel(1.0)]) > 1.0);
+        assert!(after(1.0, vec![wheel(-1.0)]) < 1.0);
+    }
 
     #[test]
     fn only_harmless_kinds_open_directly() {

@@ -14,7 +14,7 @@ use whatsapp_rust::prelude::ProtoMessage;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::convert::{Parsed, body_of, parse};
-use crate::model::{Body, Chat, ChatKind, Message, Reaction, Status, bare_jid};
+use crate::model::{Body, Chat, ChatKind, Message, Reaction, ReceiptCounts, Status, bare_jid};
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -63,6 +63,13 @@ CREATE TABLE IF NOT EXISTS aliases (
     lid TEXT PRIMARY KEY,
     pn TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS receipts (
+    chat TEXT NOT NULL,
+    id TEXT NOT NULL,
+    reader TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    PRIMARY KEY (chat, id, reader)
+) WITHOUT ROWID;
 ";
 
 /// One message as stored: the envelope plus the decrypted protocol message (or a notice).
@@ -549,6 +556,41 @@ impl Batch<'_> {
         )? > 0)
     }
 
+    /// Keeps the furthest receipt one group member sent for one of our messages, and says how
+    /// many members got, read and played it so far.
+    pub fn member_receipt(
+        &self,
+        chat: &str,
+        id: &str,
+        reader: &str,
+        status: Status,
+    ) -> Result<ReceiptCounts> {
+        self.conn.execute(
+            "INSERT INTO receipts (chat, id, reader, status) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (chat, id, reader) DO UPDATE SET status = max(status, excluded.status)",
+            params![chat, id, reader, status.code()],
+        )?;
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(status >= ?3), 0), COALESCE(SUM(status >= ?4), 0),
+                    COALESCE(SUM(status >= ?5), 0)
+             FROM receipts WHERE chat = ?1 AND id = ?2",
+            params![
+                chat,
+                id,
+                Status::Delivered.code(),
+                Status::Read.code(),
+                Status::Played.code()
+            ],
+            |row| {
+                Ok(ReceiptCounts {
+                    delivered: row.get::<_, i64>(0)? as usize,
+                    read: row.get::<_, i64>(1)? as usize,
+                    played: row.get::<_, i64>(2)? as usize,
+                })
+            },
+        )?)
+    }
+
     pub fn set_reaction(&self, chat: &str, target: &str, sender: &str, emoji: &str) -> Result<()> {
         if emoji.is_empty() {
             self.conn.execute(
@@ -827,6 +869,34 @@ mod tests {
             })
         })
         .unwrap();
+    }
+
+    #[test]
+    fn member_receipts_keep_the_furthest_state_per_member() {
+        let db = Db::memory().unwrap();
+        let (group, id) = ("1@g.us", "A");
+        let counts = db
+            .write(|b| {
+                b.member_receipt(group, id, "2@s.whatsapp.net", Status::Read)?;
+                // A late "delivered" does not take Ana's "read" back.
+                b.member_receipt(group, id, "2@s.whatsapp.net", Status::Delivered)?;
+                b.member_receipt(group, id, "3@s.whatsapp.net", Status::Delivered)?;
+                b.member_receipt(group, id, "4@s.whatsapp.net", Status::Played)
+            })
+            .unwrap();
+        assert_eq!(
+            counts,
+            ReceiptCounts {
+                delivered: 3,
+                read: 2,
+                played: 1
+            }
+        );
+        let other = db
+            .write(|b| b.member_receipt(group, "B", "2@s.whatsapp.net", Status::Delivered))
+            .unwrap();
+        assert_eq!(other.delivered, 1);
+        assert_eq!(other.read, 0);
     }
 
     #[test]

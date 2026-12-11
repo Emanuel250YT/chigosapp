@@ -1,6 +1,7 @@
 //! The WhatsApp session: runs the protocol client on the background runtime, stores what arrives
 //! and tells the interface what changed. The interface talks back with [`Command`]s.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
@@ -774,20 +775,21 @@ impl Ingest {
             }
             _ => return,
         };
-        // In groups a message counts as read once anyone read it; WhatsApp waits for all, but
-        // per-member receipts are not tracked here yet.
-        let changed: Vec<String> = self
-            .db
-            .write(|b| {
-                let mut changed = Vec::new();
-                for id in &receipt.message_ids {
-                    if b.raise_status(&chat, id.as_str(), status)? {
-                        changed.push(id.to_string());
+        let changed: Vec<String> = if receipt.source.is_group || chat.ends_with("@g.us") {
+            self.group_receipt(client, &chat, receipt, status).await
+        } else {
+            self.db
+                .write(|b| {
+                    let mut changed = Vec::new();
+                    for id in &receipt.message_ids {
+                        if b.raise_status(&chat, id.as_str(), status)? {
+                            changed.push(id.to_string());
+                        }
                     }
-                }
-                Ok(changed)
-            })
-            .unwrap_or_default();
+                    Ok(changed)
+                })
+                .unwrap_or_default()
+        };
         for id in changed {
             self.out.send(Event::Changed {
                 chat: chat.clone(),
@@ -795,6 +797,62 @@ impl Ingest {
             });
         }
         self.out.send(Event::ChatChanged);
+    }
+
+    /// A group member's receipt: our message turns blue only once every member read it, so each
+    /// member's answer is kept and counted against the group's members. Returns the messages
+    /// whose ticks changed.
+    async fn group_receipt(
+        &self,
+        client: &Client,
+        chat: &str,
+        receipt: &whatsapp_rust::types::events::Receipt,
+        status: Status,
+    ) -> Vec<String> {
+        let mine: Vec<String> = [client.pn(), client.lid()]
+            .into_iter()
+            .flatten()
+            .map(|jid| jid.to_non_ad_string())
+            .collect();
+        let source = &receipt.source;
+        // The same person by number when known, so a LID and a number count once.
+        let reader = match &source.sender_alt {
+            Some(alt) if source.sender.is_lid() && !alt.is_lid() => alt.to_non_ad_string(),
+            _ => self.chat_key(client, &source.sender).await,
+        };
+        if mine.contains(&reader) || mine.contains(&source.sender.to_non_ad_string()) {
+            // Our own other devices.
+            return Vec::new();
+        }
+        // The library keeps the member list for sending, so this rarely asks the server.
+        let members = match client.groups().routing_info(&source.chat).await {
+            Ok(info) => {
+                let others: HashSet<String> = info
+                    .participants
+                    .iter()
+                    .map(|jid| jid.to_non_ad_string())
+                    .filter(|jid| !mine.contains(jid))
+                    .collect();
+                Some(others.len())
+            }
+            Err(error) => {
+                paths::debug_log(&format!("receipt: group members unknown: {error}"));
+                None
+            }
+        };
+        self.db
+            .write(|b| {
+                let mut changed = Vec::new();
+                for id in &receipt.message_ids {
+                    let counts = b.member_receipt(chat, id.as_str(), &reader, status)?;
+                    let ticks = crate::model::group_status(counts, members);
+                    if ticks > Status::Sent && b.raise_status(chat, id.as_str(), ticks)? {
+                        changed.push(id.to_string());
+                    }
+                }
+                Ok(changed)
+            })
+            .unwrap_or_default()
     }
 
     async fn command(&self, client: &Arc<Client>, command: Command) -> Result<()> {

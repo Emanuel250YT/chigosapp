@@ -160,8 +160,10 @@ fn card(app: &mut App, ctx: &egui::Context) {
     };
     // (voice key, name)
     let people: Vec<(String, String)> = if call.group {
+        // Only who is in the call: the rest of the group is still ringing or never answered.
         call.participants
             .iter()
+            .filter(|p| p.state == "connected")
             .filter(|p| !app.is_me(&p.jid) && !p.pn.as_deref().is_some_and(|pn| app.is_me(pn)))
             .map(|p| {
                 let name = app.person_name(p.pn.as_deref().unwrap_or(&p.jid));

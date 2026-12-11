@@ -329,9 +329,55 @@ pub fn phone_label(jid: &str) -> String {
     }
 }
 
+/// How many members of a group got, read and played one of our messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReceiptCounts {
+    pub delivered: usize,
+    pub read: usize,
+    pub played: usize,
+}
+
+/// The ticks of a group message once `counts` of its `members` (us not counted) answered: blue
+/// only when every one of them read it, like on the phone.
+pub fn group_status(counts: ReceiptCounts, members: Option<usize>) -> Status {
+    match members {
+        Some(members) if members > 0 => {
+            if counts.played >= members {
+                Status::Played
+            } else if counts.read >= members {
+                Status::Read
+            } else if counts.delivered >= members {
+                Status::Delivered
+            } else {
+                Status::Sent
+            }
+        }
+        // Members unknown: grey ticks at most, never blue on a guess.
+        _ if counts.delivered > 0 => Status::Delivered,
+        _ => Status::Sent,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_ticks_turn_blue_only_when_everyone_read() {
+        let counts = |delivered, read, played| ReceiptCounts {
+            delivered,
+            read,
+            played,
+        };
+        assert_eq!(group_status(counts(1, 1, 0), Some(3)), Status::Sent);
+        assert_eq!(group_status(counts(3, 2, 0), Some(3)), Status::Delivered);
+        assert_eq!(group_status(counts(3, 3, 0), Some(3)), Status::Read);
+        assert_eq!(group_status(counts(3, 3, 3), Some(3)), Status::Played);
+        // Someone left after it was sent: more answers than members still counts.
+        assert_eq!(group_status(counts(4, 4, 0), Some(3)), Status::Read);
+        assert_eq!(group_status(counts(2, 2, 0), None), Status::Delivered);
+        assert_eq!(group_status(counts(0, 0, 0), None), Status::Sent);
+    }
 
     #[test]
     fn jids_normalize() {

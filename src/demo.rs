@@ -31,6 +31,14 @@ const CAMI: &str = "5491177777777@s.whatsapp.net";
 const FUTBOL: &str = "120363000000000001@g.us";
 const TRABAJO: &str = "120363000000000002@g.us";
 const VIAJE: &str = "120363000000000003@g.us";
+/// A community and its groups, for the folder in the chat list.
+const DEVS: &str = "120363000000000010@g.us";
+const DEVS_NEWS: &str = "120363000000000011@g.us";
+const DEVS_GENERAL: &str = "120363000000000012@g.us";
+const DEVS_JOBS: &str = "120363000000000013@g.us";
+/// Someone who keeps their number private: the phone names the chat with dots.
+const MARTU: &str = "5491188888888@s.whatsapp.net";
+const CARO: &str = "5491199999999@s.whatsapp.net";
 
 fn text(body: &str) -> wa::Message {
     wa::Message::text(body)
@@ -430,6 +438,83 @@ pub fn fill(db: &Db) {
             Status::None,
         )?;
 
+        // Older photos and a link with Ana, for the info panel's media and links.
+        for (hours, color) in [
+            (80, [30, 80, 160]),
+            (79, [200, 90, 40]),
+            (78, [40, 150, 90]),
+        ] {
+            let mut picture = wa::Message::default();
+            picture.image_message = MessageField::some({
+                let mut image = wa::message::ImageMessage::default();
+                image.width = Some(1600);
+                image.height = Some(1200);
+                image.jpeg_thumbnail = Some(gradient(160, 120, color, [240, 220, 160]));
+                image
+            });
+            put(ANA, ANA, minutes(hours * 60), picture, Status::None)?;
+        }
+        put(
+            ANA,
+            ME,
+            minutes(77 * 60),
+            text("Mirá este lugar https://example.com/cabanas"),
+            Status::Read,
+        )?;
+
+        // A community: its groups sit inside one folder.
+        b.set_community_name(DEVS, Some("Devs del Norte"))?;
+        for (group, name) in [
+            (DEVS_NEWS, "Devs del Norte"),
+            (DEVS_GENERAL, "Devs del Norte - General 💬"),
+            (DEVS_JOBS, "Devs del Norte - Empleos 💼"),
+        ] {
+            b.set_chat_name(group, name)?;
+        }
+        put(
+            DEVS_GENERAL,
+            LEO,
+            minutes(15),
+            text("¿Alguien va a la meetup del viernes?"),
+            Status::None,
+        )?;
+        put(
+            DEVS_JOBS,
+            NICO,
+            minutes(150),
+            text("Buscamos dev Rust, remoto: https://example.com/empleo"),
+            Status::None,
+        )?;
+        put(
+            DEVS_NEWS,
+            SOFI,
+            minutes(60 * 30),
+            text("Bienvenidos a la comunidad 👋"),
+            Status::None,
+        )?;
+        for group in [DEVS_NEWS, DEVS_GENERAL, DEVS_JOBS] {
+            b.set_community(group, Some(DEVS))?;
+        }
+
+        b.set_push_name(MARTU, "Martu")?;
+        b.set_push_name(CARO, "Caro")?;
+        put(
+            MARTU,
+            MARTU,
+            minutes(40),
+            text("Hola! Te escribo por lo del curso"),
+            Status::None,
+        )?;
+        b.upsert_chat(&ChatMeta {
+            id: MARTU.to_owned(),
+            name: Some("+54∙∙∙∙∙∙∙∙∙88".to_owned()),
+            last_ts: 0,
+            unread: 1,
+            pinned: false,
+            archived: false,
+            muted_until: 0,
+        })?;
+
         for (chat, unread, pinned, muted) in [
             (FUTBOL, 2, false, 0),
             (TRABAJO, 12, false, -1),
@@ -497,6 +582,69 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             std::time::Instant::now() + std::time::Duration::from_secs(3600),
         ),
     );
+    info_scene(app, ctx, chat);
+}
+
+/// `profile`: Ana's info panel; `group-info`: the football group's, with members; `shared`: Ana's
+/// media; `folders`: the community folder open in the chat list.
+fn info_scene(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
+    use crate::model::{Member, ProfileInfo};
+    use crate::profile::ProfileTab;
+    let (open, info) = match chat {
+        Some("profile") | Some("shared") => (
+            ANA,
+            ProfileInfo {
+                chat: ANA.to_owned(),
+                about: Some("En la playa hasta el lunes 🏖️".to_owned()),
+                ..Default::default()
+            },
+        ),
+        Some("group-info") => {
+            let member = |jid: &str, admin: bool, owner: bool| Member {
+                jid: jid.to_owned(),
+                admin,
+                owner,
+            };
+            (
+                FUTBOL,
+                ProfileInfo {
+                    chat: FUTBOL.to_owned(),
+                    description: Some(
+                        "Jueves 21 h en la cancha del club. Avisen si no pueden venir ⚽"
+                            .to_owned(),
+                    ),
+                    created: Some(paths::now_secs() - 400 * 86_400),
+                    creator: Some(LEO.to_owned()),
+                    member_count: Some(6),
+                    members: vec![
+                        member(ME, true, false),
+                        member(LEO, true, true),
+                        member(CARO, false, false),
+                        member(JUAN, false, false),
+                        member(NICO, false, false),
+                        member(SOFI, false, false),
+                    ],
+                    ..Default::default()
+                },
+            )
+        }
+        Some("folders") => {
+            app.expanded.insert(DEVS.to_owned());
+            app.open_chat(ctx, DEVS_GENERAL.to_owned());
+            return;
+        }
+        _ => return,
+    };
+    app.open_chat(ctx, open.to_owned());
+    app.toggle_profile();
+    app.profile_arrived(info);
+    app.presence
+        .insert(ANA.to_owned(), (false, Some(paths::now_secs() - 47 * 60)));
+    if chat == Some("shared")
+        && let Some(view) = app.profile.as_mut()
+    {
+        view.tab = ProfileTab::Media;
+    }
 }
 
 /// `--demo-chat attach`: files waiting above the composer, and Ana's photo as if downloaded, so

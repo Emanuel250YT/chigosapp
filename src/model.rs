@@ -62,6 +62,8 @@ pub struct Chat {
     pub preview: String,
     pub preview_from_me: bool,
     pub preview_status: Status,
+    /// The community this group belongs to (its parent group's JID).
+    pub community: Option<ChatId>,
 }
 
 impl Chat {
@@ -316,6 +318,81 @@ pub fn resolve_people(text: &str, name: impl Fn(&str) -> String) -> String {
     out
 }
 
+/// A number the phone hides behind dots (`+54∙∙∙∙∙∙∙∙∙22`): WhatsApp names chats like that when the
+/// person keeps their number private. It is no name, so the real number or profile name shows.
+pub fn is_masked_number(name: &str) -> bool {
+    let name = name.trim();
+    name.starts_with('+')
+        && name.chars().any(|c| matches!(c, '∙' | '•' | '·'))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '∙' | '•' | '·' | '-'))
+}
+
+/// What a message adds to its chat's "Media, links and docs".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shared {
+    Nothing,
+    /// Photos, videos and GIFs.
+    Media,
+    Doc,
+    Link,
+}
+
+impl Shared {
+    pub fn of(body: &Body) -> Self {
+        match body {
+            Body::Image { .. } | Body::Video { .. } => Shared::Media,
+            Body::Document { .. } => Shared::Doc,
+            Body::Text(text) if !crate::markup::links(text).is_empty() => Shared::Link,
+            _ => Shared::Nothing,
+        }
+    }
+
+    pub fn code(self) -> i64 {
+        match self {
+            Shared::Nothing => 0,
+            Shared::Media => 1,
+            Shared::Doc => 2,
+            Shared::Link => 3,
+        }
+    }
+}
+
+/// What the profile panel shows beyond the chat list: asked from WhatsApp when the panel opens.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProfileInfo {
+    pub chat: ChatId,
+    /// A person's "About" text.
+    pub about: Option<String>,
+    /// A business account's verified name.
+    pub business: Option<String>,
+    /// A group's description.
+    pub description: Option<String>,
+    /// Unix seconds.
+    pub created: Option<i64>,
+    pub creator: Option<String>,
+    /// Members as chat keys (the phone JID when known), admins first.
+    pub members: Vec<Member>,
+    /// The server's member count, which can exceed `members` in big groups.
+    pub member_count: Option<u32>,
+    pub community: Option<ChatId>,
+    /// Only admins can send messages.
+    pub announcement: bool,
+    /// The full-size profile picture.
+    pub picture: Option<Arc<[u8]>>,
+    /// Why WhatsApp could not answer.
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub jid: String,
+    pub admin: bool,
+    /// The group's creator, shown as an admin too.
+    pub owner: bool,
+}
+
 /// `+54 9 11 1234-5678`-style text is beyond us without a numbering plan; `+5491112345678` reads fine.
 /// A LID is an account number, not a phone number, so it is never shown as one.
 pub fn phone_label(jid: &str) -> String {
@@ -392,6 +469,10 @@ mod tests {
             "+5491112345678"
         );
         assert_eq!(phone_label("123456789012345@lid"), "Unknown contact");
+        assert!(is_masked_number("+54∙∙∙∙∙∙∙∙∙22"));
+        assert!(is_masked_number("+52 ••• ••• ••76"));
+        assert!(!is_masked_number("+5491112345678"));
+        assert!(!is_masked_number("Juan · Salta"));
         let tokens = mention_tokens("hola @5491112345678, mail a@1234567.com y @123");
         assert_eq!(tokens.len(), 1);
         assert_eq!(tokens[0].1, "5491112345678");

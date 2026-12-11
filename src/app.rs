@@ -126,6 +126,12 @@ pub struct App {
     pub zoom: f32,
     zoom_applied: bool,
     zoom_save_due: Option<Instant>,
+    /// The contact or group info panel.
+    pub profile: Option<crate::profile::ProfileView>,
+    /// Community names by the community's JID.
+    pub communities: HashMap<String, String>,
+    /// Communities opened like folders in the chat list.
+    pub expanded: HashSet<String>,
 }
 
 /// The interface can shrink to half and grow to double.
@@ -277,6 +283,9 @@ impl App {
                 .map_or(1.0, |zoom| zoom.clamp(ZOOM_MIN, ZOOM_MAX)),
             zoom_applied: false,
             zoom_save_due: None,
+            profile: None,
+            communities: HashMap::new(),
+            expanded: HashSet::new(),
         };
         app.reload();
         app.me = app.db.my_jid();
@@ -300,6 +309,9 @@ impl App {
         }
         if let Ok(names) = self.db.names() {
             self.names = names;
+        }
+        if let Ok(communities) = self.db.communities() {
+            self.communities = communities;
         }
         // Stored chats mean a linked account, whatever events were missed on the way.
         if !self.chats.is_empty() && self.auth != Auth::LoggedIn {
@@ -341,6 +353,8 @@ impl App {
             }
             if focused {
                 self.mark_open_chat_read();
+                // Presence only reaches an available client: ask again for the current state.
+                self.subscribe_open_chat();
             }
         }
     }
@@ -379,6 +393,9 @@ impl App {
                 self.qr = None;
                 self.pair_code = None;
                 self.reload();
+                // Asked before the connection was up, these failed: ask again now.
+                self.send(Command::Available(self.focused));
+                self.subscribe_open_chat();
             }
             Event::Disconnected(reason) => self.connection = Connection::Reconnecting(reason),
             Event::LoggedOut => {
@@ -394,6 +411,8 @@ impl App {
                 self.playback.clear();
                 self.voice = None;
                 self.call = None;
+                self.profile = None;
+                self.communities.clear();
                 self.names = Names::default();
                 self.qr = None;
                 self.pair_code = None;
@@ -434,8 +453,12 @@ impl App {
                 online,
                 last_seen,
             } => {
-                self.presence.insert(jid, (online, last_seen));
+                // "Unavailable" without a time keeps the last seen we already know.
+                let known = self.presence.get(&jid).and_then(|(_, seen)| *seen);
+                self.presence
+                    .insert(jid, (online, last_seen.filter(|t| *t > 0).or(known)));
             }
+            Event::Profile(info) => self.profile_arrived(*info),
             Event::Avatar { jid, bytes } => {
                 let uri = avatar_uri(&jid);
                 ctx.forget_image(&uri);
@@ -734,10 +757,20 @@ impl App {
         self.reload_open_chat();
         self.scroll_to_bottom = 3;
         self.focus_composer = true;
-        if ChatKind::of(&chat) == ChatKind::Direct {
+        if self.profile.as_ref().is_some_and(|p| p.chat != chat) {
+            self.profile = None;
+        }
+        self.subscribe_open_chat();
+        self.mark_open_chat_read();
+    }
+
+    /// Asks for the open person's online state and last seen.
+    fn subscribe_open_chat(&self) {
+        if let Some(chat) = self.open.clone()
+            && ChatKind::of(&chat) == ChatKind::Direct
+        {
             self.send(Command::Subscribe(chat));
         }
-        self.mark_open_chat_read();
     }
 
     pub fn reload_open_chat(&mut self) {

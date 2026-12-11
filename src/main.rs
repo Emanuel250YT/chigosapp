@@ -6,6 +6,7 @@
 
 mod app;
 mod call;
+mod clipboard;
 mod convert;
 mod db;
 mod demo;
@@ -13,6 +14,7 @@ mod markup;
 mod model;
 mod paths;
 mod playback;
+mod profile;
 mod session;
 mod theme;
 mod ui;
@@ -85,6 +87,7 @@ fn main() -> eframe::Result {
         };
         // A second connection for the window: reads never wait behind a long history write.
         let reader = Arc::new(Db::open(&path).expect("message store"));
+        clipboard::forget_old_pastes();
         let (commands, events, task) = session::start(runtime.handle(), writer, repaint.clone());
         (reader, commands, events, Some(task))
     };
@@ -98,6 +101,8 @@ fn main() -> eframe::Result {
             .with_icon(icon())
             .with_active(screenshot.is_none() && !args.iter().any(|a| a == "--no-focus")),
         centered: true,
+        // Ctrl+V pastes files and pictures too: crate::clipboard reads the keys itself.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     let result = eframe::run_native(

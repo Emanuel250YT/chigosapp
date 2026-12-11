@@ -23,6 +23,12 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   Drop files on the window to send them.
 - Delivery ticks, read receipts, "typing…", online and last seen.
 - Profile pictures, group subjects, saved contact names.
+- Contact and group info (click the chat's name): the full number, About or description, members
+  with their admins, and the chat's media, docs and links.
+- Communities: their groups sit inside one folder row in the chat list.
+- Windows clipboard keys everywhere: Ctrl+C/X/V, Shift+Delete, Ctrl+Insert, Shift+Insert. Drag
+  over messages to select their text; Ctrl+V pastes the latest copy, so copied pictures and files
+  become attachments and text goes into the message box. Ctrl+F searches the chats.
 
 ## Run
 
@@ -42,7 +48,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|profile\|group-info\|shared\|folders` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
@@ -63,6 +69,8 @@ and sound frames played when a player closes.
 | `src/convert.rs` | Protocol messages into what the window draws. |
 | `src/app.rs` | State between frames and the event pump. |
 | `src/ui.rs`, `src/ui/chat.rs` | The link screen, the chat list and the chat. |
+| `src/profile.rs`, `src/ui/profile.rs` | The contact and group info panel: what WhatsApp answers, and the chat's media, docs and links from the store. |
+| `src/clipboard.rs` | Clipboard keys; Ctrl+V reads files, pictures and text from the latest copy. |
 | `src/markup.rs` | WhatsApp text formatting and links. |
 | `src/playback.rs`, `src/playback/` | Videos, GIFs and animated stickers: Media Foundation decoding, sound through `cpal`, frame pacing. |
 | `src/ui/player.rs` | The viewer's play, seek and volume controls. |

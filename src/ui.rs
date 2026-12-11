@@ -7,6 +7,8 @@ use egui::{
     TextEdit, Ui, Vec2, pos2, vec2,
 };
 
+use std::collections::{HashMap, HashSet};
+
 use crate::app::{App, Auth, Connection, Filter, LinkMode, avatar_uri};
 use crate::model::{Chat, ChatKind, Status, resolve_people};
 use crate::session::{Activity, Command};
@@ -15,6 +17,7 @@ use crate::theme::{self, glyph};
 mod call;
 mod chat;
 mod player;
+mod profile;
 
 /// The widest and tallest texture (see Chigocord): keeps egui's font atlas from growing huge.
 pub const MAX_TEXTURE_SIDE: usize = 2048;
@@ -23,9 +26,11 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.zoom_input(ctx);
         self.pump(ctx);
+        self.poll_profile(ctx);
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        crate::clipboard::translate(self, ctx, raw_input);
         raw_input.max_texture_side = Some(
             raw_input
                 .max_texture_side
@@ -82,26 +87,27 @@ fn paint_text(
 
 /// A round profile picture, or initials on a color picked from the JID while there is none.
 pub fn avatar(app: &mut App, ui: &Ui, rect: Rect, jid: &str, title: &str) {
+    avatar_shaped(app, ui, rect, jid, title, rect.width() / 2.0);
+}
+
+/// A profile picture with rounded corners: communities are rounded squares, like on the phone.
+pub fn avatar_shaped(app: &mut App, ui: &Ui, rect: Rect, jid: &str, title: &str, radius: f32) {
     if !ui.is_rect_visible(rect) {
         return;
     }
     let bytes = if app.demo { None } else { app.avatar(jid) };
     match bytes {
         Some(bytes) => {
-            ui.painter()
-                .circle_filled(rect.center(), rect.width() / 2.0, theme::SELECTED);
+            ui.painter().rect_filled(rect, radius, theme::SELECTED);
             egui::Image::from_bytes(avatar_uri(jid), egui::load::Bytes::Shared(bytes))
-                .corner_radius(rect.width() / 2.0)
+                .corner_radius(radius)
                 .show_loading_spinner(false)
                 .paint_at(ui, rect);
         }
         None => {
             let color = theme::name_color(jid);
-            ui.painter().circle_filled(
-                rect.center(),
-                rect.width() / 2.0,
-                color.gamma_multiply(0.28),
-            );
+            ui.painter()
+                .rect_filled(rect, radius, color.gamma_multiply(0.28));
             let kind = ChatKind::of(jid);
             if kind == ChatKind::Group {
                 ui.painter().text(
@@ -566,10 +572,14 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
                 );
                 let response = ui.add(
                     TextEdit::singleline(&mut app.search)
+                        .id(egui::Id::unique("chat-search"))
                         .hint_text("Search")
                         .frame(Frame::NONE)
                         .desired_width(ui.available_width()),
                 );
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+                    response.request_focus();
+                }
                 if response.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                     app.search.clear();
                 }
@@ -645,26 +655,221 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
         });
         return;
     }
+    // Searching and the Unread and Archived lists stay flat, so nothing hides in a folder.
+    let folders = query.is_empty() && matches!(app.filter, Filter::All | Filter::Groups);
+    let items = if folders {
+        fold_communities(app, rows)
+    } else {
+        rows.into_iter()
+            .map(|(index, title)| Item::Chat(index, title, false))
+            .collect()
+    };
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show_rows(ui, 72.0, rows.len(), |ui, range| {
-            for (index, title) in rows[range].iter().cloned() {
-                let chat = app.chats[index].clone();
-                chat_row(app, ui, &chat, &title, now);
+        .show_rows(ui, 72.0, items.len(), |ui, range| {
+            for item in &items[range] {
+                match item {
+                    Item::Chat(index, title, inside) => {
+                        let chat = app.chats[*index].clone();
+                        chat_row(app, ui, &chat, title, now, *inside);
+                    }
+                    Item::Folder(folder) => folder_row(app, ui, folder, now),
+                }
             }
         });
 }
 
-fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64) {
+/// One row of the chat list.
+enum Item {
+    /// A chat (its index in `app.chats` and its title); `true` when it sits inside a community.
+    Chat(usize, String, bool),
+    Folder(Folder),
+}
+
+/// A community, listed like a folder holding its groups.
+struct Folder {
+    jid: String,
+    name: String,
+    /// The newest group first: (index in `app.chats`, title).
+    groups: Vec<(usize, String)>,
+    open: bool,
+}
+
+/// Puts each community's groups under one folder row, where its newest group would be, and lists
+/// them under it while it is open.
+fn fold_communities(app: &App, rows: Vec<(usize, String)>) -> Vec<Item> {
+    let mut groups: HashMap<&str, Vec<(usize, String)>> = HashMap::new();
+    for (index, title) in &rows {
+        if let Some(community) = app.chats[*index].community.as_deref() {
+            groups
+                .entry(community)
+                .or_default()
+                .push((*index, title.clone()));
+        }
+    }
+    let mut placed: HashSet<&str> = HashSet::new();
+    let mut items = Vec::with_capacity(rows.len());
+    for (index, title) in rows {
+        let Some(community) = app.chats[index].community.as_deref() else {
+            items.push(Item::Chat(index, title, false));
+            continue;
+        };
+        if !placed.insert(community) {
+            continue;
+        }
+        let groups = groups.remove(community).unwrap_or_default();
+        let open = app.expanded.contains(community);
+        let inside: Vec<Item> = if open {
+            groups
+                .iter()
+                .map(|(index, title)| Item::Chat(*index, title.clone(), true))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        items.push(Item::Folder(Folder {
+            jid: community.to_owned(),
+            name: app
+                .communities
+                .get(community)
+                .cloned()
+                .unwrap_or_else(|| "Community".to_owned()),
+            groups,
+            open,
+        }));
+        items.extend(inside);
+    }
+    items
+}
+
+fn folder_row(app: &mut App, ui: &mut Ui, folder: &Folder, now: i64) {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::click());
-    let selected = app.open.as_deref() == Some(chat.id.as_str());
-    if selected {
-        ui.painter().rect_filled(rect, 0.0, theme::SELECTED);
-    } else if response.hovered() {
+    if response.hovered() {
         ui.painter().rect_filled(rect, 0.0, theme::HOVER);
     }
     let picture =
         Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), vec2(48.0, 48.0));
+    avatar_shaped(app, ui, picture, &folder.jid, &folder.name, 12.0);
+
+    let left = rect.left() + 74.0;
+    let right = rect.right() - 16.0;
+    let top_y = rect.center().y - 11.0;
+    let bottom_y = rect.center().y + 12.0;
+    let newest = folder.groups.first().map(|(index, _)| &app.chats[*index]);
+    let unread: u32 = folder
+        .groups
+        .iter()
+        .map(|(index, _)| &app.chats[*index])
+        .filter(|chat| !chat.is_muted(now))
+        .map(|chat| chat.unread)
+        .sum();
+    let time = newest
+        .map(|chat| list_time(chat.last_ts))
+        .unwrap_or_default();
+    let time_rect = ui.painter().text(
+        pos2(right, top_y),
+        Align2::RIGHT_CENTER,
+        &time,
+        FontId::proportional(12.0),
+        if unread > 0 {
+            theme::ACCENT
+        } else {
+            theme::MUTED
+        },
+    );
+    paint_text(
+        ui,
+        pos2(left, top_y),
+        &folder.name,
+        theme::bold(15.5),
+        theme::BRIGHT,
+        time_rect.left() - left - 8.0,
+    );
+
+    let mut x = right;
+    let chevron = if folder.open {
+        glyph::CHEVRON_DOWN
+    } else {
+        glyph::CHEVRON_RIGHT
+    };
+    let chevron_rect = ui.painter().text(
+        pos2(x, bottom_y),
+        Align2::RIGHT_CENTER,
+        chevron,
+        theme::icon(12.0),
+        theme::MUTED,
+    );
+    x = chevron_rect.left() - 8.0;
+    if unread > 0 {
+        let text = if unread > 999 {
+            "999+".to_owned()
+        } else {
+            unread.to_string()
+        };
+        let width = 20.0f32.max(10.0 + 7.0 * text.len() as f32);
+        let badge = Rect::from_center_size(pos2(x - width / 2.0, bottom_y), vec2(width, 20.0));
+        ui.painter().rect_filled(badge, 10.0, theme::ACCENT);
+        ui.painter().text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            text,
+            theme::bold(11.5),
+            theme::CHAT,
+        );
+        x = badge.left() - 6.0;
+    }
+    // Closed, it says where the latest message is; open, how many groups it holds.
+    let summary = match (folder.open, newest) {
+        (false, Some(chat)) => {
+            let group = &folder.groups[0].1;
+            let preview = resolve_people(&chat.preview, |jid| app.person_name(jid));
+            let preview = app.with_mentions(&preview, &[]);
+            format!("{group}: {preview}")
+        }
+        _ => {
+            let n = folder.groups.len();
+            format!("{n} group{}", if n == 1 { "" } else { "s" })
+        }
+    };
+    paint_text(
+        ui,
+        pos2(left, bottom_y),
+        &summary,
+        FontId::proportional(13.5),
+        theme::MUTED,
+        x - left - 6.0,
+    );
+    ui.painter().hline(
+        left..=rect.right(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, theme::LINE.gamma_multiply(0.6)),
+    );
+    if response.clicked() && !app.expanded.remove(&folder.jid) {
+        app.expanded.insert(folder.jid.clone());
+    }
+}
+
+fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, inside: bool) {
+    let (full, response) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::click());
+    let selected = app.open.as_deref() == Some(chat.id.as_str());
+    if selected {
+        ui.painter().rect_filled(full, 0.0, theme::SELECTED);
+    } else if response.hovered() {
+        ui.painter().rect_filled(full, 0.0, theme::HOVER);
+    }
+    // A community's groups sit a step in, behind a faint guide line.
+    let indent = if inside { 22.0 } else { 0.0 };
+    if inside {
+        ui.painter().vline(
+            full.left() + 38.0,
+            full.y_range(),
+            Stroke::new(2.0, theme::LINE),
+        );
+    }
+    let rect = Rect::from_min_max(pos2(full.left() + indent, full.top()), full.max);
+    let side = if inside { 42.0 } else { 48.0 };
+    let picture =
+        Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), vec2(side, side));
     avatar(app, ui, picture, &chat.id, title);
 
     let left = rect.left() + 74.0;
@@ -822,6 +1027,151 @@ fn confirm_logout(app: &mut App, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Draws the demo window frame by frame and feeds it pointer and keyboard events.
+    struct Window {
+        ctx: egui::Context,
+        app: App,
+        /// Seconds since the first frame: scrolling animates, so the clock has to move.
+        time: f64,
+    }
+
+    impl Window {
+        fn demo() -> Self {
+            let db = std::sync::Arc::new(crate::db::Db::memory().unwrap());
+            crate::demo::fill(&db);
+            let (commands, _) = tokio::sync::mpsc::unbounded_channel();
+            let (_, events) = std::sync::mpsc::channel();
+            let mut app = App::new(commands, events, db);
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            crate::demo::enter(&mut app, &ctx, None);
+            let mut window = Self {
+                ctx,
+                app,
+                time: 0.0,
+            };
+            for _ in 0..30 {
+                window.frame(Vec::new());
+            }
+            window
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 1.0 / 30.0;
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 820.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            // What eframe's raw input hook does in the real window.
+            crate::clipboard::translate(&mut self.app, &self.ctx, &mut input);
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input, |ui| main_view(app, ui));
+            // No renderer here to hand the textures to.
+            output.textures_delta.clear();
+            output
+        }
+
+        fn press(&mut self, at: Pos2, pressed: bool) {
+            self.frame(vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+    }
+
+    #[test]
+    fn dragging_over_messages_and_ctrl_c_copies_their_text() {
+        let mut window = Window::demo();
+        let bubble = |window: &Window, index: usize| {
+            let m = &window.app.messages[index];
+            window
+                .ctx
+                .read_response(egui::Id::unique(("bubble", &m.chat, &m.id)))
+                .expect("bubble drawn")
+                .rect
+        };
+        let count = window.app.messages.len();
+        // From the end of Ana's last message up to the start of the one three before it.
+        let from = bubble(&window, count - 1).right_center() - vec2(70.0, 4.0);
+        let to = bubble(&window, count - 3).left_top() + vec2(12.0, 12.0);
+        window.press(from, true);
+        for step in 1..=6 {
+            window.frame(vec![egui::Event::PointerMoved(
+                from.lerp(to, step as f32 / 6.0),
+            )]);
+        }
+        window.press(to, false);
+        // Ctrl+C as the keyboard sends it.
+        let output = window.frame(vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+            egui::Event::Key {
+                key: egui::Key::C,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            },
+        ]);
+        let copied = output
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .expect("Ctrl+C copied nothing");
+        assert!(copied.contains("Te dejo el link"), "{copied}");
+        assert!(copied.contains("Salimos a las 10"), "{copied}");
+    }
+
+    #[test]
+    fn community_groups_fold_into_one_row_until_opened() {
+        let mut window = Window::demo();
+        let rows = |app: &App| {
+            let rows: Vec<(usize, String)> = app
+                .chats
+                .iter()
+                .enumerate()
+                .filter(|(_, chat)| !chat.archived)
+                .map(|(index, chat)| (index, app.chat_title(chat)))
+                .collect();
+            fold_communities(app, rows)
+        };
+        let folders = |items: &[Item]| {
+            items
+                .iter()
+                .filter(|item| matches!(item, Item::Folder(_)))
+                .count()
+        };
+        let inside = |items: &[Item]| {
+            items
+                .iter()
+                .filter(|item| matches!(item, Item::Chat(_, _, true)))
+                .count()
+        };
+        let closed = rows(&window.app);
+        assert_eq!(folders(&closed), 1);
+        assert_eq!(inside(&closed), 0);
+        let Some(Item::Folder(folder)) = closed.iter().find(|i| matches!(i, Item::Folder(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(folder.name, "Devs del Norte");
+        assert_eq!(folder.groups.len(), 3);
+        window.app.expanded.insert(folder.jid.clone());
+        let open = rows(&window.app);
+        assert_eq!(inside(&open), 3);
+        assert_eq!(open.len(), closed.len() + 3);
+    }
 
     #[test]
     fn initials_from_names() {

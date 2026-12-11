@@ -14,7 +14,10 @@ use whatsapp_rust::prelude::ProtoMessage;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::convert::{Parsed, body_of, parse};
-use crate::model::{Body, Chat, ChatKind, Message, Reaction, ReceiptCounts, Status, bare_jid};
+use crate::model::{
+    Body, Chat, ChatKind, Message, Reaction, ReceiptCounts, Shared, Status, bare_jid,
+    is_masked_number,
+};
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -63,6 +66,10 @@ CREATE TABLE IF NOT EXISTS aliases (
     lid TEXT PRIMARY KEY,
     pn TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS communities (
+    jid TEXT PRIMARY KEY,
+    name TEXT
+);
 CREATE TABLE IF NOT EXISTS receipts (
     chat TEXT NOT NULL,
     id TEXT NOT NULL,
@@ -71,6 +78,40 @@ CREATE TABLE IF NOT EXISTS receipts (
     PRIMARY KEY (chat, id, reader)
 ) WITHOUT ROWID;
 ";
+
+/// Columns added after the first release, and data written before a rule changed.
+fn migrate(conn: &Connection) -> Result<()> {
+    let has = |table: &str, column: &str| -> Result<bool> {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        Ok(names.flatten().any(|name| name == column))
+    };
+    if !has("chats", "community")? {
+        conn.execute_batch("ALTER TABLE chats ADD COLUMN community TEXT")?;
+    }
+    if !has("messages", "shared")? {
+        // NULL until a profile panel sorts the message into media, docs or links.
+        conn.execute_batch("ALTER TABLE messages ADD COLUMN shared INTEGER")?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS messages_shared ON messages (chat, shared, ts) WHERE shared > 0",
+    )?;
+    // Masked numbers are not names; drop the ones stored before they were recognised.
+    let masked: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id, name FROM chats WHERE name LIKE '+%'")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.flatten()
+            .filter(|(_, name)| is_masked_number(name))
+            .map(|(id, _)| id)
+            .collect()
+    };
+    for id in masked {
+        conn.execute("UPDATE chats SET name = NULL WHERE id = ?1", [id])?;
+    }
+    Ok(())
+}
 
 /// One message as stored: the envelope plus the decrypted protocol message (or a notice).
 pub struct Stored<'a> {
@@ -119,6 +160,7 @@ impl Db {
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -128,9 +170,16 @@ impl Db {
     pub fn memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// The connection itself, for tests that set up odd states.
+    #[cfg(test)]
+    pub fn lock_for_tests(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.lock()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -152,7 +201,7 @@ impl Db {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT c.id, c.name, c.kind, c.last_ts, c.unread, c.pinned, c.archived, c.muted_until,
-                    c.preview, c.preview_from_me, m.status
+                    c.preview, c.preview_from_me, m.status, c.community
              FROM chats c LEFT JOIN messages m ON m.chat = c.id AND m.id = c.preview_id
              WHERE c.last_ts > 0
              ORDER BY c.last_ts DESC",
@@ -170,6 +219,7 @@ impl Db {
                 preview: row.get(8)?,
                 preview_from_me: row.get::<_, i64>(9)? != 0,
                 preview_status: Status::from_code(row.get::<_, Option<i64>>(10)?.unwrap_or(0)),
+                community: row.get(11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -331,10 +381,118 @@ impl Db {
             .flatten()
     }
 
+    /// Community names by the community's JID.
+    pub fn communities(&self) -> Result<HashMap<String, String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT jid, name FROM communities WHERE name IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// Sorts a chat's messages that were stored before the `shared` column into media, docs and
+    /// links, all of them. Returns how many it sorted. The panel sorts chunk by chunk instead.
+    #[cfg(test)]
+    pub fn classify_shared(&self, chat: &str) -> Result<usize> {
+        let mut before = i64::MAX;
+        let mut total = 0;
+        loop {
+            let (sorted, next) = self.classify_shared_chunk(chat, before)?;
+            if sorted == 0 {
+                return Ok(total);
+            }
+            total += sorted;
+            before = next;
+        }
+    }
+
+    /// Sorts one chunk of a chat's unsorted messages, newest first, from `before` (Unix seconds,
+    /// inclusive) back. Returns how many it sorted (0 once none are left) and where to go on.
+    /// Big groups hold hundreds of thousands of messages: the walk follows the time index, so
+    /// each chunk starts where the last one ended instead of passing over sorted rows again.
+    pub fn classify_shared_chunk(&self, chat: &str, before: i64) -> Result<(usize, i64)> {
+        const CHUNK: i64 = 2000;
+        let rows: Vec<(i64, i64, i64, Option<Vec<u8>>)> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare_cached(
+                "SELECT rowid, ts, deleted, raw FROM messages
+                 WHERE chat = ?1 AND ts <= ?2 AND shared IS NULL
+                 ORDER BY ts DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![chat, before, CHUNK], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            rows.flatten().collect()
+        };
+        let Some(next) = rows.last().map(|(_, ts, _, _)| *ts) else {
+            return Ok((0, before));
+        };
+        let kinds: Vec<(i64, i64)> = rows
+            .iter()
+            .map(|(rowid, _, deleted, raw)| {
+                let kind = match raw.as_deref().filter(|_| *deleted == 0) {
+                    Some(raw) => wa::Message::decode_from_slice(raw)
+                        .ok()
+                        .map_or(Shared::Nothing, |message| shared_of(&message)),
+                    None => Shared::Nothing,
+                };
+                (*rowid, kind.code())
+            })
+            .collect();
+        self.batch(|b| {
+            let mut stmt = b
+                .conn
+                .prepare_cached("UPDATE messages SET shared = ?2 WHERE rowid = ?1")?;
+            for (rowid, kind) in &kinds {
+                stmt.execute(params![rowid, kind])?;
+            }
+            Ok(())
+        })?;
+        Ok((kinds.len(), next))
+    }
+
+    /// A chat's newest `limit` media, docs or links, newest first.
+    pub fn shared(&self, chat: &str, kind: Shared, limit: usize) -> Result<Vec<Message>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, sender, push_name, from_me, ts, status, deleted, notice, raw, edit
+             FROM messages WHERE chat = ?1 AND shared = ?2 AND deleted = 0
+             ORDER BY ts DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![chat, kind.code(), limit as i64], |row| {
+            Ok(Row {
+                id: row.get(0)?,
+                sender: row.get(1)?,
+                push_name: row.get(2)?,
+                from_me: row.get::<_, i64>(3)? != 0,
+                ts: row.get(4)?,
+                status: Status::from_code(row.get(5)?),
+                deleted: row.get::<_, i64>(6)? != 0,
+                notice: row.get(7)?,
+                raw: row.get(8)?,
+                edit: row.get(9)?,
+            })
+        })?;
+        Ok(rows
+            .filter_map(|row| row.ok())
+            .filter_map(|row| row.into_message(chat))
+            .collect())
+    }
+
+    /// How many media, docs and links a chat holds (after [`Db::classify_shared`]).
+    pub fn shared_count(&self, chat: &str) -> Result<usize> {
+        Ok(self.lock().query_row(
+            "SELECT COUNT(*) FROM messages WHERE chat = ?1 AND shared > 0 AND deleted = 0",
+            [chat],
+            |row| row.get::<_, i64>(0),
+        )? as usize)
+    }
+
     /// Forgets everything: used when the phone unlinks this device.
     pub fn wipe(&self) -> Result<()> {
         self.lock().execute_batch(
-            "DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts;",
+            "DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities;",
         )?;
         Ok(())
     }
@@ -441,6 +599,14 @@ fn apply_edit(original: Body, edit: Body) -> Body {
     }
 }
 
+/// Where a stored protocol message belongs in "Media, links and docs".
+fn shared_of(message: &wa::Message) -> Shared {
+    match parse(message) {
+        Parsed::Content { body, .. } => Shared::of(&body),
+        _ => Shared::Nothing,
+    }
+}
+
 /// Writes inside one transaction.
 pub struct Batch<'a> {
     conn: &'a Connection,
@@ -450,10 +616,11 @@ impl Batch<'_> {
     /// Stores a message; returns false when it was already there.
     pub fn insert_message(&self, m: &Stored<'_>) -> Result<bool> {
         let raw = m.raw.map(|raw| raw.encode_to_vec());
+        let shared = m.raw.map_or(Shared::Nothing, shared_of);
         let inserted = self.conn.execute(
-            "INSERT OR IGNORE INTO messages (chat, id, sender, push_name, from_me, ts, status, notice, raw)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![m.chat, m.id, m.sender, m.push_name, m.from_me as i64, m.ts, m.status.code(), m.notice, raw],
+            "INSERT OR IGNORE INTO messages (chat, id, sender, push_name, from_me, ts, status, notice, raw, shared)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![m.chat, m.id, m.sender, m.push_name, m.from_me as i64, m.ts, m.status.code(), m.notice, raw, shared.code()],
         )? > 0;
         if inserted {
             let preview = match (m.notice, m.raw) {
@@ -503,6 +670,7 @@ impl Batch<'_> {
     }
 
     pub fn upsert_chat(&self, meta: &ChatMeta) -> Result<()> {
+        let name = meta.name.as_deref().filter(|n| !is_masked_number(n));
         self.conn.execute(
             "INSERT INTO chats (id, name, kind, last_ts, unread, pinned, archived, muted_until)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -515,7 +683,7 @@ impl Batch<'_> {
                 muted_until = excluded.muted_until",
             params![
                 meta.id,
-                meta.name,
+                name,
                 ChatKind::of(&meta.id).code(),
                 meta.last_ts,
                 meta.unread,
@@ -528,6 +696,9 @@ impl Batch<'_> {
     }
 
     pub fn set_chat_name(&self, chat: &str, name: &str) -> Result<()> {
+        if is_masked_number(name) {
+            return Ok(());
+        }
         self.conn.execute(
             "INSERT INTO chats (id, name, kind) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET name = excluded.name",
             params![chat, name, ChatKind::of(chat).code()],
@@ -544,6 +715,24 @@ impl Batch<'_> {
         self.conn.execute(
             &format!("UPDATE chats SET {column} = ?2 WHERE id = ?1"),
             params![chat, value],
+        )?;
+        Ok(())
+    }
+
+    /// Files a group under its community, or takes it out with `None`.
+    pub fn set_community(&self, group: &str, community: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE chats SET community = ?2 WHERE id = ?1",
+            params![group, community],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_community_name(&self, community: &str, name: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO communities (jid, name) VALUES (?1, ?2)
+             ON CONFLICT(jid) DO UPDATE SET name = COALESCE(excluded.name, communities.name)",
+            params![community, name],
         )?;
         Ok(())
     }
@@ -673,6 +862,9 @@ impl Batch<'_> {
     }
 
     pub fn set_saved_name(&self, jid: &str, name: &str) -> Result<()> {
+        if is_masked_number(name) {
+            return Ok(());
+        }
         self.conn.execute(
             "INSERT INTO contacts (jid, name) VALUES (?1, ?2) ON CONFLICT(jid) DO UPDATE SET name = excluded.name",
             params![jid, name],
@@ -872,6 +1064,115 @@ mod tests {
             })
         })
         .unwrap();
+    }
+
+    fn store_raw(db: &Db, chat: &str, id: &str, ts: i64, raw: &wa::Message) {
+        db.write(|b| {
+            b.insert_message(&Stored {
+                chat,
+                id,
+                sender: "1@s.whatsapp.net",
+                push_name: None,
+                from_me: false,
+                ts,
+                status: Status::None,
+                raw: Some(raw),
+                notice: None,
+            })
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn media_links_and_docs_are_sorted_and_listed_newest_first() {
+        use whatsapp_rust::prelude::MessageField;
+        let db = Db::memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        let mut photo = wa::Message::default();
+        photo.image_message = MessageField::some(wa::message::ImageMessage::default());
+        let mut doc = wa::Message::default();
+        doc.document_message = MessageField::some({
+            let mut doc = wa::message::DocumentMessage::default();
+            doc.file_name = Some("plan.pdf".to_owned());
+            doc
+        });
+        store_raw(&db, chat, "P1", 10, &photo);
+        store_raw(&db, chat, "P2", 30, &photo);
+        store_raw(&db, chat, "D1", 20, &doc);
+        store(&db, chat, "L1", 40, "mirá https://example.com/x");
+        store(&db, chat, "T1", 50, "sin enlaces");
+        // Messages stored before the column existed have no kind yet.
+        db.lock()
+            .execute(
+                "UPDATE messages SET shared = NULL WHERE id IN ('P1', 'L1')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(db.shared(chat, Shared::Media, 10).unwrap().len(), 1);
+        assert_eq!(db.classify_shared(chat).unwrap(), 2);
+        assert_eq!(db.classify_shared(chat).unwrap(), 0, "sorted once");
+        let media: Vec<String> = db
+            .shared(chat, Shared::Media, 10)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(media, ["P2", "P1"]);
+        assert_eq!(db.shared(chat, Shared::Doc, 10).unwrap()[0].id, "D1");
+        assert_eq!(db.shared(chat, Shared::Link, 10).unwrap()[0].id, "L1");
+        assert_eq!(db.shared_count(chat).unwrap(), 4);
+        db.write(|b| b.set_deleted(chat, "P2")).unwrap();
+        assert_eq!(db.shared(chat, Shared::Media, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn masked_numbers_are_never_names() {
+        let db = Db::memory().unwrap();
+        let chat = "5491111111122@s.whatsapp.net";
+        store(&db, chat, "A", 10, "hola");
+        db.write(|b| {
+            b.upsert_chat(&ChatMeta {
+                id: chat.to_owned(),
+                name: Some("+54∙∙∙∙∙∙∙∙∙22".to_owned()),
+                ..Default::default()
+            })?;
+            b.set_chat_name(chat, "+54∙∙∙∙∙∙∙∙∙22")?;
+            b.set_saved_name(chat, "+54∙∙∙∙∙∙∙∙∙22")
+        })
+        .unwrap();
+        assert_eq!(db.chat(chat).unwrap().unwrap().name, None);
+        assert!(db.names().unwrap().saved.is_empty());
+        // One stored before the rule is dropped when the store opens.
+        db.lock()
+            .execute("UPDATE chats SET name = '+54∙∙∙∙∙∙∙∙∙22'", [])
+            .unwrap();
+        migrate(&db.lock()).unwrap();
+        assert_eq!(db.chat(chat).unwrap().unwrap().name, None);
+    }
+
+    #[test]
+    fn groups_are_filed_under_their_community() {
+        let db = Db::memory().unwrap();
+        store(&db, "10@g.us", "A", 10, "hola");
+        db.write(|b| {
+            b.set_community_name("1@g.us", Some("Devs"))?;
+            b.set_community_name("1@g.us", None)?;
+            b.set_community("10@g.us", Some("1@g.us"))
+        })
+        .unwrap();
+        assert_eq!(
+            db.chat("10@g.us").unwrap().unwrap().community.as_deref(),
+            Some("1@g.us")
+        );
+        assert_eq!(
+            db.communities().unwrap().get("1@g.us").map(String::as_str),
+            Some("Devs"),
+            "a later unnamed sighting keeps the name"
+        );
+        db.write(|b| b.set_community("10@g.us", None)).unwrap();
+        assert_eq!(db.chat("10@g.us").unwrap().unwrap().community, None);
+        db.wipe().unwrap();
+        assert!(db.communities().unwrap().is_empty());
     }
 
     #[test]

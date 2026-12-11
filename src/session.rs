@@ -23,7 +23,7 @@ use whatsapp_rust::{
 
 use crate::convert::{self, Parsed};
 use crate::db::{ChatFlag, ChatMeta, Db, Stored};
-use crate::model::{ChatId, ChatKind, Message, Status, bare_jid};
+use crate::model::{ChatId, ChatKind, Member, Message, ProfileInfo, Status, bare_jid};
 use crate::paths;
 
 #[derive(Debug)]
@@ -64,6 +64,8 @@ pub enum Command {
     PairPhone(String),
     Logout,
     Call(crate::call::CallCommand),
+    /// A person's About and big picture, or a group's description and members.
+    Profile(ChatId),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -77,6 +79,7 @@ impl Command {
                 | Command::Subscribe(_)
                 | Command::Available(_)
                 | Command::MarkRead { .. }
+                | Command::Profile(_)
         )
     }
 }
@@ -130,6 +133,7 @@ pub enum Event {
     },
     Notice(String),
     Call(crate::call::CallUpdate),
+    Profile(Box<ProfileInfo>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -612,8 +616,23 @@ impl Ingest {
             Ok(groups) => {
                 let _ = self.db.write(|b| {
                     for group in &groups {
-                        if let Some(subject) = group.subject.as_deref().filter(|s| !s.is_empty()) {
-                            b.set_chat_name(&group.id.to_non_ad_string(), subject)?;
+                        let id = group.id.to_non_ad_string();
+                        let subject = group.subject.as_deref().filter(|s| !s.is_empty());
+                        if let Some(subject) = subject {
+                            b.set_chat_name(&id, subject)?;
+                        }
+                        // Groups of a community are listed inside it, like a folder.
+                        match &group.hierarchy {
+                            whatsapp_rust::GroupHierarchy::Community => {
+                                b.set_community_name(&id, subject)?;
+                                b.set_community(&id, None)?;
+                            }
+                            whatsapp_rust::GroupHierarchy::Subgroup { parent, .. } => {
+                                let parent = parent.to_non_ad_string();
+                                b.set_community_name(&parent, None)?;
+                                b.set_community(&id, Some(&parent))?;
+                            }
+                            _ => b.set_community(&id, None)?,
                         }
                     }
                     Ok(())
@@ -865,6 +884,11 @@ impl Ingest {
                 self.send(client, &chat, message).await
             }
             Command::Call(call) => self.calls.command(client, call).await,
+            Command::Profile(chat) => {
+                let info = self.profile(client, &chat).await;
+                self.out.send(Event::Profile(Box::new(info)));
+                Ok(())
+            }
             Command::SendFile {
                 chat,
                 path,
@@ -1174,6 +1198,107 @@ impl Ingest {
         Ok(path)
     }
 
+    /// What the profile panel shows that only WhatsApp knows. Failures land in `error`, so the
+    /// panel still shows what the store has.
+    async fn profile(&self, client: &Client, chat: &str) -> ProfileInfo {
+        let mut info = ProfileInfo {
+            chat: chat.to_owned(),
+            ..Default::default()
+        };
+        let Ok(jid) = chat.parse::<Jid>() else {
+            info.error = Some("Not a chat address".to_owned());
+            return info;
+        };
+        match ChatKind::of(chat) {
+            ChatKind::Group => match client.groups().fetch_metadata(&jid).await {
+                Ok(mut meta) => {
+                    client
+                        .groups()
+                        .resolve_participant_addresses(&mut meta)
+                        .await;
+                    info.description = meta.description.clone().filter(|d| !d.trim().is_empty());
+                    info.created = meta.creation_time.map(|t| t as i64);
+                    if let Some(creator) = meta.creator_pn.as_ref().or(meta.creator.as_ref()) {
+                        info.creator = Some(self.chat_key(client, creator).await);
+                    }
+                    info.community = meta.parent_group_jid.as_ref().map(|j| j.to_non_ad_string());
+                    info.announcement = meta.is_announcement;
+                    let mut members = Vec::with_capacity(meta.participants.len());
+                    for participant in &meta.participants {
+                        let jid = match &participant.phone_number {
+                            Some(pn) => pn.to_non_ad_string(),
+                            None => self.chat_key(client, &participant.jid).await,
+                        };
+                        members.push(Member {
+                            jid,
+                            admin: participant.participant_type.is_admin(),
+                            owner: participant.participant_type
+                                == whatsapp_rust::ParticipantType::SuperAdmin,
+                        });
+                    }
+                    // Admins first, like the phone; the window sorts the rest by name.
+                    members.sort_by_key(|m| (!m.owner, !m.admin));
+                    info.member_count = meta.participant_count.or(Some(members.len() as u32));
+                    info.members = members;
+                }
+                Err(error) => info.error = Some(format!("{error}")),
+            },
+            ChatKind::Direct => {
+                match client
+                    .contacts()
+                    .get_user_info(std::slice::from_ref(&jid))
+                    .await
+                {
+                    Ok(users) => {
+                        if let Some(user) = users.into_values().next() {
+                            info.about = user.status.filter(|s| !s.trim().is_empty());
+                            info.business = user
+                                .verified_name
+                                .and_then(|v| v.name)
+                                .filter(|n| !n.trim().is_empty());
+                        }
+                    }
+                    Err(error) => info.error = Some(format!("{error}")),
+                }
+            }
+            _ => {}
+        }
+        match self.big_picture(client, chat, &jid).await {
+            Ok(picture) => info.picture = picture.map(Arc::from),
+            Err(error) => paths::debug_log(&format!("profile picture: {error:#}")),
+        }
+        info
+    }
+
+    /// The full-size profile picture (the list uses the small preview).
+    async fn big_picture(&self, client: &Client, chat: &str, jid: &Jid) -> Result<Option<Vec<u8>>> {
+        let target = if ChatKind::of(chat) == ChatKind::Group {
+            ProfilePictureTarget::Group(jid)
+        } else {
+            ProfilePictureTarget::Contact(jid)
+        };
+        let lookup = client
+            .pictures()
+            .lookup(ProfilePictureRequest::new(target, ProfilePictureType::Full))
+            .await?;
+        let ProfilePictureLookup::Found(picture) = lookup else {
+            return Ok(None);
+        };
+        let response = client
+            .http_client()
+            .execute(whatsapp_rust::wacore::net::HttpRequest::get(
+                picture.url.clone(),
+            ))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(
+            response.status_code == 200,
+            "picture download: HTTP {}",
+            response.status_code
+        );
+        Ok(Some(response.body).filter(|b| !b.is_empty()))
+    }
+
     async fn avatar(&self, client: &Client, jid: &str) -> Result<Option<Vec<u8>>> {
         let path = avatar_dir().join(avatar_file(jid));
         if let Ok(bytes) = std::fs::read(&path) {
@@ -1367,9 +1492,21 @@ fn thumbnail(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn to_jpeg(data: &[u8]) -> Result<Vec<u8>> {
-    let image = image::load_from_memory(data)
-        .context("decode picture")?
-        .to_rgb8();
+    let picture = image::load_from_memory(data).context("decode picture")?;
+    // JPEG has no transparency: see-through parts turn white, as on the phone, not black.
+    let image = if picture.color().has_alpha() {
+        let rgba = picture.to_rgba8();
+        let mut rgb = image::RgbImage::new(rgba.width(), rgba.height());
+        for (out, pixel) in rgb.pixels_mut().zip(rgba.pixels()) {
+            let alpha = u32::from(pixel[3]);
+            for c in 0..3 {
+                out[c] = ((u32::from(pixel[c]) * alpha + 255 * (255 - alpha)) / 255) as u8;
+            }
+        }
+        rgb
+    } else {
+        picture.to_rgb8()
+    };
     let mut out = std::io::Cursor::new(Vec::new());
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 88).encode_image(&image)?;
     Ok(out.into_inner())

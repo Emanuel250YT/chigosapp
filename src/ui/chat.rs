@@ -31,6 +31,16 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         .unwrap_or_else(|| Chat::new(chat_id.clone()));
     let title = app.chat_title(&chat);
 
+    // The info panel takes the right side, next to the header and the composer too.
+    if app.profile.as_ref().is_some_and(|p| p.chat == chat_id) {
+        let width = (ui.max_rect().width() * 0.4).clamp(320.0, 420.0);
+        egui::Panel::right("profile")
+            .exact_size(width)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(fill(theme::LIST))
+            .show(ui, |ui| crate::ui::profile::panel(app, ui, &chat, &title));
+    }
     egui::Panel::top("chat-header")
         .exact_size(60.0)
         .show_separator_line(false)
@@ -152,6 +162,17 @@ fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
             );
         }
     }
+    // The picture and the name open the info panel, like on WhatsApp.
+    let info = Rect::from_min_max(rect.min, pos2(rect.right() - 140.0, rect.max.y));
+    let response = ui
+        .interact(info, egui::Id::unique("chat-info"), Sense::click())
+        .on_hover_text("Contact info");
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if response.clicked() {
+        app.toggle_profile();
+    }
     crate::ui::call::header_button(app, ui, chat, rect);
 }
 
@@ -187,7 +208,7 @@ fn subtitle(app: &App, chat: &Chat, title: &str) -> Option<(String, Color32)> {
     }
 }
 
-fn last_seen(ts: i64) -> String {
+pub(super) fn last_seen(ts: i64) -> String {
     let Some(time) = Local.timestamp_opt(ts, 0).single() else {
         return String::new();
     };
@@ -336,7 +357,7 @@ fn fit(width: u32, height: u32, max_w: f32, max_h: f32) -> Vec2 {
 }
 
 /// A thumbnail's width and height, read from its header (bubbles ask every frame).
-fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(super) fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
@@ -344,7 +365,7 @@ fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
         .ok()
 }
 
-fn size_label(bytes: u64) -> String {
+pub(super) fn size_label(bytes: u64) -> String {
     match bytes {
         0 => String::new(),
         b if b < 1024 => format!("{b} B"),
@@ -578,10 +599,11 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
         );
         avatar(app, ui, picture, &jid, &title);
     }
+    // Dragging selects the text, across bubbles too; Ctrl+C copies it.
     let response = ui.interact(
         rect,
         egui::Id::unique(("bubble", &m.chat, &m.id)),
-        Sense::click(),
+        Sense::click_and_drag(),
     );
 
     // ---- Paint ----
@@ -697,7 +719,14 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
-        ui.painter().galley(origin, galley, theme::TEXT);
+        egui::text_selection::LabelSelectionState::label_text_selection(
+            ui,
+            &response,
+            origin,
+            galley,
+            theme::TEXT,
+            Stroke::NONE,
+        );
         y += h;
     }
     let _ = y;
@@ -1196,6 +1225,12 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
                 open_file(&path);
                 ui.close();
             }
+            if matches!(m.body, Body::Image { .. } | Body::Sticker { .. })
+                && ui.button("Copy image").clicked()
+            {
+                copy_image(ui.ctx(), &path);
+                ui.close();
+            }
             if ui.button("Save as…").clicked() {
                 save_as(&path);
                 ui.close();
@@ -1212,6 +1247,21 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
         .map(|t| t.format("%d/%m/%Y %H:%M").to_string())
         .unwrap_or_default();
     ui.label(RichText::new(when).size(11.5).color(theme::FAINT));
+}
+
+/// Puts a downloaded picture on the clipboard, replacing whatever was copied before.
+fn copy_image(ctx: &egui::Context, path: &std::path::Path) {
+    match image::open(path) {
+        Ok(picture) => {
+            let rgba = picture.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            ctx.copy_image(egui::ColorImage::from_rgba_unmultiplied(
+                size,
+                rgba.as_raw(),
+            ));
+        }
+        Err(error) => crate::paths::debug_log(&format!("copy image: {error}")),
+    }
 }
 
 fn save_as(path: &std::path::Path) {
@@ -1486,10 +1536,12 @@ fn viewer(app: &mut App, ctx: &egui::Context) {
     let Some((chat, id)) = app.viewer.clone() else {
         return;
     };
+    // Opened from the chat, or from the info panel's media.
     let Some(message) = app
         .messages
         .iter()
         .find(|m| m.chat == chat && m.id == id)
+        .or_else(|| app.profile.as_ref().and_then(|p| p.message(&chat, &id)))
         .cloned()
     else {
         app.viewer = None;

@@ -374,7 +374,8 @@ impl App {
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if focused != self.focused {
             self.focused = focused;
-            if self.auth == Auth::LoggedIn {
+            // Before the connection is up it would only fail; `Connected` sends it then.
+            if self.auth == Auth::LoggedIn && self.connection == Connection::Online {
                 self.send(Command::Available(focused));
             }
             if focused {
@@ -809,6 +810,10 @@ impl App {
 
     /// Asks for the open person's online state and last seen.
     fn subscribe_open_chat(&self) {
+        // Before the connection is up it would only fail; `Connected` asks again.
+        if self.connection != Connection::Online {
+            return;
+        }
         if let Some(chat) = self.open.clone()
             && ChatKind::of(&chat) == ChatKind::Direct
         {

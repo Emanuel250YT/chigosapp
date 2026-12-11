@@ -89,6 +89,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has("chats", "community")? {
         conn.execute_batch("ALTER TABLE chats ADD COLUMN community TEXT")?;
     }
+    if !has("communities", "announcements")? {
+        // The community's announcements group: its picture stands in for the community's.
+        conn.execute_batch("ALTER TABLE communities ADD COLUMN announcements TEXT")?;
+    }
     if !has("messages", "shared")? {
         // NULL until a profile panel sorts the message into media, docs or links.
         conn.execute_batch("ALTER TABLE messages ADD COLUMN shared INTEGER")?;
@@ -385,6 +389,18 @@ impl Db {
     pub fn communities(&self) -> Result<HashMap<String, String>> {
         let conn = self.lock();
         let mut stmt = conn.prepare("SELECT jid, name FROM communities WHERE name IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.flatten().collect())
+    }
+
+    /// Each community's announcements group, by the community's JID.
+    pub fn announcement_groups(&self) -> Result<HashMap<String, String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT jid, announcements FROM communities WHERE announcements IS NOT NULL",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -733,6 +749,15 @@ impl Batch<'_> {
             "INSERT INTO communities (jid, name) VALUES (?1, ?2)
              ON CONFLICT(jid) DO UPDATE SET name = COALESCE(excluded.name, communities.name)",
             params![community, name],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_announcement_group(&self, community: &str, group: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO communities (jid, announcements) VALUES (?1, ?2)
+             ON CONFLICT(jid) DO UPDATE SET announcements = excluded.announcements",
+            params![community, group],
         )?;
         Ok(())
     }
@@ -1157,9 +1182,17 @@ mod tests {
         db.write(|b| {
             b.set_community_name("1@g.us", Some("Devs"))?;
             b.set_community_name("1@g.us", None)?;
-            b.set_community("10@g.us", Some("1@g.us"))
+            b.set_community("10@g.us", Some("1@g.us"))?;
+            b.set_announcement_group("1@g.us", "10@g.us")
         })
         .unwrap();
+        assert_eq!(
+            db.announcement_groups()
+                .unwrap()
+                .get("1@g.us")
+                .map(String::as_str),
+            Some("10@g.us")
+        );
         assert_eq!(
             db.chat("10@g.us").unwrap().unwrap().community.as_deref(),
             Some("1@g.us")

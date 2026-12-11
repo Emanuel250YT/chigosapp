@@ -130,6 +130,8 @@ pub struct App {
     pub profile: Option<crate::profile::ProfileView>,
     /// Community names by the community's JID.
     pub communities: HashMap<String, String>,
+    /// Each community's announcements group, whose picture stands in for the community's.
+    pub announcement_groups: HashMap<String, String>,
     /// Communities opened like folders in the chat list.
     pub expanded: HashSet<String>,
 }
@@ -296,6 +298,7 @@ impl App {
             zoom_save_due: None,
             profile: None,
             communities: HashMap::new(),
+            announcement_groups: HashMap::new(),
             expanded: HashSet::new(),
         };
         app.reload();
@@ -323,6 +326,9 @@ impl App {
         }
         if let Ok(communities) = self.db.communities() {
             self.communities = communities;
+        }
+        if let Ok(groups) = self.db.announcement_groups() {
+            self.announcement_groups = groups;
         }
         // Stored chats mean a linked account, whatever events were missed on the way.
         if !self.chats.is_empty() && self.auth != Auth::LoggedIn {

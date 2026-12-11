@@ -627,10 +627,13 @@ impl Ingest {
                                 b.set_community_name(&id, subject)?;
                                 b.set_community(&id, None)?;
                             }
-                            whatsapp_rust::GroupHierarchy::Subgroup { parent, .. } => {
+                            whatsapp_rust::GroupHierarchy::Subgroup { parent, kind } => {
                                 let parent = parent.to_non_ad_string();
                                 b.set_community_name(&parent, None)?;
                                 b.set_community(&id, Some(&parent))?;
+                                if *kind == whatsapp_rust::SubgroupKind::Announcement {
+                                    b.set_announcement_group(&parent, &id)?;
+                                }
                             }
                             _ => b.set_community(&id, None)?,
                         }

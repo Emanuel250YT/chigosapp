@@ -495,6 +495,7 @@ pub fn fill(db: &Db) {
         for group in [DEVS_NEWS, DEVS_GENERAL, DEVS_JOBS] {
             b.set_community(group, Some(DEVS))?;
         }
+        b.set_announcement_group(DEVS, DEVS_NEWS)?;
 
         b.set_push_name(MARTU, "Martu")?;
         b.set_push_name(CARO, "Caro")?;

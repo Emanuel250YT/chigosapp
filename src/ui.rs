@@ -749,7 +749,13 @@ fn folder_row(app: &mut App, ui: &mut Ui, folder: &Folder, now: i64) {
     }
     let picture =
         Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), vec2(48.0, 48.0));
-    avatar_shaped(app, ui, picture, &folder.jid, &folder.name, 12.0);
+    // Most communities answer without a picture of their own; their announcements group carries
+    // the same one.
+    let picture_jid = match app.announcement_groups.get(&folder.jid).cloned() {
+        Some(group) if app.avatar(&folder.jid).is_none() => group,
+        _ => folder.jid.clone(),
+    };
+    avatar_shaped(app, ui, picture, &picture_jid, &folder.name, 12.0);
 
     let left = rect.left() + 74.0;
     let right = rect.right() - 16.0;

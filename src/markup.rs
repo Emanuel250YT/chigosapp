@@ -1,10 +1,11 @@
 //! WhatsApp's text formatting: *bold*, _italic_, ~strike~, ```monospace``` and `inline code`,
-//! plus clickable links.
+//! "> " quotes, "* " / "- " bullets and "1. " numbered lists, plus clickable links.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, FontFamily, FontId, Stroke};
+use egui::{Color32, FontFamily, FontId, Galley, Rect, Stroke, pos2, vec2};
 
 use crate::theme;
 
@@ -14,6 +15,10 @@ struct Style {
     italic: bool,
     strike: bool,
     mono: bool,
+    /// `inline code`, drawn on a faint background.
+    code: bool,
+    /// A formatting character itself, kept only while editing.
+    marker: bool,
 }
 
 /// A piece of text with one style.
@@ -24,8 +29,9 @@ struct Span {
 }
 
 /// Splits text into styled spans. A marker counts only when it opens before a non-space and
-/// closes after one, at word boundaries, like WhatsApp does.
-fn spans(text: &str) -> Vec<Span> {
+/// closes after one, at word boundaries, like WhatsApp does. With `keep_markers` the markers stay
+/// in the text as spans of their own (for the composer, whose text cannot change).
+fn spans(text: &str, keep_markers: bool) -> Vec<Span> {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<Span> = Vec::new();
     let mut style = Style::default();
@@ -46,14 +52,28 @@ fn spans(text: &str) -> Vec<Span> {
             let width = if fence { 3 } else { 1 };
             if let Some(end) = find_close(&chars, i + width, if fence { "```" } else { "`" }) {
                 push(&mut out, &mut current, style);
-                let inner: String = chars[i + width..end].iter().collect();
-                out.push(Span {
-                    text: inner,
+                let code = Style {
+                    mono: true,
+                    code: !fence,
+                    ..style
+                };
+                let marker = || Span {
+                    text: chars[i..i + width].iter().collect(),
                     style: Style {
-                        mono: true,
-                        ..style
+                        marker: true,
+                        ..code
                     },
+                };
+                if keep_markers {
+                    out.push(marker());
+                }
+                out.push(Span {
+                    text: chars[i + width..end].iter().collect(),
+                    style: code,
                 });
+                if keep_markers {
+                    out.push(marker());
+                }
                 i = end + width;
                 continue;
             }
@@ -82,6 +102,20 @@ fn spans(text: &str) -> Vec<Span> {
                 && after.is_none_or(|a| !a.is_alphanumeric());
             if opens || closes {
                 push(&mut out, &mut current, style);
+                if keep_markers {
+                    // A marker takes the style of the words it wraps.
+                    let mut shown = style;
+                    if opens {
+                        toggle(&mut shown);
+                    }
+                    out.push(Span {
+                        text: c.to_string(),
+                        style: Style {
+                            marker: true,
+                            ..shown
+                        },
+                    });
+                }
                 toggle(&mut style);
                 i += 1;
                 continue;
@@ -125,10 +159,177 @@ pub fn links(text: &str) -> Vec<(Range<usize>, String)> {
     found
 }
 
-/// The laid-out text and where its links are (byte ranges in the job's text).
+/// The laid-out text, where its links are (byte ranges in the job's text) and which of its lines
+/// are quotes or list items (for [`shape`]).
 pub struct Rich {
     pub job: LayoutJob,
     pub links: Vec<(Range<usize>, String)>,
+    pub lines: Vec<Line>,
+}
+
+/// How a line of a message is drawn besides its words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    /// "> text": dimmed, set in behind a bar.
+    Quote,
+    /// "* text" and "- text" (drawn with a bullet) or "1. text": rows it wraps onto line up after
+    /// the marker, which is this many characters long.
+    Item { marker: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Line {
+    /// Which line of the text, counting from 0.
+    pub index: usize,
+    pub kind: LineKind,
+}
+
+fn line_kind(line: &str) -> Option<(LineKind, &str)> {
+    if let Some(rest) = line.strip_prefix("> ") {
+        return Some((LineKind::Quote, rest));
+    }
+    if let Some(rest) = line.strip_prefix("* ").or_else(|| line.strip_prefix("- ")) {
+        return Some((LineKind::Item { marker: 2 }, rest));
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    let rest = line[digits..].strip_prefix(". ")?;
+    (1..=3)
+        .contains(&digits)
+        .then_some((LineKind::Item { marker: digits + 2 }, rest))
+}
+
+/// Reads the line formats: quote marks come off and bullets become "•". Lines inside a
+/// ```block``` are left alone.
+fn line_formats(text: &str) -> (String, Vec<Line>) {
+    let mut out = String::with_capacity(text.len());
+    let mut lines = Vec::new();
+    let mut fenced = false;
+    for (index, line) in text.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        match line_kind(line).filter(|_| !fenced) {
+            Some((kind, rest)) => {
+                match kind {
+                    LineKind::Quote => {}
+                    LineKind::Item { .. } if line.starts_with(['*', '-']) => out.push_str("• "),
+                    LineKind::Item { marker } => out.push_str(&line[..marker]),
+                }
+                out.push_str(rest);
+                lines.push(Line { index, kind });
+            }
+            None => out.push_str(line),
+        }
+        if line.matches("```").count() % 2 == 1 {
+            fenced = !fenced;
+        }
+    }
+    (out, lines)
+}
+
+/// How far quotes are set in, past their bar.
+const QUOTE_INDENT: f32 = 12.0;
+
+/// Moves the rows of quotes and list items right: quotes behind their bar, the rows a list item
+/// wraps onto under its first word. Returns the galley and the quote bars (in galley
+/// coordinates) to paint behind it. The galley may grow wider than it was laid out for, by the
+/// indent.
+pub fn shape(galley: Arc<Galley>, lines: &[Line]) -> (Arc<Galley>, Vec<Rect>) {
+    if lines.is_empty() {
+        return (galley, Vec::new());
+    }
+    let mut shaped = (*galley).clone();
+    let mut bars: Vec<Rect> = Vec::new();
+    let mut line = 0;
+    let mut first_row = true;
+    let mut hang = 0.0;
+    for placed in &mut shaped.rows {
+        match lines.iter().find(|l| l.index == line).map(|l| l.kind) {
+            Some(LineKind::Quote) => {
+                placed.pos.x += QUOTE_INDENT;
+                let bar =
+                    Rect::from_min_size(pos2(1.0, placed.pos.y), vec2(3.0, placed.row.size.y));
+                match bars.last_mut() {
+                    Some(last) if (last.bottom() - bar.top()).abs() < 1.0 => {
+                        *last = last.union(bar)
+                    }
+                    _ => bars.push(bar),
+                }
+            }
+            Some(LineKind::Item { marker }) => {
+                if first_row {
+                    hang = placed
+                        .row
+                        .glyphs
+                        .get(marker)
+                        .map_or(0.0, |g| g.pos.x.round());
+                } else {
+                    placed.pos.x += hang;
+                }
+            }
+            None => {}
+        }
+        first_row = placed.ends_with_newline;
+        if placed.ends_with_newline {
+            line += 1;
+        }
+    }
+    let right = shaped
+        .rows
+        .iter()
+        .map(|r| r.rect().right())
+        .fold(shaped.rect.right(), f32::max);
+    shaped.mesh_bounds.max.x += right - shaped.rect.right();
+    shaped.rect.max.x = right;
+    (Arc::new(shaped), bars)
+}
+
+/// The text as it reads once formatted, without the markers (for one-line previews).
+pub fn plain(text: &str) -> String {
+    let (text, _) = line_formats(text);
+    spans(&text, false).into_iter().map(|s| s.text).collect()
+}
+
+/// The composer's text: formatting shows as it will be sent, markers and all (faint), so the
+/// text stays exactly what was typed.
+pub fn layout_editing(text: &str, size: f32, color: Color32, wrap: f32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap;
+    for span in spans(text, true) {
+        let mut format = text_format(span.style, size, color);
+        if span.style.marker {
+            format.color = theme::FAINT;
+            format.background = Color32::TRANSPARENT;
+        }
+        job.append(&span.text, 0.0, format);
+    }
+    job
+}
+
+fn text_format(style: Style, size: f32, color: Color32) -> TextFormat {
+    let font_id = if style.mono {
+        FontId::new(size - 1.0, FontFamily::Monospace)
+    } else if style.bold {
+        theme::bold(size)
+    } else {
+        FontId::proportional(size)
+    };
+    TextFormat {
+        font_id,
+        color,
+        italics: style.italic,
+        strikethrough: if style.strike {
+            Stroke::new(1.0, color)
+        } else {
+            Stroke::NONE
+        },
+        background: if style.code {
+            Color32::from_white_alpha(20)
+        } else {
+            Color32::TRANSPARENT
+        },
+        ..Default::default()
+    }
 }
 
 const MARK_OPEN: char = '\u{E000}';
@@ -145,28 +346,11 @@ pub fn placeholder(index: usize) -> String {
 pub fn layout(text: &str, size: f32, color: Color32, wrap: f32, names: &[String]) -> Rich {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
+    let (text, lines) = line_formats(text);
     let mut plain = String::new();
-    for span in spans(text) {
-        let font = if span.style.mono {
-            FontId::new(size - 1.0, FontFamily::Monospace)
-        } else if span.style.bold {
-            theme::bold(size)
-        } else {
-            FontId::proportional(size)
-        };
-        let format = TextFormat {
-            font_id: font,
-            color,
-            italics: span.style.italic,
-            strikethrough: if span.style.strike {
-                Stroke::new(1.0, color)
-            } else {
-                Stroke::NONE
-            },
-            ..Default::default()
-        };
+    for span in spans(&text, false) {
         plain.push_str(&span.text);
-        job.append(&span.text, 0.0, format);
+        job.append(&span.text, 0.0, text_format(span.style, size, color));
     }
     // Color the links in place (sections are split where a link starts or ends). A "link" that
     // runs into a mention placeholder is not one.
@@ -174,12 +358,29 @@ pub fn layout(text: &str, size: f32, color: Color32, wrap: f32, names: &[String]
         .into_iter()
         .filter(|(_, url)| !url.contains([MARK_OPEN, MARK_CLOSE]))
         .collect();
-    if !found.is_empty() {
+    // Quotes are dimmed the same way.
+    let mut quotes: Vec<Range<usize>> = Vec::new();
+    let mut at = 0;
+    for (index, line) in plain.split('\n').enumerate() {
+        if lines
+            .iter()
+            .any(|l| l.index == index && l.kind == LineKind::Quote)
+        {
+            quotes.push(at..at + line.len());
+        }
+        at += line.len() + 1;
+    }
+    let found_and_quotes = found
+        .iter()
+        .map(|(range, _)| range.clone())
+        .chain(quotes.iter().cloned())
+        .collect::<Vec<_>>();
+    if !found_and_quotes.is_empty() {
         let mut sections = Vec::new();
         for section in job.sections.drain(..) {
             let (start, end) = (section.byte_range.start.0, section.byte_range.end.0);
             let mut cuts: Vec<usize> = vec![start, end];
-            for (range, _) in &found {
+            for range in &found_and_quotes {
                 for edge in [range.start, range.end] {
                     if edge > start && edge < end {
                         cuts.push(edge);
@@ -191,6 +392,12 @@ pub fn layout(text: &str, size: f32, color: Color32, wrap: f32, names: &[String]
             for pair in cuts.windows(2) {
                 let mut piece = section.clone();
                 piece.byte_range = egui::text::ByteIndex(pair[0])..egui::text::ByteIndex(pair[1]);
+                if quotes
+                    .iter()
+                    .any(|range| range.start <= pair[0] && pair[1] <= range.end)
+                {
+                    piece.format.color = theme::MUTED;
+                }
                 if found
                     .iter()
                     .any(|(range, _)| range.start <= pair[0] && pair[1] <= range.end)
@@ -204,9 +411,15 @@ pub fn layout(text: &str, size: f32, color: Color32, wrap: f32, names: &[String]
         job.sections = sections;
     }
     if names.is_empty() || !job.text.contains(MARK_OPEN) {
-        return Rich { job, links: found };
+        return Rich {
+            job,
+            links: found,
+            lines,
+        };
     }
-    swap_in_names(job, found, names)
+    let mut rich = swap_in_names(job, found, names);
+    rich.lines = lines;
+    rich
 }
 
 /// Rebuilds the job with every placeholder replaced by its name (mention color, the surrounding
@@ -261,7 +474,11 @@ fn swap_in_names(job: LayoutJob, found: Vec<(Range<usize>, String)>, names: &[St
         .into_iter()
         .map(|(range, url)| (moved(range.start)..moved(range.end), url))
         .collect();
-    Rich { job: out, links }
+    Rich {
+        job: out,
+        links,
+        lines: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -285,7 +502,7 @@ mod tests {
     }
 
     fn styled(text: &str) -> Vec<(String, bool, bool, bool, bool)> {
-        spans(text)
+        spans(text, false)
             .into_iter()
             .map(|s| {
                 (
@@ -320,6 +537,90 @@ mod tests {
             styled("~no~"),
             vec![("no".into(), false, false, true, false)]
         );
+    }
+
+    #[test]
+    fn the_composer_keeps_every_character() {
+        for text in [
+            "hola *che* _vos_ ~no~",
+            "```a *b*``` y `c`",
+            "*sin cerrar",
+            "2*3*4 snake_case",
+        ] {
+            let kept: String = spans(text, true).into_iter().map(|s| s.text).collect();
+            assert_eq!(kept, text);
+        }
+        let markers: Vec<String> = spans("*che*", true)
+            .into_iter()
+            .filter(|s| s.style.marker)
+            .map(|s| s.text)
+            .collect();
+        assert_eq!(markers, ["*", "*"]);
+        let job = layout_editing("`x`", 14.0, Color32::WHITE, 100.0);
+        assert_eq!(job.text, "`x`");
+    }
+
+    #[test]
+    fn inline_code_gets_a_background() {
+        let code: Vec<(String, bool)> = spans("a `b` ```c```", false)
+            .into_iter()
+            .filter(|s| s.style.mono)
+            .map(|s| (s.text, s.style.code))
+            .collect();
+        assert_eq!(code, [("b".to_owned(), true), ("c".to_owned(), false)]);
+    }
+
+    #[test]
+    fn lists_and_quotes() {
+        let (text, lines) = line_formats("> dijo\n* uno\n- dos\n12. doce\n*negrita*\n3.no");
+        assert_eq!(text, "dijo\n• uno\n• dos\n12. doce\n*negrita*\n3.no");
+        assert_eq!(
+            lines,
+            [
+                Line {
+                    index: 0,
+                    kind: LineKind::Quote
+                },
+                Line {
+                    index: 1,
+                    kind: LineKind::Item { marker: 2 }
+                },
+                Line {
+                    index: 2,
+                    kind: LineKind::Item { marker: 2 }
+                },
+                Line {
+                    index: 3,
+                    kind: LineKind::Item { marker: 4 }
+                },
+            ]
+        );
+        // Inside a block nothing is a list.
+        let (text, lines) = line_formats("```\n* a\n```\n* b");
+        assert_eq!(text, "```\n* a\n```\n• b");
+        assert_eq!(lines.len(), 1);
+    }
+
+    #[test]
+    fn previews_read_without_markers() {
+        assert_eq!(plain("*Para la daily:*"), "Para la daily:");
+        assert_eq!(plain("> _ojo_ con `x`"), "ojo con x");
+        assert_eq!(plain("- uno"), "• uno");
+        assert_eq!(plain("2*3*4"), "2*3*4");
+    }
+
+    #[test]
+    fn quotes_are_dimmed() {
+        let rich = layout("> dijo esto\nyo no", 14.0, Color32::WHITE, 300.0, &[]);
+        assert_eq!(rich.job.text, "dijo esto\nyo no");
+        let dimmed: String = rich
+            .job
+            .sections
+            .iter()
+            .filter(|s| s.format.color == theme::MUTED)
+            .map(|s| &rich.job.text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(dimmed, "dijo esto");
     }
 
     #[test]

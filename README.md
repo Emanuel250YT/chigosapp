@@ -15,7 +15,11 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
 - Linking as a companion device with a QR code or with a phone number and an 8-character code.
 - History sync: chats, names, unread counts, pins, mutes and archives arrive from the phone and are
   kept in a local SQLite store, so the next launch opens on your chats before it connects.
-- Text with WhatsApp formatting (`*bold*`, `_italic_`, `~strike~`, ` ```mono``` `) and clickable links.
+- Text with WhatsApp formatting (`*bold*`, `_italic_`, `~strike~`, ` ```mono``` `, `` `code` ``, `> ` quotes,
+  `* ` / `- ` bullets and `1. ` numbered lists) and clickable links. The composer shows the formatting while you
+  type; Ctrl+B, Ctrl+I, Ctrl+Shift+X and Ctrl+Shift+M (or a right-click) format the selection.
+- Communities without a picture of their own show their busiest group's picture (right-click the folder to pick
+  another group).
 - Replies (quotes), reactions, edits and deletions, in both directions.
 - Photos (downloaded automatically, viewer with "Save as"), videos, voice notes, audio, documents,
   stickers, locations, contacts and polls.
@@ -60,7 +64,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file\|formatting` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card; `formatting`: a list, a quote and code in a message, and a formatted draft). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
@@ -85,6 +89,7 @@ and sound frames played when a player closes.
 | `src/ui/me.rs`, `src/ui/photo.rs` | Your profile's settings, and profile photos full size. |
 | `src/clipboard.rs` | Clipboard keys; Ctrl+V reads files, pictures and text from the latest copy. |
 | `src/markup.rs` | WhatsApp text formatting and links. |
+| `src/ui/formatting.rs` | The composer's formatting shortcuts, menu and live formatting. |
 | `src/playback.rs`, `src/playback/` | Videos, GIFs and animated stickers: Media Foundation decoding, sound through `cpal`, frame pacing; a video's length, size and thumbnail before it is sent. |
 | `src/ui/player.rs` | The viewer's play, seek and volume controls. |
 | `src/ui/attach.rs` | The paperclip's menu and its contact and location dialogs. |

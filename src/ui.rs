@@ -18,6 +18,7 @@ pub mod attach;
 mod call;
 mod chat;
 mod docview;
+mod formatting;
 mod me;
 mod photo;
 mod player;
@@ -778,13 +779,26 @@ fn folder_row(app: &mut App, ui: &mut Ui, folder: &Folder, now: i64) {
     }
     let picture =
         Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), vec2(48.0, 48.0));
-    // Most communities answer without a picture of their own; their announcements group carries
-    // the same one.
-    let picture_jid = match app.announcement_groups.get(&folder.jid).cloned() {
-        Some(group) if app.avatar(&folder.jid).is_none() => group,
-        _ => folder.jid.clone(),
+    // The community's own picture; without one, that of the group picked for it, else of its
+    // busiest group, where most of the talk happens.
+    let own = app.avatar(&folder.jid).is_some();
+    let picture_jid = if own {
+        folder.jid.clone()
+    } else {
+        let groups = app
+            .community_pictures
+            .get(&folder.jid)
+            .cloned()
+            .unwrap_or_default();
+        groups
+            .into_iter()
+            .find(|group| app.avatar(group).is_some())
+            .unwrap_or_else(|| folder.jid.clone())
     };
     avatar_shaped(app, ui, picture, &picture_jid, &folder.name, 12.0);
+    if !own {
+        response.context_menu(|ui| folder_menu(app, ui, folder));
+    }
 
     let left = rect.left() + 74.0;
     let right = rect.right() - 16.0;
@@ -858,7 +872,7 @@ fn folder_row(app: &mut App, ui: &mut Ui, folder: &Folder, now: i64) {
         (false, Some(chat)) => {
             let group = &folder.groups[0].1;
             let preview = resolve_people(&chat.preview, |jid| app.person_name(jid));
-            let preview = app.with_mentions(&preview, &[]);
+            let preview = crate::markup::plain(&app.with_mentions(&preview, &[]));
             format!("{group}: {preview}")
         }
         _ => {
@@ -881,6 +895,34 @@ fn folder_row(app: &mut App, ui: &mut Ui, folder: &Folder, now: i64) {
     );
     if response.clicked() && !app.expanded.remove(&folder.jid) {
         app.expanded.insert(folder.jid.clone());
+    }
+}
+
+/// Right-click on a community without a picture of its own: which group's picture its folder
+/// shows.
+fn folder_menu(app: &mut App, ui: &mut Ui, folder: &Folder) {
+    ui.label(
+        RichText::new("Folder picture from")
+            .size(12.5)
+            .color(theme::MUTED),
+    );
+    let picked = app.db.community_picture_from(&folder.jid).ok().flatten();
+    if ui
+        .selectable_label(picked.is_none(), "The group with the most messages")
+        .clicked()
+    {
+        app.pick_community_picture(&folder.jid, None);
+        ui.close();
+    }
+    for (index, title) in &folder.groups {
+        let id = app.chats[*index].id.clone();
+        if ui
+            .selectable_label(picked.as_deref() == Some(id.as_str()), title)
+            .clicked()
+        {
+            app.pick_community_picture(&folder.jid, Some(&id));
+            ui.close();
+        }
     }
 }
 
@@ -996,7 +1038,7 @@ fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, insi
             text_left += width + 6.0;
         }
         let preview = resolve_people(&chat.preview, |jid| app.person_name(jid));
-        let preview = app.with_mentions(&preview, &[]);
+        let preview = crate::markup::plain(&app.with_mentions(&preview, &[]));
         paint_text(
             ui,
             pos2(text_left, bottom_y),

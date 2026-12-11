@@ -505,9 +505,14 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
         }
         rich
     });
-    let text_galley = rich
-        .as_ref()
-        .map(|r| ui.painter().layout_job(r.job.clone()));
+    // Quotes and list items move right after layout; quotes get a bar painted behind them.
+    let (text_galley, quote_bars) = match &rich {
+        Some(r) => {
+            let (galley, bars) = markup::shape(ui.painter().layout_job(r.job.clone()), &r.lines);
+            (Some(galley), bars)
+        }
+        None => (None, Vec::new()),
+    };
     let time = Local
         .timestamp_opt(m.ts, 0)
         .single()
@@ -553,7 +558,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
     if let Some(galley) = &text_galley {
         width = width.max(galley.size().x);
         height += galley.size().y;
-        let last_row = galley.rows.last().map(|r| r.rect().width()).unwrap_or(0.0);
+        let last_row = galley.rows.last().map(|r| r.rect().right()).unwrap_or(0.0);
         if last_row + 12.0 + footer_w <= inner_max {
             footer_inline = true;
             width = width.max(last_row + 12.0 + footer_w);
@@ -718,6 +723,10 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) {
             if rich.links.iter().any(|(range, _)| range.contains(&byte)) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
+        }
+        for bar in &quote_bars {
+            ui.painter()
+                .rect_filled(bar.translate(origin.to_vec2()), 1.5, theme::FAINT);
         }
         egui::text_selection::LabelSelectionState::label_text_selection(
             ui,
@@ -1333,7 +1342,7 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
     }
     let mut draft = app.drafts.remove(chat_id).unwrap_or_default();
     let has_files = app.pending.contains_key(chat_id);
-    let mut changed = false;
+    let mut changed = crate::ui::formatting::shortcuts(ui, id, &mut draft);
     ui.horizontal(|ui| {
         crate::ui::attach::button(app, ui);
         let send_room = 46.0;
@@ -1348,9 +1357,11 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
                     .min_scrolled_height(0.0)
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
+                        let mut layouter = crate::ui::formatting::layouter(15.0, theme::TEXT);
                         let response = ui.add(
                             TextEdit::multiline(&mut draft)
                                 .id(id)
+                                .layouter(&mut layouter)
                                 .hint_text(if has_files {
                                     "Add a caption"
                                 } else {
@@ -1361,7 +1372,10 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
                                 .frame(Frame::NONE)
                                 .font(FontId::proportional(15.0)),
                         );
-                        changed = response.changed();
+                        changed |= response.changed();
+                        response.context_menu(|ui| {
+                            changed |= crate::ui::formatting::menu(ui, id, &mut draft);
+                        });
                         if app.focus_composer {
                             response.request_focus();
                             app.focus_composer = false;

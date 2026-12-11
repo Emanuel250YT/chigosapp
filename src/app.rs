@@ -136,8 +136,11 @@ pub struct App {
     pub photo: Option<crate::profile::PhotoView>,
     /// Community names by the community's JID.
     pub communities: HashMap<String, String>,
-    /// Each community's announcements group, whose picture stands in for the community's.
-    pub announcement_groups: HashMap<String, String>,
+    /// Each community's groups in the order its folder looks for a picture when the community
+    /// has none (the one picked by hand, then the busiest).
+    pub community_pictures: HashMap<String, Vec<String>>,
+    /// When `community_pictures` was counted: message counts move slowly, so not every reload.
+    community_pictures_at: Option<Instant>,
     /// Communities opened like folders in the chat list.
     pub expanded: HashSet<String>,
     /// The paperclip's menu and its contact and location dialogs.
@@ -309,7 +312,8 @@ impl App {
             my_profile: None,
             photo: None,
             communities: HashMap::new(),
-            announcement_groups: HashMap::new(),
+            community_pictures: HashMap::new(),
+            community_pictures_at: None,
             expanded: HashSet::new(),
             attach_menu: Default::default(),
         };
@@ -339,8 +343,11 @@ impl App {
         if let Ok(communities) = self.db.communities() {
             self.communities = communities;
         }
-        if let Ok(groups) = self.db.announcement_groups() {
-            self.announcement_groups = groups;
+        if self
+            .community_pictures_at
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(60))
+        {
+            self.recount_community_pictures();
         }
         // Stored chats mean a linked account, whatever events were missed on the way.
         if !self.chats.is_empty() && self.auth != Auth::LoggedIn {
@@ -387,6 +394,23 @@ impl App {
                 self.subscribe_open_chat();
             }
         }
+    }
+
+    pub fn recount_community_pictures(&mut self) {
+        match self.db.community_picture_groups() {
+            Ok(groups) => self.community_pictures = groups,
+            Err(error) => paths::debug_log(&format!("communities: {error:#}")),
+        }
+        self.community_pictures_at = Some(Instant::now());
+    }
+
+    /// Shows the picture of `group` on its community's folder, or with `None` the busiest
+    /// group's again.
+    pub fn pick_community_picture(&mut self, community: &str, group: Option<&str>) {
+        if let Err(error) = self.db.write(|b| b.set_community_picture(community, group)) {
+            paths::debug_log(&format!("communities: {error:#}"));
+        }
+        self.recount_community_pictures();
     }
 
     fn reload_soon(&mut self) {

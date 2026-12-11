@@ -93,6 +93,11 @@ fn migrate(conn: &Connection) -> Result<()> {
         // The community's announcements group: its picture stands in for the community's.
         conn.execute_batch("ALTER TABLE communities ADD COLUMN announcements TEXT")?;
     }
+    if !has("communities", "picture_from")? {
+        // The group whose picture the community's folder shows when it has none of its own,
+        // picked by hand; NULL means the group with the most messages.
+        conn.execute_batch("ALTER TABLE communities ADD COLUMN picture_from TEXT")?;
+    }
     if !has("messages", "shared")? {
         // NULL until a profile panel sorts the message into media, docs or links.
         conn.execute_batch("ALTER TABLE messages ADD COLUMN shared INTEGER")?;
@@ -395,15 +400,62 @@ impl Db {
         Ok(rows.flatten().collect())
     }
 
-    /// Each community's announcements group, by the community's JID.
-    pub fn announcement_groups(&self) -> Result<HashMap<String, String>> {
+    /// Each community's groups in the order its folder looks for a picture when the community
+    /// has none: the one picked by hand first, then by how many messages they hold.
+    pub fn community_picture_groups(&self) -> Result<HashMap<String, Vec<String>>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT jid, announcements FROM communities WHERE announcements IS NOT NULL",
+            "SELECT c.community, c.id FROM chats c
+             LEFT JOIN communities p ON p.jid = c.community
+             WHERE c.community IS NOT NULL
+             ORDER BY c.community,
+                      c.id IS p.picture_from DESC,
+                      (SELECT COUNT(*) FROM messages m WHERE m.chat = c.id) DESC,
+                      c.id",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        for (community, group) in rows.flatten() {
+            out.entry(community).or_default().push(group);
+        }
+        Ok(out)
+    }
+
+    /// The group picked by hand for a community's folder picture, if any.
+    pub fn community_picture_from(&self, community: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let picked = conn
+            .query_row(
+                "SELECT picture_from FROM communities WHERE jid = ?1",
+                params![community],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        Ok(picked.flatten())
+    }
+
+    /// Whether `jid` is a community: the parent of other groups, whose picture is asked for
+    /// another way than a group's.
+    pub fn is_community(&self, jid: &str) -> Result<bool> {
+        let conn = self.lock();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM communities WHERE jid = ?1)
+                 OR EXISTS(SELECT 1 FROM chats WHERE community = ?1)",
+            params![jid],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Every community known, by JID.
+    pub fn community_jids(&self) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT jid FROM communities
+             UNION SELECT community FROM chats WHERE community IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         Ok(rows.flatten().collect())
     }
 
@@ -749,6 +801,17 @@ impl Batch<'_> {
             "INSERT INTO communities (jid, name) VALUES (?1, ?2)
              ON CONFLICT(jid) DO UPDATE SET name = COALESCE(excluded.name, communities.name)",
             params![community, name],
+        )?;
+        Ok(())
+    }
+
+    /// Picks the group whose picture a community's folder shows; `None` goes back to the group
+    /// with the most messages.
+    pub fn set_community_picture(&self, community: &str, group: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO communities (jid, picture_from) VALUES (?1, ?2)
+             ON CONFLICT(jid) DO UPDATE SET picture_from = excluded.picture_from",
+            params![community, group],
         )?;
         Ok(())
     }
@@ -1186,13 +1249,8 @@ mod tests {
             b.set_announcement_group("1@g.us", "10@g.us")
         })
         .unwrap();
-        assert_eq!(
-            db.announcement_groups()
-                .unwrap()
-                .get("1@g.us")
-                .map(String::as_str),
-            Some("10@g.us")
-        );
+        assert!(db.is_community("1@g.us").unwrap());
+        assert!(!db.is_community("10@g.us").unwrap());
         assert_eq!(
             db.chat("10@g.us").unwrap().unwrap().community.as_deref(),
             Some("1@g.us")
@@ -1206,6 +1264,36 @@ mod tests {
         assert_eq!(db.chat("10@g.us").unwrap().unwrap().community, None);
         db.wipe().unwrap();
         assert!(db.communities().unwrap().is_empty());
+    }
+
+    #[test]
+    fn community_folders_take_the_picture_of_the_busiest_group_unless_one_is_picked() {
+        let db = Db::memory().unwrap();
+        for (group, messages) in [("10@g.us", 1), ("11@g.us", 3), ("12@g.us", 2)] {
+            for i in 0..messages {
+                store(&db, group, &format!("M{i}"), 10 + i, "hola");
+            }
+        }
+        db.write(|b| {
+            for group in ["10@g.us", "11@g.us", "12@g.us"] {
+                b.set_community(group, Some("1@g.us"))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let order = |db: &Db| db.community_picture_groups().unwrap()["1@g.us"].clone();
+        assert_eq!(order(&db), ["11@g.us", "12@g.us", "10@g.us"]);
+        db.write(|b| b.set_community_picture("1@g.us", Some("10@g.us")))
+            .unwrap();
+        assert_eq!(order(&db), ["10@g.us", "11@g.us", "12@g.us"]);
+        assert_eq!(
+            db.community_picture_from("1@g.us").unwrap().as_deref(),
+            Some("10@g.us")
+        );
+        db.write(|b| b.set_community_picture("1@g.us", None))
+            .unwrap();
+        assert_eq!(order(&db), ["11@g.us", "12@g.us", "10@g.us"]);
+        assert_eq!(db.community_jids().unwrap(), ["1@g.us"]);
     }
 
     #[test]

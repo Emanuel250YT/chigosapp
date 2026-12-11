@@ -427,6 +427,22 @@ pub fn fill(db: &Db) {
             Status::None,
         )?;
         put(
+            TRABAJO,
+            LEO,
+            minutes(138),
+            text(
+                "*Para la daily:*\n\
+                 > el deploy quedó para el jueves\n\
+                 * revisar el `roadmap.pdf`\n\
+                 - cerrar el presupuesto con _Nico_\n\
+                 1. ~bug del login~ listo\n\
+                 2. migrar la base de datos, que va a llevar más de una tarde entera porque hay que \
+                 revisar cada tabla y cada índice\n\
+                 ```cargo test --release```",
+            ),
+            Status::None,
+        )?;
+        put(
             VIAJE,
             SOFI,
             minutes(60 * 75),
@@ -600,7 +616,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     attach_media_files(app);
     let open = match chat {
         Some("group") => FUTBOL,
-        Some("docs" | "pdf" | "pdf-broken" | "textfile" | "file") => TRABAJO,
+        Some("docs" | "pdf" | "pdf-broken" | "textfile" | "file" | "formatting") => TRABAJO,
         Some("voice") => MAMA,
         Some("media") => CAMI,
         Some("call") => FUTBOL,
@@ -622,6 +638,12 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             crate::ui::attach::demo(app, scene)
         }
         Some(scene @ ("pdf" | "pdf-broken" | "textfile" | "file")) => docs::open(app, scene),
+        Some("formatting") => {
+            app.drafts.insert(
+                TRABAJO.to_owned(),
+                "Dale, mando el *resumen* con el _detalle_ y saco lo ~viejo~".to_owned(),
+            );
+        }
         _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));

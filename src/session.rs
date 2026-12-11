@@ -253,6 +253,7 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
         )),
         Err(error) => paths::debug_log(&format!("store: repair failed: {error:#}")),
     }
+    forget_community_no_pictures(&db);
     // Versions before the lossless event queue lost most contact names during the first sync;
     // such a store asks the server for its contacts again once. A new link needs no repair.
     if !contacts_marker().exists() && db.chats().map(|c| c.is_empty()).unwrap_or(true) {
@@ -1511,74 +1512,117 @@ impl Ingest {
     }
 
     async fn big_picture(&self, client: &Client, chat: &str, jid: &Jid) -> Result<Option<Vec<u8>>> {
-        let target = if ChatKind::of(chat) == ChatKind::Group {
-            ProfilePictureTarget::Group(jid)
-        } else {
-            ProfilePictureTarget::Contact(jid)
-        };
-        let lookup = client
-            .pictures()
-            .lookup(ProfilePictureRequest::new(target, ProfilePictureType::Full))
-            .await?;
-        let ProfilePictureLookup::Found(picture) = lookup else {
+        let Some(url) = self
+            .picture_url(client, chat, jid, ProfilePictureType::Full)
+            .await?
+        else {
             return Ok(None);
         };
-        let response = client
-            .http_client()
-            .execute(whatsapp_rust::wacore::net::HttpRequest::get(
-                picture.url.clone(),
-            ))
-            .await
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        anyhow::ensure!(
-            response.status_code == 200,
-            "picture download: HTTP {}",
-            response.status_code
-        );
-        Ok(Some(response.body).filter(|b| !b.is_empty()))
+        Ok(Some(fetch_picture(client, url).await?).filter(|b| !b.is_empty()))
+    }
+
+    /// Where `jid`'s picture is, if it has one. Communities are asked the community way first:
+    /// asked like a group, they answer that they have none.
+    async fn picture_url(
+        &self,
+        client: &Client,
+        chat: &str,
+        jid: &Jid,
+        kind: ProfilePictureType,
+    ) -> Result<Option<String>> {
+        let ask = |target| async move {
+            client
+                .pictures()
+                .lookup(ProfilePictureRequest::new(target, kind))
+                .await
+        };
+        if ChatKind::of(chat) != ChatKind::Group {
+            return Ok(ask(ProfilePictureTarget::Contact(jid))
+                .await?
+                .into_found()
+                .map(|p| p.url));
+        }
+        if self.db.is_community(chat).unwrap_or(false) {
+            match ask(ProfilePictureTarget::Community(jid)).await {
+                Ok(ProfilePictureLookup::Found(picture)) => return Ok(Some(picture.url)),
+                Ok(_) => {}
+                Err(error) => paths::debug_log(&format!("avatar: community route: {error:#}")),
+            }
+        }
+        Ok(ask(ProfilePictureTarget::Group(jid))
+            .await?
+            .into_found()
+            .map(|p| p.url))
     }
 
     async fn avatar(&self, client: &Client, jid: &str) -> Result<Option<Vec<u8>>> {
         let path = avatar_dir().join(avatar_file(jid));
-        if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(bytes) = std::fs::read(&path)
+            && (!bytes.is_empty() || no_picture_is_recent(&path))
+        {
             return Ok(Some(bytes).filter(|b| !b.is_empty()));
         }
         let parsed: Jid = jid.parse().context("jid")?;
-        let target = if ChatKind::of(jid) == ChatKind::Group {
-            ProfilePictureTarget::Group(&parsed)
-        } else {
-            ProfilePictureTarget::Contact(&parsed)
-        };
-        let lookup = client
-            .pictures()
-            .lookup(ProfilePictureRequest::new(
-                target,
-                ProfilePictureType::Preview,
-            ))
-            .await?;
-        let bytes = match lookup {
-            ProfilePictureLookup::Found(picture) => {
-                let response = client
-                    .http_client()
-                    .execute(whatsapp_rust::wacore::net::HttpRequest::get(
-                        picture.url.clone(),
-                    ))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                anyhow::ensure!(
-                    response.status_code == 200,
-                    "picture download: HTTP {}",
-                    response.status_code
-                );
-                response.body
-            }
-            _ => Vec::new(),
+        let bytes = match self
+            .picture_url(client, jid, &parsed, ProfilePictureType::Preview)
+            .await?
+        {
+            Some(url) => fetch_picture(client, url).await?,
+            None => Vec::new(),
         };
         std::fs::create_dir_all(avatar_dir())?;
-        // An empty file remembers "no picture" so it is not asked again every launch.
+        // An empty file remembers "no picture" for a few days so it is not asked every launch.
         std::fs::write(&path, &bytes)?;
         Ok(Some(bytes).filter(|b| !b.is_empty()))
     }
+}
+
+async fn fetch_picture(client: &Client, url: String) -> Result<Vec<u8>> {
+    let response = client
+        .http_client()
+        .execute(whatsapp_rust::wacore::net::HttpRequest::get(url))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    anyhow::ensure!(
+        response.status_code == 200,
+        "picture download: HTTP {}",
+        response.status_code
+    );
+    Ok(response.body)
+}
+
+/// How long a "no picture" answer is believed: people add pictures later.
+const NO_PICTURE_FOR: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
+
+fn no_picture_is_recent(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age < NO_PICTURE_FOR)
+}
+
+/// Communities used to be asked for their picture like groups, which answers "no picture", and
+/// that answer was kept: forget it once so they are asked the community way.
+fn forget_community_no_pictures(db: &Db) {
+    let marker = paths::data_dir().join("community-pictures-asked");
+    if marker.exists() {
+        return;
+    }
+    let mut forgotten = 0;
+    for jid in db.community_jids().unwrap_or_default() {
+        let path = avatar_dir().join(avatar_file(&jid));
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() == 0)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            forgotten += 1;
+        }
+    }
+    paths::debug_log(&format!(
+        "avatars: asking {forgotten} communities for their picture again"
+    ));
+    let _ = std::fs::create_dir_all(paths::data_dir());
+    let _ = std::fs::write(marker, b"");
 }
 
 /// The small copy of a downloaded picture that bubbles draw; the viewer opens the full file.

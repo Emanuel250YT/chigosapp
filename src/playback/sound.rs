@@ -7,6 +7,22 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::playback::pacing::{Correction, correction};
 
+/// Sample rates a sound track may state; anything else comes from a broken (or hostile) file.
+pub const RATES: std::ops::RangeInclusive<u32> = 4_000..=384_000;
+/// The most channels a sound track may state (7.1).
+pub const MAX_CHANNELS: usize = 8;
+/// The longest silence put in to bridge a gap between two blocks, in seconds (as much as the
+/// player keeps queued). A bigger jump starts the queue over at the new block.
+const MAX_GAP: f64 = 0.5;
+/// The most sound one block may hold, in seconds: decoders hand over a few milliseconds at a
+/// time, so anything longer is cut.
+const MAX_BLOCK: u32 = 1;
+
+/// Whether a sound track's stated format is one the player can take.
+pub fn plausible_format(rate: u32, channels: usize) -> bool {
+    RATES.contains(&rate) && (1..=MAX_CHANNELS).contains(&channels)
+}
+
 /// Stereo samples (left, right, left, …) at the speakers' rate, stamped with the media time of
 /// the first one.
 pub struct SoundQueue {
@@ -58,22 +74,27 @@ impl SoundQueue {
     }
 
     /// Adds stereo samples starting at media time `at`. Small gaps are filled with silence and
-    /// overlaps trimmed, so the queue stays one continuous stretch of time.
+    /// overlaps trimmed, so the queue stays one continuous stretch of time; a jump past
+    /// [`MAX_GAP`] starts it over at `at` (a file's times are not trusted to be sane).
     pub fn push(&mut self, at: f64, stereo: &[f32]) {
-        let stereo = &stereo[..stereo.len() / 2 * 2];
-        if self.samples.is_empty() {
-            self.start = at;
-            self.samples.extend(stereo);
+        if !at.is_finite() {
             return;
         }
+        let stereo = &stereo[..stereo.len() / 2 * 2];
+        let rate = f64::from(self.rate);
         let end = self.start + self.buffered();
-        let gap = ((at - end) * f64::from(self.rate)).round() as i64;
-        if gap > 0 {
+        // In frames; kept a float so that no time, however far, overflows.
+        let gap = ((at - end) * rate).round();
+        if self.samples.is_empty() || gap > MAX_GAP * rate {
+            self.samples.clear();
+            self.start = at;
+            self.samples.extend(stereo);
+        } else if gap > 0.0 {
             self.samples
                 .extend(std::iter::repeat_n(0.0, gap as usize * 2));
             self.samples.extend(stereo);
         } else {
-            let overlap = ((-gap) as usize * 2).min(stereo.len());
+            let overlap = (-gap).min((stereo.len() / 2) as f64) as usize * 2;
             self.samples.extend(&stereo[overlap..]);
         }
     }
@@ -134,11 +155,14 @@ pub struct Converter {
 }
 
 impl Converter {
+    /// Rates and channels outside [`RATES`] and [`MAX_CHANNELS`] are clamped into them (callers
+    /// check [`plausible_format`] first), which keeps every block's output bounded.
     pub fn new(channels: usize, from: u32, to: u32) -> Self {
+        let rate = |r: u32| r.clamp(*RATES.start(), *RATES.end());
         Self {
-            channels: channels.max(1),
-            from: from.max(1),
-            to: to.max(1),
+            channels: channels.clamp(1, MAX_CHANNELS),
+            from: rate(from),
+            to: rate(to),
             phase: 1.0,
             last: [0.0; 2],
         }
@@ -162,14 +186,17 @@ impl Converter {
     }
 
     /// Stereo at the output rate. Straight lines between samples: fine for the rare file Media
-    /// Foundation could not resample itself.
+    /// Foundation could not resample itself. Takes at most [`MAX_BLOCK`] seconds of input, so it
+    /// returns at most that much (plus a frame) at the output rate.
     pub fn process(&mut self, interleaved: &[f32]) -> Vec<f32> {
-        let stereo = self.convert(interleaved);
+        let most = (self.from * MAX_BLOCK) as usize * self.channels;
+        let stereo = self.convert(&interleaved[..interleaved.len().min(most)]);
         if self.from == self.to {
             return stereo;
         }
         let frames = stereo.len() / 2;
         let step = f64::from(self.from) / f64::from(self.to);
+        // Bounded: at most MAX_BLOCK seconds at `to` (both rates are clamped into RATES).
         let mut out = Vec::with_capacity((frames as f64 / step) as usize * 2 + 4);
         // Input frame `i` is `stereo[i]`; frame `-1` is `last`.
         let at = |i: isize| -> [f32; 2] {
@@ -322,6 +349,55 @@ mod tests {
         assert!(queue.is_empty());
         assert_eq!(queue.generation, 3);
         assert_eq!(queue.start, 7.0);
+    }
+
+    #[test]
+    fn far_away_times_never_queue_much_silence() {
+        let mut queue = SoundQueue::new(48_000);
+        queue.push(0.0, &ramp(10, 0.0));
+        // A block stamped ~31 years later: the queue starts over there instead of padding.
+        queue.push(1e9, &ramp(10, 100.0));
+        assert_eq!(queue.frames(), 10);
+        assert_eq!(queue.start, 1e9);
+        // Broken times are dropped; far in the past only trims; nothing overflows.
+        queue.push(f64::NAN, &ramp(10, 0.0));
+        queue.push(f64::INFINITY, &ramp(10, 0.0));
+        queue.push(-1e300, &ramp(10, 0.0));
+        assert_eq!(queue.frames(), 10);
+        // A gap up to half a second is still bridged with silence; a longer one is not.
+        let mut queue = SoundQueue::new(48_000);
+        queue.push(0.0, &ramp(48, 0.0));
+        queue.push(0.501, &ramp(10, 0.0));
+        assert_eq!(queue.frames(), 48 + 24_000 + 10);
+        queue.push(2.0, &ramp(10, 0.0));
+        assert_eq!(queue.frames(), 10);
+    }
+
+    #[test]
+    fn absurd_sound_formats_are_refused() {
+        assert!(plausible_format(48_000, 2));
+        assert!(plausible_format(8_000, 1));
+        assert!(plausible_format(192_000, 8));
+        assert!(!plausible_format(1, 2), "1 Hz");
+        assert!(!plausible_format(0, 2));
+        assert!(!plausible_format(10_000_000, 2));
+        assert!(!plausible_format(48_000, 0));
+        assert!(!plausible_format(48_000, 9));
+    }
+
+    #[test]
+    fn one_block_never_turns_into_much_sound() {
+        // Even unchecked, a 1 Hz track is taken as 4 kHz: a second of input gives about a
+        // second of output (not 48,000 times the block).
+        let mut converter = Converter::new(2, 1, 48_000);
+        let out = converter.process(&ramp(48_000, 0.0));
+        assert!(out.len() / 2 <= 48_001, "{}", out.len() / 2);
+        // A huge block is cut to a second of sound.
+        let mut converter = Converter::new(2, 48_000, 44_100);
+        let out = converter.process(&ramp(480_000, 0.0));
+        assert!(out.len() / 2 <= 44_101, "{}", out.len() / 2);
+        let mut same = Converter::new(1, 48_000, 48_000);
+        assert_eq!(same.process(&vec![0.0; 480_000]).len(), 2 * 48_000);
     }
 
     #[test]

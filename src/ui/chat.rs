@@ -777,7 +777,7 @@ fn paint_media(app: &mut App, ui: &Ui, m: &Message, rect: Rect, response: &egui:
         _ => None,
     };
     if let Some(preview) = ready_preview.filter(|p| p.exists()) {
-        let uri = crate::ui::file_uri(&preview);
+        let uri = crate::paths::file_uri(&preview);
         app.loaded_uris.insert(uri.clone());
         if !matches!(m.body, Body::Sticker { .. }) {
             ui.painter().rect_filled(rect, radius, theme::SELECTED);
@@ -1317,7 +1317,7 @@ fn viewer(app: &mut App, ctx: &egui::Context) {
         if let Some(Media::Ready(path)) = &state
             && !video
         {
-            ctx.forget_image(&crate::ui::file_uri(path));
+            ctx.forget_image(&crate::paths::file_uri(path));
         }
     }
 }
@@ -1332,7 +1332,7 @@ fn show_picture(
 ) -> Rect {
     let image = match state {
         Some(Media::Ready(path)) => {
-            let uri = crate::ui::file_uri(path);
+            let uri = crate::paths::file_uri(path);
             app.loaded_uris.insert(uri.clone());
             Some(egui::Image::from_uri(uri))
         }

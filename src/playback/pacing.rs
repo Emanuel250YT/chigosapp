@@ -142,6 +142,23 @@ pub fn drop_late_frame(pts: f64, clock: f64, last_shown: f64) -> bool {
     pts < clock - LATE_FRAME && pts - last_shown < MAX_FROZEN
 }
 
+/// How far outside a file's length a sample's time may fall (priming, edit lists).
+const TIME_SLACK: f64 = 2.0;
+/// The length assumed for a file that states none, and the most any stated length counts for.
+const LONGEST: f64 = 24.0 * 3600.0;
+
+/// Whether a decoded sample's time can be right for a file `duration` seconds long (0: not
+/// stated). Received files are not trusted: a sample stamped far away would make the player wait
+/// or queue silence for it.
+pub fn plausible_time(pts: f64, duration: f64) -> bool {
+    let length = if duration > 0.0 {
+        duration.min(LONGEST)
+    } else {
+        LONGEST
+    };
+    pts.is_finite() && (-TIME_SLACK..=length + TIME_SLACK).contains(&pts)
+}
+
 /// `m:ss`, or `h:mm:ss` past an hour.
 pub fn time_label(seconds: f64) -> String {
     let total = seconds.max(0.0).floor() as u64;
@@ -234,5 +251,20 @@ mod tests {
         assert_eq!(time_label(65.0), "1:05");
         assert_eq!(time_label(3725.0), "1:02:05");
         assert_eq!(time_label(-3.0), "0:00");
+    }
+
+    #[test]
+    fn sample_times_far_outside_the_file_are_not_trusted() {
+        assert!(plausible_time(0.0, 10.0));
+        assert!(plausible_time(-0.02, 10.0), "priming before the start");
+        assert!(plausible_time(11.0, 10.0), "a little past the stated end");
+        assert!(!plausible_time(30.0, 10.0));
+        assert!(!plausible_time(-5.0, 10.0));
+        assert!(!plausible_time(f64::NAN, 10.0));
+        assert!(!plausible_time(f64::INFINITY, 0.0));
+        // No stated length (or an absurd one): up to a day.
+        assert!(plausible_time(3600.0, 0.0));
+        assert!(!plausible_time(1e12, 0.0));
+        assert!(!plausible_time(1e12, 1e15));
     }
 }

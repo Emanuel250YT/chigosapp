@@ -12,7 +12,9 @@ use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninit
 use windows::Win32::System::Variant::{VT_I8, VT_UI8};
 use windows::core::{GUID, HSTRING, Interface};
 
+use crate::playback::pacing::plausible_time;
 use crate::playback::picture::{Layout, bgrx_image, fit_within, step_for};
+use crate::playback::sound::plausible_format;
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const SOUND: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
@@ -281,8 +283,8 @@ impl Decoder {
             }
             let rate = kind.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
             let channels = kind.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as usize;
-            if rate == 0 || channels == 0 {
-                bail!("empty sound format");
+            if !plausible_format(rate, channels) {
+                bail!("unplayable sound format: {rate} Hz, {channels} channels");
             }
             self.sound = Some(SoundFormat { rate, channels });
             Ok(())
@@ -325,7 +327,8 @@ impl Decoder {
         Ok((flags, time as f64 / UNITS, sample))
     }
 
-    /// The next frame, or `None` at the end of the video.
+    /// The next frame, or `None` at the end of the video. Frames stamped far outside the file's
+    /// length are skipped.
     pub fn read_video(&mut self) -> Result<Option<VideoSample>> {
         loop {
             let (flags, pts, sample) = self.read(VIDEO)?;
@@ -333,7 +336,9 @@ impl Decoder {
                 // SAFETY: see `open`.
                 unsafe { self.read_video_format()? };
             }
-            if let (Some(sample), Some(format)) = (sample, self.video) {
+            if let (Some(sample), Some(format)) = (sample, self.video)
+                && plausible_time(pts, self.duration)
+            {
                 return Ok(Some(VideoSample {
                     pts,
                     sample,
@@ -347,7 +352,7 @@ impl Decoder {
     }
 
     /// The next block of sound (interleaved, in [`Decoder::sound`]'s format), or `None` at the
-    /// end.
+    /// end. Blocks stamped far outside the file's length are skipped.
     pub fn read_sound(&mut self) -> Result<Option<(f64, Vec<f32>)>> {
         loop {
             let (flags, pts, sample) = self.read(SOUND)?;
@@ -355,7 +360,9 @@ impl Decoder {
                 // SAFETY: see `open`.
                 unsafe { self.read_sound_format()? };
             }
-            if let Some(sample) = sample {
+            if let Some(sample) = sample
+                && plausible_time(pts, self.duration)
+            {
                 return Ok(Some((pts, samples_of(&sample)?)));
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {

@@ -476,8 +476,11 @@ fn decode(
                     if let Some(target) = target {
                         // Sound before the seek target is cut.
                         let rate = f64::from(lock(&shared.sound).rate());
-                        let cut = (((target - pts) * rate).round().max(0.0) as usize * 2)
-                            .min(stereo.len());
+                        let cut = ((target - pts) * rate)
+                            .round()
+                            .clamp(0.0, (stereo.len() / 2) as f64)
+                            as usize
+                            * 2;
                         stereo.drain(..cut);
                         at = pts.max(target);
                     }

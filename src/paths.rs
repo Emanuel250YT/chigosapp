@@ -21,6 +21,17 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// The `file://` address egui's loader reads `path` from: `file:///C:/Users/…` on Windows.
+/// egui_extras takes `file://C:\…` for a network path (`\\C:\…`) and fails to load it.
+pub fn file_uri(path: &std::path::Path) -> String {
+    let path = path.display().to_string().replace('\\', "/");
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    }
+}
+
 static LOG: Mutex<()> = Mutex::new(());
 /// Demo runs log to the temporary folder: they never touch a real session's folder.
 static DEMO_LOG: AtomicBool = AtomicBool::new(false);
@@ -82,5 +93,18 @@ pub fn install_logger() {
     static LOGGER: FileLogger = FileLogger;
     if log::set_logger(&LOGGER).is_ok() {
         log::set_max_level(log::LevelFilter::Warn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::paths::file_uri;
+
+    #[test]
+    fn file_uris_name_local_files() {
+        let windows = std::path::Path::new(r"C:\Users\ana\media\photo.jpg");
+        assert_eq!(file_uri(windows), "file:///C:/Users/ana/media/photo.jpg");
+        let unix = std::path::Path::new("/home/ana/photo.jpg");
+        assert_eq!(file_uri(unix), "file:///home/ana/photo.jpg");
     }
 }

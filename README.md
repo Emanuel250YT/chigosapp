@@ -130,7 +130,7 @@ dropped and shown and sound frames played when a player closes.
 | `src/playback/transcode.rs` | GIF files into the silent H.264 MP4s WhatsApp sends as GIFs (Media Foundation's Sink Writer). |
 | `src/share.rs` | Contact cards (vCards) and locations to send, and reading map links and coordinates. |
 | `src/stickers.rs`, `src/stickers/` | Stickers to send: file hashes, the sticker and sound-sticker messages, favorites' app-state values; the maker's 512×512 framing, meme captions, lossy WebP fitted to 100 KB (500 KB animated) with the sticker-pack EXIF, and Ogg Opus sounds. |
-| `src/db/stickers.rs`, `src/session/stickers.rs` | The stickers store (favorites, recent, made here, where each was last seen, which are unavailable) and stickers on the wire: sending, favorites to and from the phone, downloads and their recovery through a stored message. |
+| `src/db/stickers.rs`, `src/session/stickers.rs` | The stickers store (favorites, recent, made here, the last few messages each was seen in, which are unavailable) and stickers on the wire: sending, favorites to and from the phone, downloads and their recovery through those messages. |
 | `src/session/reupload.rs` | Expired media: asking the phone to upload it again, storing the new path, downloading once more, and summing up the outcomes in the log. |
 | `src/ui/stickers.rs` | The stickers tab, the sticker maker and sound stickers in chats. |
 | `src/locate.rs` | Where this computer is, from Windows location services. |

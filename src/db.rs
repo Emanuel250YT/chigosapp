@@ -1199,7 +1199,13 @@ impl Batch<'_> {
         }
         if inserted {
             if let Some(raw) = m.raw {
-                self.note_sticker(raw, m.chat, m.id, m.ts)?;
+                let seen = crate::stickers::Seen {
+                    chat: m.chat.to_owned(),
+                    id: m.id.to_owned(),
+                    ts: m.ts,
+                    from_me: m.from_me,
+                };
+                self.note_sticker(raw, seen)?;
             }
             let link: Option<LinkPreview> = m.raw.and_then(link_of);
             let text = body.as_ref().map_or_else(String::new, |body| {
@@ -1611,6 +1617,13 @@ impl Batch<'_> {
             )?;
             self.conn
                 .execute("DELETE FROM gifs WHERE chat = ?1", [lid])?;
+            // Sticker sightings follow their messages.
+            self.conn.execute(
+                "UPDATE OR IGNORE sticker_seen SET chat = ?2 WHERE chat = ?1",
+                params![lid, pn],
+            )?;
+            self.conn
+                .execute("DELETE FROM sticker_seen WHERE chat = ?1", [lid])?;
             let exists: bool = self
                 .conn
                 .query_row("SELECT 1 FROM chats WHERE id = ?1", [pn], |_| Ok(true))

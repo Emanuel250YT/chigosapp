@@ -533,6 +533,8 @@ pub fn menu_entry(app: &mut App, ui: &mut Ui, m: &Message) {
             found.seen_in = Some(stickers::Seen {
                 chat: m.chat.clone(),
                 id: m.id.clone(),
+                ts: m.ts,
+                from_me: m.from_me,
             });
             let _ = app.db.write(|b| b.add_sticker(found));
         }

@@ -1,6 +1,7 @@
 //! `--demo`: made-up chats in an in-memory store, for screenshots and UI work without an account.
 
 pub mod docs;
+mod status;
 pub mod stickers;
 
 use whatsapp_rust::prelude::{MessageBuilderExt, MessageField};
@@ -821,6 +822,7 @@ pub fn fill(db: &Db) {
         }
         Ok(())
     });
+    let _ = db.write(status::fill);
 }
 
 /// Puts the window in the state screenshots show: linked, a chat open, someone typing.
@@ -831,7 +833,8 @@ pub fn fill(db: &Db) {
 /// `pdf`, `pdf-broken`, `textfile` and `file` open one of the docs chat's documents in the viewer.
 /// `search` searches Ana's chat for "cancion" and shows the newest result.
 /// `emoji` opens the expressions panel on its emoji (searching "heart", or what
-/// `CHIGOSAPP_DEMO_SEARCH` says) and `gifs` on its GIFs, playing.
+/// `CHIGOSAPP_DEMO_SEARCH` says) and `gifs` on its GIFs, playing. `status` shows the Status
+/// pane and `status-viewer` the status viewer on a photo.
 pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.demo = true;
     // Screenshots at the normal size, unless CHIGOSAPP_DEMO_ZOOM asks for another.
@@ -884,6 +887,8 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         Some("search") => search(app, ctx),
         Some("shared" | "shared-links") => old_media(app),
         Some("shared-docs") => docs::download_report(app),
+        Some("status") => status::pane(app),
+        Some("status-viewer") => status::viewer(app),
         Some(scene @ ("emoji" | "gifs")) => {
             if scene == "gifs" {
                 gif_files(app);

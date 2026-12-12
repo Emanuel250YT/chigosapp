@@ -74,6 +74,7 @@ impl Picture {
                 let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))
                     .context("decode GIF")?;
                 decoder.set_limits(limits()).map_err(too_big)?;
+                fits(&decoder)?;
                 Some(frames(decoder.into_frames())?)
             }
             image::ImageFormat::WebP => {
@@ -81,6 +82,7 @@ impl Picture {
                     image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes))
                         .context("decode WebP")?;
                 decoder.set_limits(limits()).map_err(too_big)?;
+                fits(&decoder)?;
                 if decoder.has_animation() {
                     Some(frames(decoder.into_frames())?)
                 } else {
@@ -108,6 +110,18 @@ impl Picture {
     pub fn duration(&self) -> Duration {
         self.delays.iter().sum()
     }
+}
+
+/// Refuses an animation whose canvas alone is over the limits: every frame is decoded at the
+/// canvas's size before it is shrunk, whatever the decoder's own limits check.
+fn fits(decoder: &impl image::ImageDecoder) -> Result<()> {
+    use crate::playback::picture::{MAX_ALLOC, MAX_SIDE, TooBig};
+    let (w, h) = decoder.dimensions();
+    // Two canvases live at once while a frame is composed over the previous one.
+    if w > MAX_SIDE || h > MAX_SIDE || u64::from(w) * u64::from(h) * 4 * 2 > MAX_ALLOC {
+        return Err(anyhow::Error::new(TooBig));
+    }
+    Ok(())
 }
 
 /// A decoder's refusal of a picture over the limits, as [`crate::playback::picture::TooBig`].
@@ -591,5 +605,30 @@ mod tests {
         assert_eq!(picture.frames.len(), 4);
         assert_eq!(picture.duration(), Duration::from_millis(400));
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod canvas_tests {
+    use super::*;
+
+    #[test]
+    fn an_animation_with_a_huge_canvas_is_refused() {
+        // A real one-pixel GIF whose logical screen claims 16000 × 16000 (in the side limit, far over the memory one).
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&16_000u16.to_le_bytes());
+        gif.extend_from_slice(&16_000u16.to_le_bytes());
+        gif.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff]);
+        gif.extend_from_slice(&[b',', 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0, b';']);
+        let path = std::env::temp_dir().join(format!("chigosapp-huge-{}.gif", std::process::id()));
+        std::fs::write(&path, &gif).unwrap();
+        let error = Picture::open(&path).err().expect("refused");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            error
+                .downcast_ref::<crate::playback::picture::TooBig>()
+                .is_some(),
+            "{error:#}"
+        );
     }
 }

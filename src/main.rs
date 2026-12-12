@@ -5,6 +5,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod badge;
 mod call;
 mod clipboard;
 mod convert;
@@ -172,6 +173,7 @@ fn main() -> eframe::Result {
             if background {
                 let (signals, receiver) = std::sync::mpsc::channel();
                 app.tray = tray::Tray::new(&cc.egui_ctx, signals.clone());
+                app.badge = window_handle(cc).and_then(badge::Badge::new);
                 instance::listen(scope, cc.egui_ctx.clone(), signals);
                 app.signals = Some(receiver);
             }
@@ -219,6 +221,15 @@ async fn probe_qr() -> anyhow::Result<()> {
             Ok(())
         }
         _ => anyhow::bail!("no QR code within 30 s"),
+    }
+}
+
+/// The main window's native handle (an HWND on Windows), for its taskbar button.
+fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
     }
 }
 

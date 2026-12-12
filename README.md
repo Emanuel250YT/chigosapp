@@ -75,6 +75,8 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   connected, with a dot on its icon while chats wait unread. Click the icon to bring the window
   back; its menu quits for real. Only one copy runs at a time: starting it again brings the
   running window back, and `--quit` closes the running copy once its session is saved.
+- The taskbar button shows how many messages wait unread (not counting muted or archived chats),
+  in a green badge like the phone's app icon.
 - Windows clipboard keys everywhere: Ctrl+C/X/V, Shift+Delete, Ctrl+Insert, Shift+Insert. Drag
   over messages to select their text; Ctrl+V pastes the latest copy, so copied pictures and files
   become attachments and text goes into the message box. Ctrl+F searches the chats, or the open
@@ -125,6 +127,7 @@ dropped and shown and sound frames played when a player closes.
 | `src/ui.rs`, `src/ui/chat.rs` | The link screen, the chat list and the chat. |
 | `src/profile.rs`, `src/ui/profile.rs` | The contact and group info panel: what WhatsApp answers, and the chat's media, docs and links from the store, page by page and searchable. |
 | `src/ui/me.rs`, `src/ui/photo.rs` | Your profile's settings, and profile photos full size. |
+| `src/badge.rs` | The unread count on the taskbar button (a Windows overlay icon). |
 | `src/instance.rs`, `src/tray.rs` | One copy at a time (a named mutex, and events for "show" and "quit"), and the notification-area icon. |
 | `src/clipboard.rs` | Clipboard keys; Ctrl+V reads files, pictures and text from the latest copy. |
 | `src/markup.rs` | WhatsApp text formatting and links. |

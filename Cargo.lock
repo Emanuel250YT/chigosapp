@@ -679,6 +679,7 @@ dependencies = [
  "memmap2",
  "opus",
  "qrcode",
+ "raw-window-handle",
  "rfd",
  "rusqlite",
  "serde",

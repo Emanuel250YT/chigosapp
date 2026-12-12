@@ -1,6 +1,6 @@
 //! The icon in the notification area. Closing the window leaves Chigosapp running there,
 //! connected, so messages and calls keep arriving; the icon brings the window back and quits
-//! for real. A dot on it says there are unread chats.
+//! for real. A dot on it says there are unread messages.
 
 use std::sync::mpsc::Sender;
 
@@ -16,8 +16,8 @@ pub struct Tray {
     icon: TrayIcon,
     plain: Icon,
     unread: Icon,
-    /// Unread chats shown now; `None` until the first count.
-    shown: Option<usize>,
+    /// Unread messages shown now; `None` until the first count.
+    shown: Option<u32>,
 }
 
 impl Tray {
@@ -79,23 +79,27 @@ impl Tray {
         })
     }
 
-    /// Shows how many chats wait to be read: in the tooltip, and as a dot on the icon.
-    pub fn set_unread(&mut self, chats: usize) {
-        if self.shown == Some(chats) {
+    /// Shows how many messages wait to be read: in the tooltip, and as a dot on the icon.
+    pub fn set_unread(&mut self, messages: u32) {
+        if self.shown == Some(messages) {
             return;
         }
-        self.shown = Some(chats);
-        let _ = self.icon.set_tooltip(Some(tooltip(chats)));
-        let icon = if chats > 0 { &self.unread } else { &self.plain };
+        self.shown = Some(messages);
+        let _ = self.icon.set_tooltip(Some(tooltip(messages)));
+        let icon = if messages > 0 {
+            &self.unread
+        } else {
+            &self.plain
+        };
         let _ = self.icon.set_icon(Some(icon.clone()));
     }
 }
 
-fn tooltip(chats: usize) -> String {
-    match chats {
+fn tooltip(messages: u32) -> String {
+    match messages {
         0 => "Chigosapp".to_owned(),
-        1 => "Chigosapp: 1 unread chat".to_owned(),
-        n => format!("Chigosapp: {n} unread chats"),
+        1 => "Chigosapp: 1 unread message".to_owned(),
+        n => format!("Chigosapp: {n} unread messages"),
     }
 }
 
@@ -130,10 +134,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_tooltip_counts_unread_chats() {
+    fn the_tooltip_counts_unread_messages() {
         assert_eq!(tooltip(0), "Chigosapp");
-        assert_eq!(tooltip(1), "Chigosapp: 1 unread chat");
-        assert_eq!(tooltip(12), "Chigosapp: 12 unread chats");
+        assert_eq!(tooltip(1), "Chigosapp: 1 unread message");
+        assert_eq!(tooltip(12), "Chigosapp: 12 unread messages");
     }
 
     #[test]

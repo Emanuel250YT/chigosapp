@@ -131,6 +131,11 @@ pub struct App {
     /// The notification-area icon; `None` in screenshots, or when Windows refused it (then
     /// closing the window quits).
     pub tray: Option<crate::tray::Tray>,
+    /// The unread count on the taskbar button; `None` in screenshots or off Windows.
+    pub badge: Option<crate::badge::Badge>,
+    /// When to draw the badge again: the taskbar button is new after the window comes back
+    /// from the notification area, and appears a moment after the window does.
+    badge_due: Option<Instant>,
     /// Requests from the icon and from other launches (crate::instance).
     pub signals: Option<Receiver<crate::instance::Signal>>,
     /// The window is closing for real: from the icon's menu or `--quit`.
@@ -332,6 +337,8 @@ impl App {
             no_focus: false,
             focused: true,
             tray: None,
+            badge: None,
+            badge_due: Some(Instant::now() + Duration::from_secs(1)),
             signals: None,
             quitting: false,
             confirm_logout: false,
@@ -1376,6 +1383,7 @@ impl App {
                     if !self.no_focus {
                         ctx.send_viewport_cmd(ViewportCommand::Focus);
                     }
+                    self.badge_due = Some(Instant::now() + Duration::from_millis(600));
                 }
                 crate::instance::Signal::Quit => self.quit(ctx),
             }
@@ -1389,14 +1397,31 @@ impl App {
             self.loaded_uris.clear();
             paths::debug_log("window: hidden in the notification area");
         }
+        // Unread messages, as the phone's app icon counts them: not in muted or archived chats.
         let now = paths::now_secs();
-        let unread = self
+        let unread: u32 = self
             .chats
             .iter()
-            .filter(|c| c.unread > 0 && !c.archived && !c.is_muted(now))
-            .count();
+            .filter(|c| !c.archived && !c.is_muted(now))
+            .map(|c| c.unread)
+            .sum();
         if let Some(tray) = &mut self.tray {
             tray.set_unread(unread);
+        }
+        if let Some(due) = self.badge_due {
+            if Instant::now() >= due {
+                self.badge_due = None;
+                if let Some(badge) = &mut self.badge {
+                    badge.forget();
+                }
+            } else {
+                ctx.request_repaint_after(due - Instant::now());
+            }
+        }
+        if self.badge_due.is_none()
+            && let Some(badge) = &mut self.badge
+        {
+            badge.set(unread);
         }
     }
 

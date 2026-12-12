@@ -1304,12 +1304,16 @@ impl App {
         for (index, path) in files.into_iter().enumerate() {
             let first = index == 0;
             let document = self.attach_menu.documents.remove(&path);
+            let view_once = self.attach_menu.view_once.remove(&path)
+                && !document
+                && crate::ui::attach::can_go_view_once(&path);
             self.send(Command::SendFile {
                 chat: chat.clone(),
                 path,
                 caption: if first { text.clone() } else { String::new() },
                 quote: if first { quote.clone() } else { None },
                 document,
+                view_once,
             });
         }
     }
@@ -1353,6 +1357,16 @@ impl App {
                 }
             }
             _ => {
+                // A photo or sticker the background downloads (or an earlier run) left on disk
+                // shows at once.
+                if !self.demo
+                    && matches!(message.body, Body::Image { .. } | Body::Sticker { .. })
+                    && let Some(path) =
+                        crate::session::downloaded_file(&message.chat, &message.id, &message.body)
+                {
+                    self.media.insert(key, Media::Ready(path));
+                    return;
+                }
                 self.media.insert(key, Media::Downloading);
                 self.send(Command::Download {
                     chat: message.chat.clone(),

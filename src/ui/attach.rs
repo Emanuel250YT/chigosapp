@@ -22,6 +22,19 @@ use crate::ui::{avatar, icon_button, paint_text};
 const PICTURES: [&str; 5] = ["jpg", "jpeg", "png", "webp", "gif"];
 const MENU_WIDTH: f32 = 220.0;
 
+/// Whether a waiting file may go view once: a photo, or a video WhatsApp plays (an MP4). GIFs
+/// and documents cannot.
+pub fn can_go_view_once(path: &std::path::Path) -> bool {
+    let extension = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        extension.as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "mp4" | "m4v"
+    )
+}
+
 /// The menu's entries, each with its glyph and colour.
 const ENTRIES: [(Entry, &str, &str, Color32); 4] = [
     (
@@ -64,6 +77,8 @@ pub struct AttachMenu {
     /// Files picked through "Document" that wait above the composer: they go as documents, so
     /// pictures and videos arrive untouched.
     pub documents: HashSet<PathBuf>,
+    /// Waiting photos and videos the other side may open only once (their "1" is on).
+    pub view_once: HashSet<PathBuf>,
     contacts: Option<ContactPicker>,
     location: Option<LocationDialog>,
 }
@@ -132,6 +147,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let pending = &app.pending;
     state
         .documents
+        .retain(|path| pending.values().any(|files| files.contains(path)));
+    state
+        .view_once
         .retain(|path| pending.values().any(|files| files.contains(path)));
     // Dialogs belong to the chat they were opened in.
     if state
@@ -264,6 +282,9 @@ fn run(app: &mut App, ctx: &egui::Context, chat: &str, entry: Entry) {
                 .pick_files()
             {
                 app.attach_menu.documents.extend(files.iter().cloned());
+                for file in &files {
+                    app.attach_menu.view_once.remove(file);
+                }
                 app.attach(files);
             }
         }

@@ -63,7 +63,7 @@ pub fn parse(message: &wa::Message) -> Parsed {
             emoji: reaction.text.clone().unwrap_or_default(),
         };
     }
-    let body = body_of(base);
+    let body = content_of(message);
     if is_silent(base, &body) {
         return Parsed::Ignore;
     }
@@ -73,7 +73,7 @@ pub fn parse(message: &wa::Message) -> Parsed {
         let summary = c
             .quoted_message
             .as_option()
-            .map(|q| body_of(q.get_base_message()).summary())
+            .map(|q| content_of(q).summary())
             .unwrap_or_default();
         Some(Quote {
             id,
@@ -105,6 +105,16 @@ fn is_silent(message: &wa::Message, body: &Body) -> bool {
     rest == wa::Message::default()
 }
 
+/// What a whole message (wrappers and all) shows: its body, or for a view-once message only that
+/// it is one (its media is never shown here).
+pub fn content_of(message: &wa::Message) -> Body {
+    match crate::view_once::kind_of(message) {
+        Some(kind) => Body::ViewOnce { kind },
+        None => body_of(message.get_base_message()),
+    }
+}
+
+/// What an unwrapped message shows (see [`content_of`] for whole messages).
 pub fn body_of(message: &wa::Message) -> Body {
     if let Some(text) = message.conversation.as_deref() {
         return Body::Text(text.to_owned());

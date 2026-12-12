@@ -165,12 +165,39 @@ pub enum Body {
         question: String,
         options: Vec<String>,
     },
+    /// A view-once photo, video or voice message. Its media is never shown, downloaded or kept
+    /// here: WhatsApp gives it to the phone only (see `crate::view_once`).
+    ViewOnce {
+        kind: ViewOnceKind,
+    },
     /// Deleted for everyone.
     Deleted,
     /// A group event or other notice drawn centered in the chat.
     Notice(String),
     /// Something this client does not draw yet; the text says what it is.
     Unsupported(String),
+}
+
+/// What a view-once message holds, when the message says (the stub linked devices receive does
+/// not).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewOnceKind {
+    Photo,
+    Video,
+    Voice,
+    Unknown,
+}
+
+impl ViewOnceKind {
+    /// "View once photo", or "View once message" when the kind is not known.
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewOnceKind::Photo => "View once photo",
+            ViewOnceKind::Video => "View once video",
+            ViewOnceKind::Voice => "View once voice message",
+            ViewOnceKind::Unknown => "View once message",
+        }
+    }
 }
 
 impl Body {
@@ -192,6 +219,7 @@ impl Body {
             Body::Location { name, .. } => with_caption("📍 Location", name),
             Body::Contact { name } => format!("👤 {name}"),
             Body::Poll { question, .. } => format!("📊 {question}"),
+            Body::ViewOnce { kind } => kind.label().to_owned(),
             Body::Deleted => "This message was deleted".to_owned(),
             Body::Notice(text) => text.clone(),
             Body::Unsupported(what) => what.clone(),
@@ -569,5 +597,17 @@ mod tests {
             .summary(),
             "🎤 Voice message (1:15)"
         );
+        // View-once messages say only what they are, in the list and in quotes.
+        for (kind, label) in [
+            (ViewOnceKind::Photo, "View once photo"),
+            (ViewOnceKind::Video, "View once video"),
+            (ViewOnceKind::Voice, "View once voice message"),
+            (ViewOnceKind::Unknown, "View once message"),
+        ] {
+            let body = Body::ViewOnce { kind };
+            assert_eq!(body.summary(), label);
+            assert!(!body.has_media());
+            assert_eq!(Shared::of(&body), Shared::Nothing);
+        }
     }
 }

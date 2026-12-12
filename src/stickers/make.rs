@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use image::imageops::FilterType;
-use image::{AnimationDecoder as _, RgbaImage};
+use image::{AnimationDecoder as _, ImageDecoder as _, RgbaImage};
+
+use crate::playback::picture::limits;
 
 use crate::stickers::SIDE;
 use crate::stickers::caption::{self, Place};
@@ -58,7 +60,8 @@ impl Picture {
         }
     }
 
-    /// Opens a PNG, JPEG, WebP, BMP or GIF. Animated GIFs and WebPs keep their frames.
+    /// Opens a PNG, JPEG, WebP, BMP or GIF. Animated GIFs and WebPs keep their frames. It may
+    /// be someone else's picture, so it decodes under [`crate::playback::picture::limits`].
     pub fn open(path: &Path) -> Result<Self> {
         let size = std::fs::metadata(path).context("picture file")?.len();
         if size > MAX_FILE {
@@ -68,13 +71,16 @@ impl Picture {
         let format = image::guess_format(&bytes).context("not a picture")?;
         let animation = match format {
             image::ImageFormat::Gif => {
-                let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))
+                let mut decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))
                     .context("decode GIF")?;
+                decoder.set_limits(limits()).map_err(too_big)?;
                 Some(frames(decoder.into_frames())?)
             }
             image::ImageFormat::WebP => {
-                let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes))
-                    .context("decode WebP")?;
+                let mut decoder =
+                    image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes))
+                        .context("decode WebP")?;
+                decoder.set_limits(limits()).map_err(too_big)?;
                 if decoder.has_animation() {
                     Some(frames(decoder.into_frames())?)
                 } else {
@@ -89,8 +95,7 @@ impl Picture {
                 picture.frames.into_iter().next().context("no frames")?,
             )),
             None => {
-                let image = image::load_from_memory_with_format(&bytes, format)
-                    .context("decode picture")?;
+                let image = crate::playback::picture::decode(&bytes)?;
                 Ok(Self::still(image.to_rgba8()))
             }
         }
@@ -102,6 +107,14 @@ impl Picture {
 
     pub fn duration(&self) -> Duration {
         self.delays.iter().sum()
+    }
+}
+
+/// A decoder's refusal of a picture over the limits, as [`crate::playback::picture::TooBig`].
+fn too_big(error: image::ImageError) -> anyhow::Error {
+    match error {
+        image::ImageError::Limits(_) => anyhow::Error::new(crate::playback::picture::TooBig),
+        other => anyhow::Error::new(other).context("decode picture"),
     }
 }
 

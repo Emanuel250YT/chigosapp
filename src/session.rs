@@ -13,6 +13,7 @@ use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::wacore::types::events::UnavailableType;
 use whatsapp_rust::wacore::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{AppStateResyncMode, WAPatchName};
@@ -26,6 +27,7 @@ use crate::model::{ChatId, ChatKind, Member, Message, MyProfile, ProfileInfo, St
 use crate::paths;
 use crate::share::{Card, Place};
 
+mod autodownload;
 mod reupload;
 mod status;
 mod stickers;
@@ -47,6 +49,8 @@ pub enum Command {
         quote: Option<String>,
         /// Sent as a document even when it is a picture or a video, so it arrives untouched.
         document: bool,
+        /// A photo or video the other side can open once (see `crate::view_once`).
+        view_once: bool,
     },
     /// A GIF, sent as WhatsApp sends them: a silent MP4 uploaded fresh, playing as a GIF.
     /// Answered with [`Event::GifSent`].
@@ -293,13 +297,105 @@ pub fn media_dir() -> PathBuf {
 }
 
 /// Where a downloaded video (GIFs included) is kept.
-pub fn video_path(id: &str) -> PathBuf {
-    media_dir().join(format!("{}.mp4", safe_name(id)))
+pub fn video_path(chat: &str, id: &str) -> PathBuf {
+    media_file(
+        &media_dir(),
+        &media_name(chat, id),
+        &MediaFile::Named("mp4"),
+    )
 }
 
-/// A message id as a file name: only its ASCII letters and digits.
-fn safe_name(id: &str) -> String {
+/// What a message's downloads are called in the media folder: a hash of its chat and its id.
+/// Senders pick message ids, so the id alone could name another chat's file.
+pub fn media_name(chat: &str, id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{chat}\n{id}").as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    hex[..32].to_owned()
+}
+
+/// What older versions called a message's downloads: its id's ASCII letters and digits. Such a
+/// file is used only when it proves to be the message's (see [`adopt`]).
+fn legacy_name(id: &str) -> String {
     id.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+/// Which file a message downloads to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MediaFile {
+    /// `<name>.<extension>`: photos, videos, audio, stickers.
+    Named(&'static str),
+    /// `<name>\<file name>`: documents keep the sender's file name.
+    Document(String),
+}
+
+impl MediaFile {
+    /// The file a message body downloads to, and the preview side for pictures.
+    fn of_body(body: &crate::model::Body) -> Option<(Self, Option<u32>)> {
+        use crate::model::Body;
+        Some(match body {
+            Body::Image { .. } => (MediaFile::Named("jpg"), Some(PHOTO_PREVIEW)),
+            Body::Video { .. } => (MediaFile::Named("mp4"), None),
+            Body::Sticker { .. } => (MediaFile::Named("webp"), Some(STICKER_PREVIEW)),
+            Body::Document { name, .. } => (MediaFile::Document(sanitize_file_name(name)), None),
+            _ => return None,
+        })
+    }
+}
+
+/// Preview sides: photos in bubbles, stickers.
+const PHOTO_PREVIEW: u32 = 480;
+const STICKER_PREVIEW: u32 = 192;
+
+/// `file` of the message called `name` (see [`media_name`]) in `dir`.
+fn media_file(dir: &Path, name: &str, file: &MediaFile) -> PathBuf {
+    match file {
+        MediaFile::Named(extension) => dir.join(format!("{name}.{extension}")),
+        MediaFile::Document(file_name) => dir.join(name).join(file_name),
+    }
+}
+
+/// Takes a file an older version downloaded under the message id alone (`legacy`) as this
+/// message's file (`path`), when it is: its SHA-256 must be the message's. It is linked (or
+/// copied) under the new name and its preview made; the old name stays for older versions.
+/// Returns whether it was taken.
+fn adopt(legacy: &Path, path: &Path, sha256: &[u8], preview_side: Option<u32>) -> Result<bool> {
+    use sha2::{Digest, Sha256};
+    if sha256.is_empty() || legacy == path || !legacy.is_file() {
+        return Ok(false);
+    }
+    // Hashed as it is read: documents can be big.
+    let mut hasher = Sha256::new();
+    let mut file = std::io::BufReader::new(std::fs::File::open(legacy)?);
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = std::io::Read::read(&mut file, &mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&chunk[..read]);
+    }
+    if hasher.finalize().as_slice() != sha256 {
+        return Ok(false);
+    }
+    if !path.is_file() {
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let part = part_path(path);
+        let _ = std::fs::remove_file(&part);
+        if std::fs::hard_link(legacy, &part).is_err() {
+            std::fs::copy(legacy, &part)?;
+        }
+        std::fs::rename(&part, path)?;
+        mark_from_internet(path);
+    }
+    if let Some(side) = preview_side
+        && !preview_path(path).is_file()
+    {
+        write_preview(&std::fs::read(path)?, side, &preview_path(path))?;
+    }
+    Ok(true)
 }
 
 pub fn avatar_dir() -> PathBuf {
@@ -479,6 +575,7 @@ async fn connect_once(
             }),
         )
     };
+    let (downloads, jobs) = autodownload::Downloads::new();
     let ingest = Arc::new(Ingest {
         db: db.clone(),
         out: out.clone(),
@@ -486,6 +583,7 @@ async fn connect_once(
         reuploads: tokio::sync::Semaphore::new(reupload::AT_ONCE),
         tally: Default::default(),
         receipts: Default::default(),
+        downloads,
     });
     let (logged_out_tx, mut logged_out) = tokio::sync::watch::channel(false);
     let (live_tx, live_rx) = unbounded_channel();
@@ -503,10 +601,17 @@ async fn connect_once(
         .await
         .context("start client")?;
     let client = bot.client();
-    let workers = [
+    let mut workers = vec![
         tokio::spawn(drain(ingest.clone(), client.clone(), live_rx)),
         tokio::spawn(drain(ingest.clone(), client.clone(), history_rx)),
     ];
+    for _ in 0..autodownload::AT_ONCE {
+        workers.push(tokio::spawn(autodownload::work(
+            ingest.clone(),
+            client.clone(),
+            jobs.clone(),
+        )));
+    }
     let mut handle = bot.spawn();
     let ended = loop {
         tokio::select! {
@@ -540,6 +645,7 @@ async fn connect_once(
         }
     };
     ingest.calls.end_all().await;
+    ingest.downloads.stop();
     if !matches!(ended, Ended::Stopped) {
         let report = handle.shutdown().await;
         paths::debug_log(&format!("session: shut down: {:?}", report.run));
@@ -590,6 +696,15 @@ async fn drain(
 
 use whatsapp_rust::prelude::Event as Event_;
 
+/// How a file goes out (see `Ingest::upload`).
+#[derive(Clone, Copy, Debug)]
+struct Upload {
+    /// As a document, untouched.
+    document: bool,
+    /// A photo or video to be opened once, sent without a preview.
+    view_once: bool,
+}
+
 struct Ingest {
     db: Arc<Db>,
     out: Out,
@@ -600,6 +715,8 @@ struct Ingest {
     tally: reupload::SharedTally,
     /// Whether the account's read receipts are off, as last asked (status view receipts).
     receipts: status::ReceiptsGate,
+    /// Photos and stickers kept on disk without being opened (see [`autodownload`]).
+    downloads: autodownload::Downloads,
 }
 
 fn me(client: &Client) -> String {
@@ -642,6 +759,9 @@ impl Ingest {
                         .unwrap_or_default(),
                     name: client.push_name(),
                 });
+                // Photos and stickers of the last month that are not on disk yet, a while
+                // after connecting.
+                autodownload::start_backfill(self, client);
                 let ingest = Arc::clone(self);
                 let client = client.clone();
                 tokio::spawn(async move {
@@ -673,6 +793,18 @@ impl Ingest {
                     {
                         paths::debug_log(&format!("message not stored: {error:#}"));
                     }
+                }
+            }
+            // A view-once photo, video or voice message: WhatsApp keeps it for the phone and
+            // sends linked devices only a stub saying there is one. It shows as such.
+            Event_::UndecryptableMessage(stub)
+                if stub.is_unavailable && stub.unavailable_type == UnavailableType::ViewOnce =>
+            {
+                if let Err(error) = self
+                    .live_message(client, &crate::view_once::stub(), &stub.info)
+                    .await
+                {
+                    paths::debug_log(&format!("view once stub not stored: {error:#}"));
                 }
             }
             Event_::Receipt(receipt) => self.receipt(client, receipt).await,
@@ -955,6 +1087,8 @@ impl Ingest {
         let push_name = Some(info.push_name.as_str()).filter(|n| !n.is_empty());
         let changed = match convert::parse(message) {
             Parsed::Content { .. } => {
+                // Its innermost message, or what is kept of a view-once one.
+                let raw = crate::view_once::storable(message);
                 let inserted = self.db.write(|b| {
                     let inserted = b.insert_message(&Stored {
                         chat: &chat,
@@ -968,7 +1102,7 @@ impl Ingest {
                         } else {
                             Status::None
                         },
-                        raw: Some(message.get_base_message()),
+                        raw: Some(&*raw),
                         notice: None,
                     })?;
                     if inserted && !source.is_from_me {
@@ -983,6 +1117,10 @@ impl Ingest {
                 })?;
                 if inserted && let Some(stored) = self.db.message(&chat, &id)? {
                     self.out.send(Event::Message(Box::new(stored)));
+                }
+                // Photos and stickers are kept on disk as they arrive, ours from the phone too.
+                if inserted && let Some(kind) = autodownload::kind_of(&raw) {
+                    self.downloads.queue(&chat, &id, kind);
                 }
                 if inserted
                     && ChatKind::of(&chat) == ChatKind::Group
@@ -1165,9 +1303,10 @@ impl Ingest {
                 caption,
                 quote,
                 document,
+                view_once,
             } => {
                 // A moving .gif goes as a GIF, like the phone sends it; a still one as a photo.
-                if !document && is_gif_file(&path) {
+                if !document && !view_once && is_gif_file(&path) {
                     let probed = path.clone();
                     let animated = tokio::task::spawn_blocking(move || {
                         crate::playback::transcode::is_animated(&probed)
@@ -1179,9 +1318,17 @@ impl Ingest {
                             .await;
                     }
                 }
-                let mut message = self.upload(client, &path, caption, document).await?;
+                let media = Upload {
+                    document,
+                    view_once,
+                };
+                let mut message = self.upload(client, &path, caption, media).await?;
+                // The quote goes on the photo or video itself, so before it is wrapped.
                 if let Some(quote) = quote {
                     message = self.quoting(&chat, &quote, message)?;
+                }
+                if view_once {
+                    message = crate::view_once::for_sending(message)?;
                 }
                 self.send(client, &chat, message).await
             }
@@ -1504,7 +1651,7 @@ impl Ingest {
             None => message,
         };
         let id = client.generate_message_id();
-        let kept = video_path(id.as_str());
+        let kept = video_path(chat, id.as_str());
         if let Some(dir) = kept.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -1531,7 +1678,7 @@ impl Ingest {
         }
         if let Some(path) = copies
             .iter()
-            .map(|(_, id)| video_path(id))
+            .map(|(chat, id)| video_path(chat, id))
             .find(|path| path.exists())
         {
             return Ok(path);
@@ -1587,13 +1734,23 @@ impl Ingest {
 
     /// Uploads a file as the message WhatsApp shows best: photos as photos, MP4 videos phones can
     /// play as videos, anything else (everything, when `document`) as a document.
+    /// Uploads a file as the message that carries it. Nothing is written to the media folder:
+    /// pictures are converted in memory.
     async fn upload(
         &self,
         client: &Client,
         path: &Path,
         caption: String,
-        document: bool,
+        how: Upload,
     ) -> Result<wa::Message> {
+        let Upload {
+            document,
+            view_once,
+        } = how;
+        anyhow::ensure!(
+            !(document && view_once),
+            "documents cannot be sent view once"
+        );
         let data = tokio::fs::read(path)
             .await
             .with_context(|| format!("read {}", path.display()))?;
@@ -1611,7 +1768,8 @@ impl Ingest {
         let still_gif = extension == "gif" && image::load_from_memory(&data).is_ok();
         if !document && (matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") || still_gif)
         {
-            let thumbnail = thumbnail(&data);
+            // A view-once photo goes without a preview: it shows only when opened.
+            let thumbnail = if view_once { None } else { thumbnail(&data) };
             // WhatsApp shows photos as JPEG; convert PNG/WebP/GIF so every phone can open them.
             let data = if extension == "jpg" || extension == "jpeg" {
                 data
@@ -1657,6 +1815,12 @@ impl Ingest {
                     }
                     return Ok(message);
                 }
+                Err(why) if view_once => {
+                    paths::debug_log(&format!("view once video not sent: {why:#}"));
+                    anyhow::bail!(
+                        "{name} cannot be sent view once: WhatsApp plays only MP4 videos in H.264"
+                    );
+                }
                 Err(why) => {
                     paths::debug_log(&format!("video sent as a document: {why:#}"));
                     self.out.send(Event::Notice(format!(
@@ -1665,6 +1829,7 @@ impl Ingest {
                 }
             }
         }
+        anyhow::ensure!(!view_once, "only photos and videos can be sent view once");
         let upload = client
             .upload(data, MediaType::Document, Default::default())
             .await
@@ -1677,21 +1842,38 @@ impl Ingest {
         Ok(media::document_message(upload, options))
     }
 
+    /// A stored message's media, downloaded into the media folder (or found there), for the
+    /// person: an expired reference is taken to the phone once.
     async fn download(&self, client: &Client, chat: &str, id: &str) -> Result<PathBuf> {
+        self.download_with(client, chat, id, reupload::Recovery::AskPhone)
+            .await
+    }
+
+    /// [`Self::download`], saying what an expired reference gets. One download of a message
+    /// runs at a time: a second one waits and then finds the file.
+    async fn download_with(
+        &self,
+        client: &Client,
+        chat: &str,
+        id: &str,
+        recovery: reupload::Recovery,
+    ) -> Result<PathBuf> {
         let dir = media_dir();
         std::fs::create_dir_all(&dir)?;
         let raw = self.db.raw(chat, id)?.context("message not stored")?;
+        anyhow::ensure!(
+            !raw.is_view_once(),
+            "view once media opens only on your phone"
+        );
         let base = raw.get_base_message();
-        let safe = safe_name(id);
-        let file = |extension: &str| dir.join(format!("{safe}.{extension}"));
-        let (path, preview_side) = if base.image_message.as_option().is_some() {
-            (file("jpg"), Some(480))
+        let (file, preview_side) = if base.image_message.as_option().is_some() {
+            (MediaFile::Named("jpg"), Some(PHOTO_PREVIEW))
         } else if base.video_message.as_option().is_some() {
-            (file("mp4"), None)
+            (MediaFile::Named("mp4"), None)
         } else if base.audio_message.as_option().is_some() {
-            (file("ogg"), None)
+            (MediaFile::Named("ogg"), None)
         } else if base.sticker_message.as_option().is_some() {
-            (file("webp"), Some(192))
+            (MediaFile::Named("webp"), Some(STICKER_PREVIEW))
         } else if let Some(doc) = base.document_message.as_option() {
             // Keep the sender's file name so "Open" shows something meaningful.
             let name = doc
@@ -1699,27 +1881,80 @@ impl Ingest {
                 .clone()
                 .or_else(|| doc.title.clone())
                 .unwrap_or_else(|| "file".to_owned());
-            (dir.join(&safe).join(sanitize_file_name(&name)), None)
+            (MediaFile::Document(sanitize_file_name(&name)), None)
         } else {
             anyhow::bail!("nothing to download");
         };
+        let path = media_file(&dir, &media_name(chat, id), &file);
+        let _turn = self.downloads.turn(chat, id).await;
         // Downloaded before (this run or an earlier one): no network.
         let preview_ready = preview_side.is_none() || preview_path(&path).exists();
         if path.exists() && preview_ready {
             return Ok(path);
         }
-        // An expired reference is renewed by the phone once (see `reupload`).
-        let bytes = self.download_stored(client, chat, id, &raw).await?;
+        // An older version's file, named by the id alone, counts when it is this message's.
+        let legacy = legacy_name(id);
+        let sha256 = reupload::media_of(&raw)
+            .and_then(|(media, _)| media.file_sha256())
+            .map(<[u8]>::to_vec);
+        if let Some(sha256) = sha256.filter(|_| !legacy.is_empty()) {
+            let legacy = media_file(&dir, &legacy, &file);
+            let target = path.clone();
+            let adopted =
+                tokio::task::spawn_blocking(move || adopt(&legacy, &target, &sha256, preview_side))
+                    .await?;
+            match adopted {
+                Ok(true) => return Ok(path),
+                Err(error) if error.is::<crate::playback::picture::TooBig>() => {
+                    return Err(self.picture_failed(error));
+                }
+                // Not this message's, or it could not be taken: download it anew.
+                Ok(false) | Err(_) => {}
+            }
+        }
+        // An expired reference is renewed by the phone once, when asked (see `reupload`).
+        let bytes = self
+            .download_stored(client, chat, id, &raw, recovery)
+            .await?;
+        // Pictures are decoded for their preview first: one that cannot be leaves no file.
+        let (bytes, preview) = match preview_side {
+            Some(side) => {
+                let (bytes, preview) = tokio::task::spawn_blocking(move || {
+                    let preview = preview_png(&bytes, side);
+                    (bytes, preview)
+                })
+                .await?;
+                let preview = preview.map_err(|error| self.picture_failed(error))?;
+                (bytes, Some(preview))
+            }
+            None => (bytes, None),
+        };
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)?;
         }
-        tokio::fs::write(&path, &bytes).await?;
+        let part = part_path(&path);
+        tokio::fs::write(&part, &bytes).await?;
+        tokio::fs::rename(&part, &path).await?;
         mark_from_internet(&path);
-        if let Some(side) = preview_side {
-            let preview = preview_path(&path);
-            tokio::task::spawn_blocking(move || write_preview(&bytes, side, &preview)).await??;
+        if let Some(preview) = preview {
+            let preview_file = preview_path(&path);
+            let part = part_path(&preview_file);
+            tokio::fs::write(&part, &preview).await?;
+            tokio::fs::rename(&part, &preview_file).await?;
         }
         Ok(path)
+    }
+
+    /// A picture that could not be decoded for its preview: one over the size limits is noted
+    /// for the log's summary of media outcomes (never with the message).
+    fn picture_failed(&self, error: anyhow::Error) -> anyhow::Error {
+        if error.is::<crate::playback::picture::TooBig>() {
+            self.note(
+                "media: a picture over the size limits was not decoded".to_owned(),
+                "too big",
+            );
+        }
+        error
     }
 
     /// What the profile panel shows that only WhatsApp knows. Failures land in `error`, so the
@@ -2005,35 +2240,62 @@ pub fn preview_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{stem}.preview.png"))
 }
 
-/// Where `Ingest::download` keeps a video's or a document's file, when it is there already
-/// (downloaded by this run or an earlier one). Pictures and stickers are not looked for: they
-/// download by themselves when shown, which costs no network once they are on disk.
-pub fn downloaded_file(id: &str, body: &crate::model::Body) -> Option<PathBuf> {
-    use crate::model::Body;
-
-    let dir = media_dir();
-    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    if safe.is_empty() {
-        return None;
-    }
-    let path = match body {
-        Body::Video { .. } => dir.join(format!("{safe}.mp4")),
-        Body::Document { name, .. } => dir.join(&safe).join(sanitize_file_name(name)),
-        _ => return None,
-    };
-    path.is_file().then_some(path)
+/// Where `Ingest::download` keeps a message's file, when it is there already (downloaded by
+/// this run, an earlier one or the background downloads of photos and stickers). A photo or
+/// sticker counts only with its preview, which is written last. Files an older version named by
+/// the id alone are not looked at here: the download checks them (see [`adopt`]).
+pub fn downloaded_file(chat: &str, id: &str, body: &crate::model::Body) -> Option<PathBuf> {
+    downloaded_in(&media_dir(), chat, id, body)
 }
 
-pub(crate) fn write_preview(bytes: &[u8], side: u32, path: &Path) -> Result<()> {
-    let image = image::load_from_memory(bytes).context("decode picture")?;
+fn downloaded_in(dir: &Path, chat: &str, id: &str, body: &crate::model::Body) -> Option<PathBuf> {
+    let (file, preview_side) = MediaFile::of_body(body)?;
+    let path = media_file(dir, &media_name(chat, id), &file);
+    let preview_ready = preview_side.is_none() || preview_path(&path).is_file();
+    (path.is_file() && preview_ready).then_some(path)
+}
+
+/// A downloaded photo's (or sticker's) file, when both it and its preview are on disk.
+pub fn stored_picture(chat: &str, id: &str, sticker: bool) -> Option<PathBuf> {
+    let extension = if sticker { "webp" } else { "jpg" };
+    let path = media_file(
+        &media_dir(),
+        &media_name(chat, id),
+        &MediaFile::Named(extension),
+    );
+    (path.is_file() && preview_path(&path).is_file()).then_some(path)
+}
+
+/// Where a file is written before it takes its name, so nothing ever reads half of it.
+fn part_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    path.with_file_name(name)
+}
+
+/// The small PNG bubbles draw for a picture, at most `side` wide and tall. The picture is
+/// decoded under the limits for pictures from others: one over them fails with
+/// [`crate::playback::picture::TooBig`].
+pub(crate) fn preview_png(bytes: &[u8], side: u32) -> Result<Vec<u8>> {
+    let image = crate::playback::picture::decode(bytes)?;
     let small = if image.width() > side || image.height() > side {
         image.thumbnail(side, side)
     } else {
         image
     };
+    let mut png = std::io::Cursor::new(Vec::new());
     small
-        .save_with_format(path, image::ImageFormat::Png)
+        .write_to(&mut png, image::ImageFormat::Png)
         .context("save preview")?;
+    Ok(png.into_inner())
+}
+
+/// Writes [`preview_png`] to `path`, whole or not at all.
+pub(crate) fn write_preview(bytes: &[u8], side: u32, path: &Path) -> Result<()> {
+    let png = preview_png(bytes, side)?;
+    let part = part_path(path);
+    std::fs::write(&part, png).context("save preview")?;
+    std::fs::rename(&part, path).context("save preview")?;
     Ok(())
 }
 
@@ -2302,6 +2564,7 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
                 match info.message.as_option() {
                     Some(message) => match convert::parse(message) {
                         Parsed::Content { .. } => {
+                            let raw = crate::view_once::storable(message);
                             let stored = Stored {
                                 chat: &chat,
                                 id,
@@ -2310,7 +2573,7 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
                                 from_me,
                                 ts,
                                 status,
-                                raw: Some(message.get_base_message()),
+                                raw: Some(&*raw),
                                 notice: None,
                             };
                             if b.insert_message(&stored)? {
@@ -2403,6 +2666,89 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn media_files_are_named_by_chat_and_id() {
+        use super::{MediaFile, media_file, media_name};
+        let (person, group) = ("5491111111111@s.whatsapp.net", "120363000000000001@g.us");
+        // Senders pick ids: the same one in two chats names two files.
+        let (a, b) = (media_name(person, "3EB0ABC"), media_name(group, "3EB0ABC"));
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(a, media_name(person, "3EB0ABC"));
+        // Nor do ids that only differ in what the old names dropped.
+        assert_ne!(
+            media_name(person, "3EB0-ABC"),
+            media_name(person, "3EB0ABC")
+        );
+        let dir = std::path::Path::new("media");
+        let photo = MediaFile::Named("jpg");
+        assert_ne!(media_file(dir, &a, &photo), media_file(dir, &b, &photo));
+        let document = MediaFile::Document("report.pdf".to_owned());
+        assert_ne!(
+            media_file(dir, &a, &document).parent(),
+            media_file(dir, &b, &document).parent()
+        );
+    }
+
+    #[test]
+    fn an_old_file_is_reused_only_when_it_is_the_messages() {
+        use sha2::{Digest, Sha256};
+
+        use super::{
+            MediaFile, adopt, downloaded_in, legacy_name, media_file, media_name, preview_path,
+        };
+        use crate::model::Body;
+        let png = |color: [u8; 4]| {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(8, 6, image::Rgba(color))
+                .write_to(&mut out, image::ImageFormat::Png)
+                .unwrap();
+            out.into_inner()
+        };
+        let dir = std::env::temp_dir().join(format!("chigosapp-adopt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (chat, other, id) = (
+            "5491111111111@s.whatsapp.net",
+            "120363000000000001@g.us",
+            "3EB0ABC",
+        );
+        let photo = MediaFile::Named("jpg");
+        let ours = png([10, 200, 30, 255]);
+        let sha = Sha256::digest(&ours).to_vec();
+        let legacy = media_file(&dir, &legacy_name(id), &photo);
+        let path = media_file(&dir, &media_name(chat, id), &photo);
+        let body = Body::Image {
+            caption: None,
+            thumb: None,
+            width: 8,
+            height: 6,
+        };
+
+        // Another chat's message with the same id left its photo under the old name.
+        std::fs::write(&legacy, png([250, 0, 0, 255])).unwrap();
+        assert!(!adopt(&legacy, &path, &sha, Some(480)).unwrap());
+        assert!(!path.exists());
+        assert_eq!(downloaded_in(&dir, chat, id, &body), None);
+
+        // This message's own file is taken under the new name, with a preview; the old name
+        // stays.
+        std::fs::write(&legacy, &ours).unwrap();
+        assert!(adopt(&legacy, &path, &sha, Some(480)).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), ours);
+        assert!(preview_path(&path).is_file());
+        assert!(legacy.is_file());
+        assert_eq!(downloaded_in(&dir, chat, id, &body), Some(path));
+        // The other chat's message with the same id does not see it.
+        assert_eq!(downloaded_in(&dir, other, id, &body), None);
+        // Without a hash to check, nothing is taken.
+        let elsewhere = media_file(&dir, &media_name(other, id), &photo);
+        assert!(!adopt(&legacy, &elsewhere, &[], Some(480)).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn profile_photos_are_the_centre_square_at_most_640_px() {

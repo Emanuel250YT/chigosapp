@@ -513,6 +513,28 @@ pub fn fill(db: &Db) {
             text("De nada 🤗"),
             Status::None,
         )?;
+        // View-once messages (`--demo-chat view-once`): ours, one opened, and one of Sofi's that
+        // reached this device as WhatsApp's stub.
+        if let Ok(sent) = crate::view_once::for_sending(video(12, false, None)) {
+            put(SOFI, ME, minutes(60 * 48 + 20), sent, Status::Delivered)?;
+        }
+        if let Ok(sent) = crate::view_once::for_sending(photo(Some("Shh 🤫"))) {
+            put(SOFI, ME, minutes(60 * 48 + 12), sent, Status::Played)?;
+        }
+        put(
+            SOFI,
+            SOFI,
+            minutes(60 * 48 + 10),
+            text("Jajaja ya la vi 🙈"),
+            Status::None,
+        )?;
+        put(
+            SOFI,
+            SOFI,
+            minutes(60 * 48),
+            crate::view_once::stub(),
+            Status::None,
+        )?;
         put(
             TRABAJO,
             JUAN,
@@ -826,8 +848,9 @@ pub fn fill(db: &Db) {
 }
 
 /// Puts the window in the state screenshots show: linked, a chat open, someone typing.
-/// `chat` picks the open chat: `group`, `docs`, `voice` or `media`; anything else opens Ana.
-/// `attach` adds files waiting to be sent, `call` a group call going on, `ring` a call ringing,
+/// `chat` picks the open chat: `group`, `docs`, `voice`, `media` or `view-once` (Sofi's, with
+/// view-once messages); anything else opens Ana. `attach` adds files waiting to be sent,
+/// `attach-view-once` two pictures waiting in Sofi's chat, one with its "1" on, `call` a group call going on, `ring` a call ringing,
 /// `video` a video call going on and `video-ring` a video call ringing. `attach-menu` opens the
 /// paperclip's menu, `contact-picker` its contact picker and `location` its location dialog;
 /// `pdf`, `pdf-broken`, `textfile` and `file` open one of the docs chat's documents in the viewer.
@@ -858,12 +881,14 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         ) => TRABAJO,
         Some("voice") => MAMA,
         Some("media") => CAMI,
+        Some("view-once" | "attach-view-once") => SOFI,
         Some("call") => FUTBOL,
         _ => ANA,
     };
     app.open_chat(ctx, open.to_owned());
     match chat {
         Some("attach") => attach(app),
+        Some("attach-view-once") => attach_view_once(app),
         Some("voice") => voice_note(app, ctx),
         Some("call") => group_call(app),
         Some("ring") => {
@@ -1095,6 +1120,35 @@ fn attach(app: &mut App) {
         ],
     );
     app.drafts.insert(ANA.to_owned(), "Mirá estas".to_owned());
+}
+
+/// `--demo-chat attach-view-once`: two pictures drawn now wait in Sofi's chat, the first with
+/// its "1" on (it goes view once). They are written to the temporary folder.
+fn attach_view_once(app: &mut App) {
+    let dir = std::env::temp_dir().join("chigosapp-demo");
+    let once = dir.join("view-once.jpg");
+    let other = dir.join("beach.jpg");
+    let beach = image::RgbImage::from_fn(640, 480, |x, y| {
+        let sand = y > 300 + ((x as f32 / 40.0).sin() * 8.0) as u32;
+        if sand {
+            image::Rgb([226, 200, 150])
+        } else if y > 220 {
+            image::Rgb([40, (120 + y / 8) as u8, 170])
+        } else {
+            image::Rgb([(120 + y / 4) as u8, (180 + y / 8) as u8, 235])
+        }
+    });
+    let written = std::fs::create_dir_all(&dir)
+        .and_then(|_| std::fs::write(&once, sunset()))
+        .and_then(|_| std::fs::write(&other, jpeg(&beach)));
+    if written.is_err() {
+        return;
+    }
+    app.pending
+        .insert(SOFI.to_owned(), vec![once.clone(), other]);
+    app.attach_menu.view_once.insert(once);
+    app.drafts
+        .insert(SOFI.to_owned(), "Mirá esta 👀".to_owned());
 }
 
 /// `--demo-chat voice`: Mamá's voice note downloaded (a one-second tone) and paused part way.

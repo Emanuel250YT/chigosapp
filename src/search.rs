@@ -109,8 +109,10 @@ pub fn fields<'a>(body: &'a Body, link: Option<&'a LinkPreview>) -> Vec<(Field, 
         Body::Contact { name } => out.push((Field::Contact, name.as_str())),
         Body::Location { name, .. } => out.extend(name.as_deref().map(|n| (Field::Location, n))),
         Body::Poll { question, .. } => out.push((Field::Poll, question.as_str())),
+        // A view-once message is never found: nothing of it is kept to find it by.
         Body::Audio { .. }
         | Body::Sticker { .. }
+        | Body::ViewOnce { .. }
         | Body::Deleted
         | Body::Notice(_)
         | Body::Unsupported(_) => {}

@@ -30,6 +30,7 @@ mod thumbs;
 mod tray;
 mod ui;
 mod video;
+mod view_once;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::app::{App, Media, open_file};
 use crate::markup;
-use crate::model::{Body, Chat, ChatKind, Message, clock, resolve_people};
+use crate::model::{Body, Chat, ChatKind, Message, Status, ViewOnceKind, clock, resolve_people};
 use crate::playback::picture;
 use crate::session::Activity;
 use crate::theme::{self, glyph};
@@ -610,6 +610,31 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         }
         _ => (None, theme::TEXT, false),
     };
+    // A view-once message says only what it is: its media opens on the phone.
+    let view_once = match &m.body {
+        Body::ViewOnce { kind } => {
+            let (title, detail) = view_once_lines(*kind, outgoing, m.status);
+            Some((
+                single_line(
+                    ui,
+                    title,
+                    FontId::proportional(14.0),
+                    theme::BRIGHT,
+                    inner_max - VIEW_ONCE_TEXT,
+                ),
+                detail.map(|detail| {
+                    single_line(
+                        ui,
+                        detail,
+                        FontId::proportional(12.5),
+                        theme::MUTED,
+                        inner_max - VIEW_ONCE_TEXT,
+                    )
+                }),
+            ))
+        }
+        _ => None,
+    };
     let highlight = app.search_highlight().map(str::to_owned);
     let rich = text.as_deref().map(|t| {
         let (t, names) = app.mention_marks(t, &m.mentions);
@@ -697,6 +722,19 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         height += LINK_CARD + 6.0;
     }
     let mut footer_inline = false;
+    if let Some((title, detail)) = &view_once {
+        let text_w = title
+            .size()
+            .x
+            .max(detail.as_ref().map_or(0.0, |d| d.size().x));
+        width = width.max(VIEW_ONCE_TEXT + text_w);
+        height += VIEW_ONCE_ROW;
+        // The time sits at the row's bottom right, like a short text's.
+        if VIEW_ONCE_TEXT + text_w + 14.0 + footer_w <= inner_max {
+            footer_inline = true;
+            width = width.max(VIEW_ONCE_TEXT + text_w + 14.0 + footer_w);
+        }
+    }
     if let Some(galley) = &text_galley {
         width = width.max(galley.size().x);
         height += galley.size().y;
@@ -845,6 +883,12 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         }
         y += 48.0;
     }
+    if let Some((title, detail)) = view_once {
+        let r = Rect::from_min_size(pos2(left, y), vec2(inner_w, VIEW_ONCE_ROW));
+        let opened = outgoing && m.status == Status::Played;
+        paint_view_once(ui, r, title, detail, opened);
+        y += VIEW_ONCE_ROW;
+    }
     let mut card_rect = None;
     if let Some(link) = &link_card {
         let r = Rect::from_min_size(pos2(left, y), vec2(inner_w, LINK_CARD));
@@ -982,6 +1026,77 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
     }
     response.context_menu(|ui| message_menu(app, ui, m));
     row_rect
+}
+
+/// How tall a view-once message's row is, and where its text starts.
+const VIEW_ONCE_ROW: f32 = 40.0;
+const VIEW_ONCE_TEXT: f32 = 40.0;
+
+/// What a view-once bubble says: what it is, and that it opens on the phone (received) or
+/// that it was opened (ours, once its receipt says so).
+fn view_once_lines(
+    kind: ViewOnceKind,
+    outgoing: bool,
+    status: Status,
+) -> (&'static str, Option<&'static str>) {
+    if !outgoing {
+        return (kind.label(), Some("Open it on your phone"));
+    }
+    let opened = status == Status::Played;
+    (kind.label(), opened.then_some("Opened"))
+}
+
+/// A view-once message's row: its sign, then what it is and the muted line under it.
+fn paint_view_once(
+    ui: &Ui,
+    rect: Rect,
+    title: Arc<Galley>,
+    detail: Option<Arc<Galley>>,
+    opened: bool,
+) {
+    let center = pos2(rect.left() + 16.0, rect.center().y);
+    let color = if opened { theme::MUTED } else { theme::ACCENT };
+    view_once_sign(ui.painter(), center, 13.0, color);
+    let left = rect.left() + VIEW_ONCE_TEXT;
+    match detail {
+        Some(detail) => {
+            let gap = 2.0;
+            let total = title.size().y + gap + detail.size().y;
+            let top = rect.center().y - total / 2.0;
+            let title_h = title.size().y;
+            ui.painter().galley(pos2(left, top), title, theme::BRIGHT);
+            ui.painter()
+                .galley(pos2(left, top + title_h + gap), detail, theme::MUTED);
+        }
+        None => {
+            let top = rect.center().y - title.size().y / 2.0;
+            ui.painter().galley(pos2(left, top), title, theme::BRIGHT);
+        }
+    }
+}
+
+/// WhatsApp's view-once sign: a "1" in a ring whose last quarter is dotted.
+fn view_once_sign(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Color32) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let point = |angle: f32| center + vec2(angle.cos(), angle.sin()) * radius;
+    // The solid part runs three quarters round, from the top clockwise to the left.
+    let start = -FRAC_PI_2;
+    let solid: Vec<egui::Pos2> = (0..=36)
+        .map(|step| point(start + TAU * 0.75 * step as f32 / 36.0))
+        .collect();
+    painter.add(egui::Shape::line(solid, Stroke::new(radius * 0.16, color)));
+    // The dotted quarter, from the left back to the top.
+    for dot in 1..=3 {
+        let angle = start + TAU * 0.75 + TAU * 0.25 * dot as f32 / 4.0;
+        painter.circle_filled(point(angle), radius * 0.09, color);
+    }
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        "1",
+        theme::bold(radius * 1.05),
+        color,
+    );
 }
 
 /// The preview card of a link inside its bubble: the picture at the left when there is one,
@@ -1490,7 +1605,10 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
 
 /// Puts a downloaded picture on the clipboard, replacing whatever was copied before.
 fn copy_image(ctx: &egui::Context, path: &std::path::Path) {
-    match image::open(path) {
+    let picture = std::fs::read(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| crate::playback::picture::decode(&bytes));
+    match picture {
         Ok(picture) => {
             let rgba = picture.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
@@ -1760,6 +1878,9 @@ fn attachment_tile(app: &mut App, ui: &mut Ui, path: &std::path::Path) -> egui::
             .galley(at, galley, theme::TEXT);
     }
     tile.on_hover_text(path.display().to_string());
+    if !document && crate::ui::attach::can_go_view_once(path) {
+        view_once_toggle(app, ui, path, rect);
+    }
     // A bare X in the corner, with a soft shadow so it reads over a picture.
     let x = Rect::from_center_size(rect.right_top() + vec2(-13.0, 13.0), vec2(22.0, 22.0));
     let response = ui
@@ -1785,6 +1906,47 @@ fn attachment_tile(app: &mut App, ui: &mut Ui, path: &std::path::Path) -> egui::
         color,
     );
     response
+}
+
+/// The "1" at a waiting photo's or video's bottom right: on, it goes view once (the other side
+/// opens it one time, on their phone).
+fn view_once_toggle(app: &mut App, ui: &mut Ui, path: &std::path::Path, tile: Rect) {
+    let on = app.attach_menu.view_once.contains(path);
+    let spot = Rect::from_center_size(tile.right_bottom() + vec2(-17.0, -17.0), vec2(28.0, 28.0));
+    let response = ui
+        .interact(
+            spot,
+            ui.scope_id().with(("view once", path)),
+            Sense::click(),
+        )
+        .on_hover_text(if on {
+            "View once: they can open it one time"
+        } else {
+            "Send view once"
+        });
+    if response.clicked() {
+        if on {
+            app.attach_menu.view_once.remove(path);
+        } else {
+            app.attach_menu.view_once.insert(path.to_owned());
+        }
+    }
+    let on = app.attach_menu.view_once.contains(path);
+    let painter = ui.painter();
+    if on {
+        painter.rect_stroke(
+            tile,
+            CornerRadius::same(8),
+            Stroke::new(2.0, theme::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+        painter.circle_filled(spot.center(), 13.0, theme::ACCENT);
+        view_once_sign(painter, spot.center(), 9.0, theme::CHAT);
+    } else {
+        let shade = if response.hovered() { 190 } else { 150 };
+        painter.circle_filled(spot.center(), 13.0, Color32::from_black_alpha(shade));
+        view_once_sign(painter, spot.center(), 9.0, Color32::WHITE);
+    }
 }
 
 fn viewer(app: &mut App, ctx: &egui::Context) {

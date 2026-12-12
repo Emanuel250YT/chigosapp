@@ -612,9 +612,9 @@ impl Ingest {
             <sha2::Sha256 as sha2::Digest>::digest(&bytes).as_slice() == wanted.as_slice();
         let dir = media_dir();
         std::fs::create_dir_all(&dir)?;
-        let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let name = crate::session::media_name(chat, id);
         let extension = stickers::sound_extension(audio.mimetype.as_deref().unwrap_or_default());
-        let path = dir.join(format!("{safe}.sound.{extension}"));
+        let path = dir.join(format!("{name}.sound.{extension}"));
         tokio::fs::write(&path, &bytes).await?;
         if verified && stored.is_some() {
             self.db

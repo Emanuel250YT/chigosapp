@@ -68,6 +68,10 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
 - Links come with the preview the sender's phone attached: picture, title and site.
 - Your profile (click your picture above the chats): change your photo, name and About.
 - Communities: their groups sit inside one folder row in the chat list.
+- Runs in the background: closing the window leaves Chigosapp in the notification area, still
+  connected, with a dot on its icon while chats wait unread. Click the icon to bring the window
+  back; its menu quits for real. Only one copy runs at a time: starting it again brings the
+  running window back, and `--quit` closes the running copy once its session is saved.
 - Windows clipboard keys everywhere: Ctrl+C/X/V, Shift+Delete, Ctrl+Insert, Shift+Insert. Drag
   over messages to select their text; Ctrl+V pastes the latest copy, so copied pictures and files
   become attachments and text goes into the message box. Ctrl+F searches the chats, or the open
@@ -95,7 +99,8 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
-| `--no-focus` | Opens the window without taking focus. |
+| `--no-focus` | Opens the window without taking focus (also when it comes back from the notification area). |
+| `--quit` | Asks the running copy to quit and waits until it has (exit code 1 if it did not within 45 s). With `--demo`, the demo's copy. |
 | `--probe-qr` | Opens a throwaway session and waits for WhatsApp's first QR code: checks the connection without linking anything. |
 
 In demo runs, `CHIGOSAPP_DEMO_MEDIA=<folder>` gives the media chat real files (`gif.mp4`,
@@ -117,6 +122,7 @@ dropped and shown and sound frames played when a player closes.
 | `src/ui.rs`, `src/ui/chat.rs` | The link screen, the chat list and the chat. |
 | `src/profile.rs`, `src/ui/profile.rs` | The contact and group info panel: what WhatsApp answers, and the chat's media, docs and links from the store, page by page and searchable. |
 | `src/ui/me.rs`, `src/ui/photo.rs` | Your profile's settings, and profile photos full size. |
+| `src/instance.rs`, `src/tray.rs` | One copy at a time (a named mutex, and events for "show" and "quit"), and the notification-area icon. |
 | `src/clipboard.rs` | Clipboard keys; Ctrl+V reads files, pictures and text from the latest copy. |
 | `src/markup.rs` | WhatsApp text formatting and links. |
 | `src/ui/formatting.rs` | The composer's formatting shortcuts, menu and live formatting. |

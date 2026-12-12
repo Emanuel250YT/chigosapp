@@ -32,6 +32,7 @@ pub const MAX_TEXTURE_SIDE: usize = 2048;
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.background(ctx);
         self.zoom_input(ctx);
         self.pump(ctx);
         self.poll_profile(ctx);
@@ -65,6 +66,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::instance::mark_quitting();
         self.send(Command::Shutdown);
     }
 

@@ -124,7 +124,17 @@ pub struct App {
     pub last_typing_sent: Option<Instant>,
     pub demo: bool,
     pub screenshot: Option<PathBuf>,
+    /// Started with `--no-focus`: coming back from the notification area does not take the
+    /// focus either (tests).
+    pub no_focus: bool,
     pub focused: bool,
+    /// The notification-area icon; `None` in screenshots, or when Windows refused it (then
+    /// closing the window quits).
+    pub tray: Option<crate::tray::Tray>,
+    /// Requests from the icon and from other launches (crate::instance).
+    pub signals: Option<Receiver<crate::instance::Signal>>,
+    /// The window is closing for real: from the icon's menu or `--quit`.
+    quitting: bool,
     pub confirm_logout: bool,
     reload_due: Option<Instant>,
     /// Image URIs handed to egui for the open chat, forgotten when it closes.
@@ -319,7 +329,11 @@ impl App {
             last_typing_sent: None,
             demo: false,
             screenshot: None,
+            no_focus: false,
             focused: true,
+            tray: None,
+            signals: None,
+            quitting: false,
             confirm_logout: false,
             reload_due: None,
             loaded_uris: HashSet::new(),
@@ -1348,6 +1362,50 @@ impl App {
             chat: chat.to_owned(),
             id: id.to_owned(),
         });
+    }
+
+    /// Runs every tick, also while the window is hidden: the notification-area icon, other
+    /// launches and the close button, which hides the window instead of quitting.
+    pub fn background(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand;
+        while let Some(signal) = self.signals.as_ref().and_then(|s| s.try_recv().ok()) {
+            match signal {
+                crate::instance::Signal::Show => {
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    if !self.no_focus {
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                }
+                crate::instance::Signal::Quit => self.quit(ctx),
+            }
+        }
+        if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            // Nothing is drawn while hidden: the pictures leave memory and come back from
+            // their bytes when the window shows.
+            ctx.forget_all_images();
+            self.loaded_uris.clear();
+            paths::debug_log("window: hidden in the notification area");
+        }
+        let now = paths::now_secs();
+        let unread = self
+            .chats
+            .iter()
+            .filter(|c| c.unread > 0 && !c.archived && !c.is_muted(now))
+            .count();
+        if let Some(tray) = &mut self.tray {
+            tray.set_unread(unread);
+        }
+    }
+
+    /// Closes the window for real, and with it the app.
+    pub fn quit(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        crate::instance::mark_quitting();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
     }
 
     pub fn screenshot_tick(&mut self, ctx: &egui::Context) {

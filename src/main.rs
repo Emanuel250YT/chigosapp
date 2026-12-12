@@ -12,6 +12,7 @@ mod db;
 mod demo;
 mod docview;
 mod emoji;
+mod instance;
 mod locate;
 mod markup;
 mod model;
@@ -24,6 +25,7 @@ mod share;
 mod stickers;
 mod theme;
 mod thumbs;
+mod tray;
 mod ui;
 mod video;
 
@@ -49,6 +51,35 @@ fn main() -> eframe::Result {
         default_hook(info);
     }));
     paths::install_logger();
+
+    // One copy at a time (crate::instance). Screenshots and the QR probe run beside the app;
+    // the demo has a scope of its own.
+    let scope = if demo || demo_login {
+        "Chigosapp-demo"
+    } else {
+        "Chigosapp"
+    };
+    if args.iter().any(|a| a == "--quit") {
+        let gone = instance::quit_running(scope);
+        std::process::exit(if gone { 0 } else { 1 });
+    }
+    let screenshot_run = args.iter().any(|a| a == "--screenshot");
+    let background = !screenshot_run && !args.iter().any(|a| a == "--probe-qr");
+    let _instance = if background {
+        match instance::claim(scope) {
+            instance::Claim::First(guard) => Some(guard),
+            instance::Claim::Shown => {
+                paths::debug_log("instance: already running; brought its window back");
+                return Ok(());
+            }
+            instance::Claim::Busy => {
+                paths::debug_log("instance: already running and not answering");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -137,6 +168,13 @@ fn main() -> eframe::Result {
                 app.qr = Some(demo::QR.to_owned());
             }
             app.screenshot = screenshot;
+            app.no_focus = args.iter().any(|a| a == "--no-focus");
+            if background {
+                let (signals, receiver) = std::sync::mpsc::channel();
+                app.tray = tray::Tray::new(&cc.egui_ctx, signals.clone());
+                instance::listen(scope, cc.egui_ctx.clone(), signals);
+                app.signals = Some(receiver);
+            }
             Ok(Box::new(app))
         }),
     );
@@ -146,6 +184,8 @@ fn main() -> eframe::Result {
             runtime.block_on(async { tokio::time::timeout(Duration::from_secs(8), task).await });
     }
     runtime.shutdown_timeout(Duration::from_secs(2));
+    // Only now may another copy start: the session's keys and the stores are saved.
+    drop(_instance);
     result
 }
 

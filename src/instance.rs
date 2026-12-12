@@ -1,0 +1,302 @@
+//! One Chigosapp at a time. Two copies on the same linked device keep replacing each other's
+//! connection (WhatsApp's "conflict: replaced") and write the same stores, so a second launch
+//! brings the running window back, also from the notification area, and leaves. `--quit` asks
+//! the running copy to quit and waits until it has saved everything.
+//!
+//! A named mutex marks the running copy; named events carry the requests between copies.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+
+/// What the running copy is asked to do, by another launch or by the notification-area icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    Show,
+    Quit,
+}
+
+/// How a launch went.
+pub enum Claim {
+    /// This is the only copy: keep the guard for as long as the app runs, its stores included.
+    First(Guard),
+    /// Another copy runs, and it brought its window back.
+    Shown,
+    /// Another copy runs and answered nothing, not even by quitting.
+    Busy,
+}
+
+/// Set once this copy starts quitting: a launch from then on waits for it to finish instead of
+/// asking it to show a window that is about to close.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_quitting() {
+    QUITTING.store(true, Ordering::SeqCst);
+}
+
+/// The names of one scope's mutex and events. The demo has a scope of its own, so trying it
+/// never touches the real app.
+struct Names {
+    instance: String,
+    show: String,
+    shown: String,
+    quit: String,
+}
+
+impl Names {
+    fn of(scope: &str) -> Self {
+        // `Local\`: this Windows session only, like the per-user data folder.
+        let name = |what: &str| format!("Local\\{scope}.{what}");
+        Self {
+            instance: name("Instance"),
+            show: name("Show"),
+            shown: name("Shown"),
+            quit: name("Quit"),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use imp::{Guard, claim, listen, quit_running};
+
+#[cfg(windows)]
+mod imp {
+    use std::time::Duration;
+
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, INFINITE, ReleaseMutex, SetEvent, WaitForMultipleObjects,
+        WaitForSingleObject,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    use windows::core::HSTRING;
+
+    use super::{Claim, Names, QUITTING, Sender, Signal};
+    use crate::paths;
+
+    /// How long a launch waits for the running copy to bring its window back.
+    const SHOW_ANSWER: Duration = Duration::from_secs(3);
+    /// How long a copy on its way out may take to save its session and stores.
+    const LEAVING: Duration = Duration::from_secs(45);
+
+    /// Owns the running copy's mutex, and keeps its events in being from before the mutex was
+    /// taken: a named event lives only while someone holds it, so a launch's request made
+    /// before the window is up still waits there. Dropped on the thread that took the mutex
+    /// (the main thread), at the very end, once the session has saved its keys.
+    pub struct Guard {
+        mutex: Option<HANDLE>,
+        events: Vec<HANDLE>,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(mutex) = self.mutex {
+                    let _ = ReleaseMutex(mutex);
+                    let _ = CloseHandle(mutex);
+                }
+                for event in self.events.drain(..) {
+                    let _ = CloseHandle(event);
+                }
+            }
+        }
+    }
+
+    fn mutex(name: &str) -> Option<HANDLE> {
+        // Creates it, or opens the running copy's; either way this thread does not own it yet.
+        unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }
+            .map_err(|error| paths::debug_log(&format!("instance: no mutex: {error}")))
+            .ok()
+    }
+
+    fn event(name: &str) -> Option<HANDLE> {
+        // Auto-reset: each request wakes one waiter once.
+        unsafe { CreateEventW(None, false, false, &HSTRING::from(name)) }
+            .map_err(|error| paths::debug_log(&format!("instance: no event: {error}")))
+            .ok()
+    }
+
+    fn signal(name: &str) {
+        if let Some(handle) = event(name) {
+            unsafe {
+                let _ = SetEvent(handle);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+
+    /// Takes the mutex within `wait`. A copy that crashed leaves it abandoned, which counts.
+    fn take(mutex: HANDLE, wait: Duration) -> bool {
+        let result = unsafe { WaitForSingleObject(mutex, wait.as_millis() as u32) };
+        result == WAIT_OBJECT_0 || result == WAIT_ABANDONED
+    }
+
+    fn wait_for(name: &str, wait: Duration) -> bool {
+        let Some(handle) = event(name) else {
+            return false;
+        };
+        let result = unsafe { WaitForSingleObject(handle, wait.as_millis() as u32) };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        result == WAIT_OBJECT_0
+    }
+
+    pub fn claim(scope: &str) -> Claim {
+        let names = Names::of(scope);
+        let events: Vec<HANDLE> = [&names.show, &names.quit, &names.shown]
+            .into_iter()
+            .filter_map(|name| event(name))
+            .collect();
+        let Some(mutex) = mutex(&names.instance) else {
+            // Without the mutex there is no way to tell; run rather than refuse to start.
+            return Claim::First(Guard {
+                mutex: None,
+                events,
+            });
+        };
+        let first = |mutex| {
+            Claim::First(Guard {
+                mutex: Some(mutex),
+                events: events.clone(),
+            })
+        };
+        let claim = if take(mutex, Duration::ZERO) {
+            first(mutex)
+        } else {
+            // Let the running copy put its window in front: Windows allows that only to the
+            // process the person just started, unless that process passes the right on.
+            unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+            }
+            signal(&names.show);
+            if wait_for(&names.shown, SHOW_ANSWER) {
+                Claim::Shown
+            } else {
+                // No answer: it is on its way out. Take its place once it has saved everything.
+                paths::debug_log("instance: the running copy is quitting; waiting for it");
+                if take(mutex, LEAVING) {
+                    first(mutex)
+                } else {
+                    Claim::Busy
+                }
+            }
+        };
+        if !matches!(claim, Claim::First(_)) {
+            unsafe {
+                let _ = CloseHandle(mutex);
+                for event in events {
+                    let _ = CloseHandle(event);
+                }
+            }
+        }
+        claim
+    }
+
+    /// Hands the other launches' requests to the window, waking it even while it is hidden.
+    pub fn listen(scope: &str, ctx: egui::Context, signals: Sender<Signal>) {
+        let names = Names::of(scope);
+        let spawned = std::thread::Builder::new()
+            .name("chigosapp-instance".into())
+            .spawn(move || {
+                let (Some(show), Some(quit), Some(shown)) =
+                    (event(&names.show), event(&names.quit), event(&names.shown))
+                else {
+                    return;
+                };
+                loop {
+                    let result = unsafe { WaitForMultipleObjects(&[show, quit], false, INFINITE) };
+                    let signal = if result == WAIT_OBJECT_0 {
+                        if QUITTING.load(super::Ordering::SeqCst) {
+                            // The launch waits for this copy to leave and starts in its place.
+                            continue;
+                        }
+                        unsafe {
+                            let _ = SetEvent(shown);
+                        }
+                        Signal::Show
+                    } else if result.0 == WAIT_OBJECT_0.0 + 1 {
+                        Signal::Quit
+                    } else {
+                        return;
+                    };
+                    if signals.send(signal).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        if let Err(error) = spawned {
+            paths::debug_log(&format!("instance: no listener: {error}"));
+        }
+    }
+
+    /// Asks the running copy to quit and waits until it has. True when none runs any more.
+    pub fn quit_running(scope: &str) -> bool {
+        let names = Names::of(scope);
+        let Some(mutex) = mutex(&names.instance) else {
+            return false;
+        };
+        let gone = take(mutex, Duration::ZERO) || {
+            signal(&names.quit);
+            take(mutex, LEAVING)
+        };
+        unsafe {
+            if gone {
+                let _ = ReleaseMutex(mutex);
+            }
+            let _ = CloseHandle(mutex);
+        }
+        gone
+    }
+}
+
+#[cfg(not(windows))]
+pub use other::{Guard, claim, listen, quit_running};
+
+/// Elsewhere there is no notification-area handoff yet: every launch runs.
+#[cfg(not(windows))]
+mod other {
+    use super::{Claim, Sender, Signal};
+
+    pub struct Guard;
+
+    pub fn claim(_scope: &str) -> Claim {
+        Claim::First(Guard)
+    }
+
+    pub fn listen(_scope: &str, _ctx: egui::Context, _signals: Sender<Signal>) {}
+
+    pub fn quit_running(_scope: &str) -> bool {
+        true
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_launch_finds_the_first() {
+        let scope = format!("Chigosapp-test-{}", std::process::id());
+        let Claim::First(guard) = claim(&scope) else {
+            panic!("nothing else runs in this scope");
+        };
+        // Another launch, from another thread so it does not share the owner's mutex, and
+        // before this copy listens: a launch while the window is still coming up.
+        let other = scope.clone();
+        let launch = std::thread::spawn(move || matches!(claim(&other), Claim::Shown));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (sender, signals) = std::sync::mpsc::channel();
+        listen(&scope, egui::Context::default(), sender);
+        assert_eq!(
+            signals.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(Signal::Show)
+        );
+        assert!(launch.join().unwrap(), "the running copy answered");
+        drop(guard);
+        // Gone: the next launch is the first again.
+        let scope_again = scope.clone();
+        let again = std::thread::spawn(move || matches!(claim(&scope_again), Claim::First(_)));
+        assert!(again.join().unwrap());
+    }
+}

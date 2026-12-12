@@ -57,6 +57,8 @@ unicode-segmentation = "1"
 # The 0.8.0 release fails group sends since WhatsApp's 2026-12-07 server change (upstream #2233,
 # #2256); main carries the fixes until 0.9 is published.
 # `voip` brings calls: the media engine, the relay transport and Opus (libopus, built with CMake).
+# The icon in the notification area, where the app keeps running with its window closed.
+tray-icon = { version = "0.25", default-features = false }
 whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "70fd9c61d1caabebb55ebb62a09fb43af7546d93", features = ["voip"] }
 
 # DXGI Desktop Duplication for screen sharing; Media Foundation (Windows' own decoders) for
@@ -76,10 +78,12 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
+    "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_UI_HiDpi",

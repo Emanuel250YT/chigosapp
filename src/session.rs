@@ -28,9 +28,11 @@ use crate::paths;
 use crate::share::{Card, Place};
 
 mod autodownload;
+mod chat_actions;
 mod reupload;
 mod status;
 mod stickers;
+pub use chat_actions::{ChatAction, EIGHT_HOURS, ONE_WEEK};
 pub use status::{StatusCommand, StatusEvent};
 pub use stickers::delete_files as delete_sticker_files;
 
@@ -82,6 +84,11 @@ pub enum Command {
     MarkRead {
         chat: ChatId,
         messages: Vec<(String, String)>,
+    },
+    /// Something from the chat list's menu: pin, archive, mute, clear, delete, exit.
+    ChatAction {
+        chat: ChatId,
+        action: ChatAction,
     },
     Typing {
         chat: ChatId,
@@ -206,6 +213,8 @@ pub enum Event {
         id: String,
     },
     ChatChanged,
+    /// A chat's messages were cleared, or the chat deleted, here or on another device.
+    ChatRemoved(ChatId),
     Typing {
         chat: ChatId,
         who: String,
@@ -916,8 +925,21 @@ impl Ingest {
                 self.flag(client, &update.jid, ChatFlag::MutedUntil, until)
                     .await;
             }
+            Event_::DeleteChatUpdate(update) => {
+                let range = update.action.message_range.as_option();
+                self.chat_removed(client, &update.jid, range, true, update.from_full_sync)
+                    .await;
+            }
+            Event_::ClearChatUpdate(update) => {
+                let range = update.action.message_range.as_option();
+                self.chat_removed(client, &update.jid, range, false, update.from_full_sync)
+                    .await;
+            }
             Event_::MarkChatAsReadUpdate(update) if update.action.read.unwrap_or(false) => {
                 let chat = self.chat_key(client, &update.jid).await;
+                let _ = self
+                    .db
+                    .write(|b| b.set_sync_jid(&chat, &update.jid.to_non_ad_string()));
                 // A replayed snapshot (the favorite stickers' one-time replay shares this
                 // collection) may carry a read mark older than messages that came after it.
                 let marked = update
@@ -981,7 +1003,10 @@ impl Ingest {
 
     async fn flag(&self, client: &Client, jid: &Jid, flag: ChatFlag, value: i64) {
         let chat = self.chat_key(client, jid).await;
-        let _ = self.db.write(|b| b.set_chat_flag(&chat, flag, value));
+        let _ = self.db.write(|b| {
+            b.set_chat_flag(&chat, flag, value)?;
+            b.set_sync_jid(&chat, &jid.to_non_ad_string())
+        });
         self.out.send(Event::ChatChanged);
     }
 
@@ -990,6 +1015,10 @@ impl Ingest {
         match client.groups().list_participating().await {
             Ok(groups) => {
                 let _ = self.db.write(|b| {
+                    // The server lists every group the account is in: the others were left.
+                    let participating: std::collections::HashSet<String> =
+                        groups.iter().map(|g| g.id.to_non_ad_string()).collect();
+                    b.set_left_groups(&participating)?;
                     for group in &groups {
                         let id = group.id.to_non_ad_string();
                         let subject = group.subject.as_deref().filter(|s| !s.is_empty());
@@ -1392,6 +1421,10 @@ impl Ingest {
                 self.db
                     .write(|b| b.set_reaction(&chat, &target, &me, &emoji))?;
                 self.out.send(Event::Changed { chat, id: target });
+                Ok(())
+            }
+            Command::ChatAction { chat, action } => {
+                self.chat_action(client, &chat, action).await;
                 Ok(())
             }
             Command::MarkRead { chat, messages } => {

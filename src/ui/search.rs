@@ -27,6 +27,7 @@ pub fn panel(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
     if app.viewer.is_none()
         && app.photo.is_none()
         && !app.confirm_logout
+        && app.confirm_chat.is_none()
         && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
     {
         close = true;

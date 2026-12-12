@@ -141,6 +141,10 @@ pub struct App {
     /// The window is closing for real: from the icon's menu or `--quit`.
     quitting: bool,
     pub confirm_logout: bool,
+    /// A chat action from the chat list's menu waiting for "are you sure?".
+    pub confirm_chat: Option<crate::ui::chat_menu::Pending>,
+    /// The demo's chat whose menu is shown open.
+    pub demo_chat_menu: Option<ChatId>,
     reload_due: Option<Instant>,
     /// Image URIs handed to egui for the open chat, forgotten when it closes.
     pub loaded_uris: HashSet<String>,
@@ -344,6 +348,8 @@ impl App {
             signals: None,
             quitting: false,
             confirm_logout: false,
+            confirm_chat: None,
+            demo_chat_menu: None,
             reload_due: None,
             loaded_uris: HashSet::new(),
             playback: Playback::default(),
@@ -575,6 +581,16 @@ impl App {
                 }
             }
             Event::ChatChanged => self.reload_soon(),
+            Event::ChatRemoved(chat) => {
+                self.reload_soon();
+                if self.open.as_deref() == Some(chat.as_str()) {
+                    if self.db.chat(&chat).ok().flatten().is_some() {
+                        self.reload_open_chat();
+                    } else {
+                        self.close_chat(ctx);
+                    }
+                }
+            }
             Event::Typing {
                 chat,
                 who,
@@ -952,6 +968,26 @@ impl App {
         }
         self.subscribe_open_chat();
         self.mark_open_chat_read();
+    }
+
+    /// Closes the open chat, as when it was deleted.
+    pub fn close_chat(&mut self, ctx: &egui::Context) {
+        if self.open.take().is_none() {
+            return;
+        }
+        for uri in self.loaded_uris.drain() {
+            ctx.forget_image(&uri);
+        }
+        self.messages.clear();
+        self.playback.clear();
+        self.voice = None;
+        self.play_when_ready = None;
+        self.reply_to = None;
+        self.viewer = None;
+        self.expressions.close();
+        self.profile = None;
+        self.message_search = None;
+        self.last_typing_sent = None;
     }
 
     /// Asks for the open person's online state and last seen.

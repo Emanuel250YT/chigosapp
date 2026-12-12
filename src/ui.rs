@@ -17,6 +17,7 @@ use crate::theme::{self, glyph};
 pub mod attach;
 mod call;
 mod chat;
+pub mod chat_menu;
 mod docview;
 pub mod expressions;
 mod formatting;
@@ -58,6 +59,7 @@ impl eframe::App for App {
             Auth::Unknown => splash(self, ui),
         }
         confirm_logout(self, &ui.ctx().clone());
+        chat_menu::confirm(self, &ui.ctx().clone());
         call::show(self, &ui.ctx().clone());
         photo::show(self, &ui.ctx().clone());
         status::viewer(self, &ui.ctx().clone());
@@ -1001,6 +1003,16 @@ fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, insi
     let picture =
         Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), vec2(side, side));
     avatar(app, ui, picture, &chat.id, title);
+
+    // Right-click: pin, archive, mute, clear, delete or exit, as on the phone.
+    if app.demo_chat_menu.as_deref() == Some(chat.id.as_str()) {
+        egui::Popup::menu(&response)
+            .open(true)
+            .at_position(pos2(full.left() + 150.0, full.center().y))
+            .show(|ui| chat_menu::menu(app, ui, chat, title));
+    } else {
+        response.context_menu(|ui| chat_menu::menu(app, ui, chat, title));
+    }
 
     let left = rect.left() + 74.0;
     let right = rect.right() - 16.0;

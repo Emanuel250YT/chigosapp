@@ -882,7 +882,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         Some("voice") => MAMA,
         Some("media") => CAMI,
         Some("view-once" | "attach-view-once") => SOFI,
-        Some("call") => FUTBOL,
+        Some("call" | "chat-exit") => FUTBOL,
         _ => ANA,
     };
     app.open_chat(ctx, open.to_owned());
@@ -912,6 +912,10 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         Some("search") => search(app, ctx),
         Some("shared" | "shared-links") => old_media(app),
         Some("shared-docs") => docs::download_report(app),
+        Some(scene @ ("chat-menu" | "chat-delete" | "chat-exit")) => {
+            let chat = if scene == "chat-delete" { ANA } else { FUTBOL };
+            crate::ui::chat_menu::demo(app, scene, chat);
+        }
         Some("status") => status::pane(app),
         Some("status-viewer") => status::viewer(app),
         Some(scene @ ("emoji" | "gifs")) => {

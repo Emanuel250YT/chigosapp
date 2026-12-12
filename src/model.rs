@@ -64,6 +64,8 @@ pub struct Chat {
     pub preview_status: Status,
     /// The community this group belongs to (its parent group's JID).
     pub community: Option<ChatId>,
+    /// A group the account is no longer in.
+    pub left: bool,
 }
 
 impl Chat {

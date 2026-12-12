@@ -16,6 +16,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::convert::{Parsed, body_of, link_of, parse};
 
+mod chats;
 mod status;
 mod stickers;
 use crate::model::{
@@ -115,6 +116,15 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(status::SCHEMA)?;
     if new_stickers {
         stickers::backfill(conn)?;
+    }
+    if !has("chats", "sync_jid")? {
+        // The JID the phone's app state names a chat by (its number's or its LID), so changes
+        // made here name it the same way.
+        conn.execute_batch("ALTER TABLE chats ADD COLUMN sync_jid TEXT")?;
+    }
+    if !has("chats", "left_group")? {
+        // Groups the account is no longer in: the chat list offers deleting them, not exiting.
+        conn.execute_batch("ALTER TABLE chats ADD COLUMN left_group INTEGER NOT NULL DEFAULT 0")?;
     }
     if !has("chats", "community")? {
         conn.execute_batch("ALTER TABLE chats ADD COLUMN community TEXT")?;
@@ -280,7 +290,7 @@ impl Db {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT c.id, c.name, c.kind, c.last_ts, c.unread, c.pinned, c.archived, c.muted_until,
-                    c.preview, c.preview_from_me, m.status, c.community
+                    c.preview, c.preview_from_me, m.status, c.community, c.left_group
              FROM chats c LEFT JOIN messages m ON m.chat = c.id AND m.id = c.preview_id
              WHERE c.last_ts > 0
              ORDER BY c.last_ts DESC",
@@ -299,6 +309,7 @@ impl Db {
                 preview_from_me: row.get::<_, i64>(9)? != 0,
                 preview_status: Status::from_code(row.get::<_, Option<i64>>(10)?.unwrap_or(0)),
                 community: row.get(11)?,
+                left: row.get::<_, i64>(12)? != 0,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1802,7 +1813,7 @@ mod tests {
     use super::*;
     use whatsapp_rust::prelude::MessageBuilderExt;
 
-    fn store(db: &Db, chat: &str, id: &str, ts: i64, text: &str) {
+    pub(super) fn store(db: &Db, chat: &str, id: &str, ts: i64, text: &str) {
         let raw = wa::Message::text(text);
         db.write(|b| {
             b.insert_message(&Stored {

@@ -23,6 +23,17 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
 - Replies (quotes), reactions, edits and deletions, in both directions.
 - Photos (downloaded automatically, viewer with "Save as"), videos, voice notes, audio, documents,
   stickers, locations, contacts and polls.
+- Photos and stickers stay downloaded like on the phone: each one is fetched in the background as it
+  arrives, in every chat (yours sent from the phone too), and a pass two minutes after connecting
+  fetches those of the last 30 days that are not on disk yet, newest first. Two downloads run at a
+  time; these never ask your phone for expired media, and the pass pauses and gives up quietly when
+  downloads keep failing. Nothing deletes them.
+- View-once messages: WhatsApp gives their media to the phone only, so a received one shows as
+  "View once message" (or photo, video, voice message when known) with "Open it on your phone", in
+  the chat, the chat list and unread counts. Their media is never shown, downloaded, kept, searched or
+  listed in the info panel. Photos and videos waiting to be sent have a "1" to send them view once
+  (without a preview, as WhatsApp does); ours show as "View once photo" or "video", and "Opened" once
+  played.
 - Old media whose download link expired is asked from your phone again, as WhatsApp's own clients
   do; the new link is kept with the message. Stickers your phone no longer has leave the stickers
   tab for three days, then are tried again.
@@ -98,7 +109,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|shared-docs\|shared-links\|search\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file\|formatting\|stickers\|sticker-maker\|emoji\|gifs` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `shared-docs`: a group's documents; `shared-links`: links searched for "costa"; `search`: the chat searched for "cancion", the newest result shown; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card; `stickers`: the stickers tab with drawn favorites, recent stickers (one with a sound) and made ones, and a sound sticker in the chat; `sticker-maker`: the sticker maker with a drawn picture, a caption and a sound; `formatting`: a list, a quote and code in a message, and a formatted draft; `emoji`: the emoji panel searching "heart"; `gifs`: the GIF panel with made-up GIFs playing, converted from .gif at run time). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|attach-view-once\|view-once\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|shared-docs\|shared-links\|search\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file\|formatting\|stickers\|sticker-maker\|emoji\|gifs` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `view-once`: a chat with view-once messages, received and sent, one opened; `attach-view-once`: two pictures drawn at run time waiting in that chat, one with its "1" on; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `shared-docs`: a group's documents; `shared-links`: links searched for "costa"; `search`: the chat searched for "cancion", the newest result shown; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card; `stickers`: the stickers tab with drawn favorites, recent stickers (one with a sound) and made ones, and a sound sticker in the chat; `sticker-maker`: the sticker maker with a drawn picture, a caption and a sound; `formatting`: a list, a quote and code in a message, and a formatted draft; `emoji`: the emoji panel searching "heart"; `gifs`: the GIF panel with made-up GIFs playing, converted from .gif at run time). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
@@ -138,6 +149,8 @@ dropped and shown and sound frames played when a player closes.
 | `src/stickers.rs`, `src/stickers/` | Stickers to send: file hashes, the sticker and sound-sticker messages, favorites' app-state values; the maker's 512×512 framing, meme captions, lossy WebP fitted to 100 KB (500 KB animated) with the sticker-pack EXIF, and Ogg Opus sounds. |
 | `src/db/stickers.rs`, `src/session/stickers.rs` | The stickers store (favorites, recent, made here, the last few messages each was seen in, which are unavailable) and stickers on the wire: sending, favorites to and from the phone, downloads and their recovery through those messages. |
 | `src/session/reupload.rs` | Expired media: asking the phone to upload it again, storing the new path, downloading once more, and summing up the outcomes in the log. |
+| `src/session/autodownload.rs` | Photos and stickers kept on disk: the two-at-a-time queue for those arriving, the pass over the last 30 days, CDN only. |
+| `src/view_once.rs` | View-once messages: telling them apart, what the store keeps of them (never their media), the stub received ones become, and the shape ours are sent in. |
 | `src/ui/stickers.rs` | The stickers tab, the sticker maker and sound stickers in chats. |
 | `src/locate.rs` | Where this computer is, from Windows location services. |
 | `src/docview.rs`, `src/docview/`, `src/ui/docview.rs` | The document viewer: what kind a file is, PDF pages rendered by `Windows.Data.Pdf` on their own thread in tiles, text decoding, and the viewer over the chat. |

@@ -13,6 +13,7 @@ use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
+use whatsapp_rust::wacore::types::events::UnavailableType;
 use whatsapp_rust::wacore::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{AppStateResyncMode, WAPatchName};
@@ -26,6 +27,7 @@ use crate::model::{ChatId, ChatKind, Member, Message, MyProfile, ProfileInfo, St
 use crate::paths;
 use crate::share::{Card, Place};
 
+mod autodownload;
 mod reupload;
 mod stickers;
 pub use stickers::delete_files as delete_sticker_files;
@@ -45,6 +47,8 @@ pub enum Command {
         quote: Option<String>,
         /// Sent as a document even when it is a picture or a video, so it arrives untouched.
         document: bool,
+        /// A photo or video the other side can open once (see `crate::view_once`).
+        view_once: bool,
     },
     /// A GIF, sent as WhatsApp sends them: a silent MP4 uploaded fresh, playing as a GIF.
     /// Answered with [`Event::GifSent`].
@@ -472,12 +476,14 @@ async fn connect_once(
             }),
         )
     };
+    let (downloads, jobs) = autodownload::Downloads::new();
     let ingest = Arc::new(Ingest {
         db: db.clone(),
         out: out.clone(),
         calls,
         reuploads: tokio::sync::Semaphore::new(reupload::AT_ONCE),
         tally: Default::default(),
+        downloads,
     });
     let (logged_out_tx, mut logged_out) = tokio::sync::watch::channel(false);
     let (live_tx, live_rx) = unbounded_channel();
@@ -495,10 +501,17 @@ async fn connect_once(
         .await
         .context("start client")?;
     let client = bot.client();
-    let workers = [
+    let mut workers = vec![
         tokio::spawn(drain(ingest.clone(), client.clone(), live_rx)),
         tokio::spawn(drain(ingest.clone(), client.clone(), history_rx)),
     ];
+    for _ in 0..autodownload::AT_ONCE {
+        workers.push(tokio::spawn(autodownload::work(
+            ingest.clone(),
+            client.clone(),
+            jobs.clone(),
+        )));
+    }
     let mut handle = bot.spawn();
     let ended = loop {
         tokio::select! {
@@ -532,6 +545,7 @@ async fn connect_once(
         }
     };
     ingest.calls.end_all().await;
+    ingest.downloads.stop();
     if !matches!(ended, Ended::Stopped) {
         let report = handle.shutdown().await;
         paths::debug_log(&format!("session: shut down: {:?}", report.run));
@@ -582,6 +596,15 @@ async fn drain(
 
 use whatsapp_rust::prelude::Event as Event_;
 
+/// How a file goes out (see `Ingest::upload`).
+#[derive(Clone, Copy, Debug)]
+struct Upload {
+    /// As a document, untouched.
+    document: bool,
+    /// A photo or video to be opened once, sent without a preview.
+    view_once: bool,
+}
+
 struct Ingest {
     db: Arc<Db>,
     out: Out,
@@ -590,6 +613,8 @@ struct Ingest {
     reuploads: tokio::sync::Semaphore,
     /// Media recovery outcomes waiting for their summary line in the debug log.
     tally: reupload::SharedTally,
+    /// Photos and stickers kept on disk without being opened (see [`autodownload`]).
+    downloads: autodownload::Downloads,
 }
 
 fn me(client: &Client) -> String {
@@ -632,6 +657,9 @@ impl Ingest {
                         .unwrap_or_default(),
                     name: client.push_name(),
                 });
+                // Photos and stickers of the last month that are not on disk yet, a while
+                // after connecting.
+                autodownload::start_backfill(self, client);
                 let ingest = Arc::clone(self);
                 let client = client.clone();
                 tokio::spawn(async move {
@@ -663,6 +691,18 @@ impl Ingest {
                     {
                         paths::debug_log(&format!("message not stored: {error:#}"));
                     }
+                }
+            }
+            // A view-once photo, video or voice message: WhatsApp keeps it for the phone and
+            // sends linked devices only a stub saying there is one. It shows as such.
+            Event_::UndecryptableMessage(stub)
+                if stub.is_unavailable && stub.unavailable_type == UnavailableType::ViewOnce =>
+            {
+                if let Err(error) = self
+                    .live_message(client, &crate::view_once::stub(), &stub.info)
+                    .await
+                {
+                    paths::debug_log(&format!("view once stub not stored: {error:#}"));
                 }
             }
             Event_::Receipt(receipt) => self.receipt(client, receipt).await,
@@ -941,6 +981,8 @@ impl Ingest {
         let push_name = Some(info.push_name.as_str()).filter(|n| !n.is_empty());
         let changed = match convert::parse(message) {
             Parsed::Content { .. } => {
+                // Its innermost message, or what is kept of a view-once one.
+                let raw = crate::view_once::storable(message);
                 let inserted = self.db.write(|b| {
                     let inserted = b.insert_message(&Stored {
                         chat: &chat,
@@ -954,7 +996,7 @@ impl Ingest {
                         } else {
                             Status::None
                         },
-                        raw: Some(message.get_base_message()),
+                        raw: Some(&*raw),
                         notice: None,
                     })?;
                     if inserted && !source.is_from_me {
@@ -969,6 +1011,10 @@ impl Ingest {
                 })?;
                 if inserted && let Some(stored) = self.db.message(&chat, &id)? {
                     self.out.send(Event::Message(Box::new(stored)));
+                }
+                // Photos and stickers are kept on disk as they arrive, ours from the phone too.
+                if inserted && let Some(kind) = autodownload::kind_of(&raw) {
+                    self.downloads.queue(&chat, &id, kind);
                 }
                 if inserted
                     && ChatKind::of(&chat) == ChatKind::Group
@@ -1148,9 +1194,10 @@ impl Ingest {
                 caption,
                 quote,
                 document,
+                view_once,
             } => {
                 // A moving .gif goes as a GIF, like the phone sends it; a still one as a photo.
-                if !document && is_gif_file(&path) {
+                if !document && !view_once && is_gif_file(&path) {
                     let probed = path.clone();
                     let animated = tokio::task::spawn_blocking(move || {
                         crate::playback::transcode::is_animated(&probed)
@@ -1162,9 +1209,17 @@ impl Ingest {
                             .await;
                     }
                 }
-                let mut message = self.upload(client, &path, caption, document).await?;
+                let media = Upload {
+                    document,
+                    view_once,
+                };
+                let mut message = self.upload(client, &path, caption, media).await?;
+                // The quote goes on the photo or video itself, so before it is wrapped.
                 if let Some(quote) = quote {
                     message = self.quoting(&chat, &quote, message)?;
+                }
+                if view_once {
+                    message = crate::view_once::for_sending(message)?;
                 }
                 self.send(client, &chat, message).await
             }
@@ -1569,13 +1624,23 @@ impl Ingest {
 
     /// Uploads a file as the message WhatsApp shows best: photos as photos, MP4 videos phones can
     /// play as videos, anything else (everything, when `document`) as a document.
+    /// Uploads a file as the message that carries it. Nothing is written to the media folder:
+    /// pictures are converted in memory.
     async fn upload(
         &self,
         client: &Client,
         path: &Path,
         caption: String,
-        document: bool,
+        how: Upload,
     ) -> Result<wa::Message> {
+        let Upload {
+            document,
+            view_once,
+        } = how;
+        anyhow::ensure!(
+            !(document && view_once),
+            "documents cannot be sent view once"
+        );
         let data = tokio::fs::read(path)
             .await
             .with_context(|| format!("read {}", path.display()))?;
@@ -1593,7 +1658,8 @@ impl Ingest {
         let still_gif = extension == "gif" && image::load_from_memory(&data).is_ok();
         if !document && (matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") || still_gif)
         {
-            let thumbnail = thumbnail(&data);
+            // A view-once photo goes without a preview: it shows only when opened.
+            let thumbnail = if view_once { None } else { thumbnail(&data) };
             // WhatsApp shows photos as JPEG; convert PNG/WebP/GIF so every phone can open them.
             let data = if extension == "jpg" || extension == "jpeg" {
                 data
@@ -1639,6 +1705,12 @@ impl Ingest {
                     }
                     return Ok(message);
                 }
+                Err(why) if view_once => {
+                    paths::debug_log(&format!("view once video not sent: {why:#}"));
+                    anyhow::bail!(
+                        "{name} cannot be sent view once: WhatsApp plays only MP4 videos in H.264"
+                    );
+                }
                 Err(why) => {
                     paths::debug_log(&format!("video sent as a document: {why:#}"));
                     self.out.send(Event::Notice(format!(
@@ -1647,6 +1719,7 @@ impl Ingest {
                 }
             }
         }
+        anyhow::ensure!(!view_once, "only photos and videos can be sent view once");
         let upload = client
             .upload(data, MediaType::Document, Default::default())
             .await
@@ -1659,10 +1732,29 @@ impl Ingest {
         Ok(media::document_message(upload, options))
     }
 
+    /// A stored message's media, downloaded into the media folder (or found there), for the
+    /// person: an expired reference is taken to the phone once.
     async fn download(&self, client: &Client, chat: &str, id: &str) -> Result<PathBuf> {
+        self.download_with(client, chat, id, reupload::Recovery::AskPhone)
+            .await
+    }
+
+    /// [`Self::download`], saying what an expired reference gets. One download of a message
+    /// runs at a time: a second one waits and then finds the file.
+    async fn download_with(
+        &self,
+        client: &Client,
+        chat: &str,
+        id: &str,
+        recovery: reupload::Recovery,
+    ) -> Result<PathBuf> {
         let dir = media_dir();
         std::fs::create_dir_all(&dir)?;
         let raw = self.db.raw(chat, id)?.context("message not stored")?;
+        anyhow::ensure!(
+            !raw.is_view_once(),
+            "view once media opens only on your phone"
+        );
         let base = raw.get_base_message();
         let safe = safe_name(id);
         let file = |extension: &str| dir.join(format!("{safe}.{extension}"));
@@ -1685,17 +1777,22 @@ impl Ingest {
         } else {
             anyhow::bail!("nothing to download");
         };
+        let _turn = self.downloads.turn(chat, id).await;
         // Downloaded before (this run or an earlier one): no network.
         let preview_ready = preview_side.is_none() || preview_path(&path).exists();
         if path.exists() && preview_ready {
             return Ok(path);
         }
-        // An expired reference is renewed by the phone once (see `reupload`).
-        let bytes = self.download_stored(client, chat, id, &raw).await?;
+        // An expired reference is renewed by the phone once, when asked (see `reupload`).
+        let bytes = self
+            .download_stored(client, chat, id, &raw, recovery)
+            .await?;
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)?;
         }
-        tokio::fs::write(&path, &bytes).await?;
+        let part = part_path(&path);
+        tokio::fs::write(&part, &bytes).await?;
+        tokio::fs::rename(&part, &path).await?;
         mark_from_internet(&path);
         if let Some(side) = preview_side {
             let preview = preview_path(&path);
@@ -1987,23 +2084,42 @@ pub fn preview_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{stem}.preview.png"))
 }
 
-/// Where `Ingest::download` keeps a video's or a document's file, when it is there already
-/// (downloaded by this run or an earlier one). Pictures and stickers are not looked for: they
-/// download by themselves when shown, which costs no network once they are on disk.
+/// Where `Ingest::download` keeps a message's file, when it is there already (downloaded by
+/// this run, an earlier one or the background downloads of photos and stickers). A photo or
+/// sticker counts only with its preview, which is written last.
 pub fn downloaded_file(id: &str, body: &crate::model::Body) -> Option<PathBuf> {
     use crate::model::Body;
 
-    let dir = media_dir();
-    let safe: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let safe = safe_name(id);
     if safe.is_empty() {
         return None;
     }
     let path = match body {
-        Body::Video { .. } => dir.join(format!("{safe}.mp4")),
-        Body::Document { name, .. } => dir.join(&safe).join(sanitize_file_name(name)),
+        Body::Image { .. } => return stored_picture(id, false),
+        Body::Sticker { .. } => return stored_picture(id, true),
+        Body::Video { .. } => media_dir().join(format!("{safe}.mp4")),
+        Body::Document { name, .. } => media_dir().join(&safe).join(sanitize_file_name(name)),
         _ => return None,
     };
     path.is_file().then_some(path)
+}
+
+/// A downloaded photo's (or sticker's) file, when both it and its preview are on disk.
+pub fn stored_picture(id: &str, sticker: bool) -> Option<PathBuf> {
+    let safe = safe_name(id);
+    if safe.is_empty() {
+        return None;
+    }
+    let extension = if sticker { "webp" } else { "jpg" };
+    let path = media_dir().join(format!("{safe}.{extension}"));
+    (path.is_file() && preview_path(&path).is_file()).then_some(path)
+}
+
+/// Where a file is written before it takes its name, so nothing ever reads half of it.
+fn part_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".part");
+    path.with_file_name(name)
 }
 
 pub(crate) fn write_preview(bytes: &[u8], side: u32, path: &Path) -> Result<()> {
@@ -2013,9 +2129,11 @@ pub(crate) fn write_preview(bytes: &[u8], side: u32, path: &Path) -> Result<()> 
     } else {
         image
     };
+    let part = part_path(path);
     small
-        .save_with_format(path, image::ImageFormat::Png)
+        .save_with_format(&part, image::ImageFormat::Png)
         .context("save preview")?;
+    std::fs::rename(&part, path).context("save preview")?;
     Ok(())
 }
 
@@ -2282,6 +2400,7 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
                 match info.message.as_option() {
                     Some(message) => match convert::parse(message) {
                         Parsed::Content { .. } => {
+                            let raw = crate::view_once::storable(message);
                             let stored = Stored {
                                 chat: &chat,
                                 id,
@@ -2290,7 +2409,7 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
                                 from_me,
                                 ts,
                                 status,
-                                raw: Some(message.get_base_message()),
+                                raw: Some(&*raw),
                                 notice: None,
                             };
                             if b.insert_message(&stored)? {

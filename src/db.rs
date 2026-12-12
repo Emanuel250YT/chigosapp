@@ -625,6 +625,41 @@ impl Db {
         after: Option<(i64, &str)>,
         limit: usize,
     ) -> Result<Vec<Message>> {
+        let view_once = |m: &Message| matches!(m.body, Body::ViewOnce { .. });
+        // An older version sorted view-once photos into the media: such a row leaves the lists
+        // the first time a page meets it, and the page is read again so it stays full.
+        let mut tries = 0;
+        loop {
+            let page = self.read_shared_page(chat, kind, filter, after, limit)?;
+            let stale: Vec<&str> = page
+                .iter()
+                .filter(|m| view_once(m))
+                .map(|m| m.id.as_str())
+                .collect();
+            if stale.is_empty() || tries == 2 {
+                return Ok(page.into_iter().filter(|m| !view_once(m)).collect());
+            }
+            self.batch(|b| {
+                let mut stmt = b.conn.prepare_cached(
+                    "UPDATE messages SET shared = ?3 WHERE chat = ?1 AND id = ?2",
+                )?;
+                for id in &stale {
+                    stmt.execute(params![chat, id, Shared::Nothing.code()])?;
+                }
+                Ok(())
+            })?;
+            tries += 1;
+        }
+    }
+
+    fn read_shared_page(
+        &self,
+        chat: &str,
+        kind: Shared,
+        filter: &SharedFilter,
+        after: Option<(i64, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
         let conn = self.lock();
         let mut sql = String::from(
             "SELECT m.id, m.sender, m.push_name, m.from_me, m.ts, m.status, m.deleted, m.notice,
@@ -724,8 +759,12 @@ impl Db {
         let mut found = Vec::with_capacity(ids.len());
         for id in &ids {
             let row = stmt.query_row(params![chat, id], Row::read).optional()?;
+            // View-once messages are never found: an older version kept their caption's text.
             if let Some(message) = row.and_then(|row| row.into_message(chat))
-                && !matches!(message.body, Body::Deleted | Body::Notice(_))
+                && !matches!(
+                    message.body,
+                    Body::Deleted | Body::Notice(_) | Body::ViewOnce { .. }
+                )
             {
                 found.push(message);
             }
@@ -904,6 +943,44 @@ impl Db {
         )?;
         let rows = stmt.query_map(params![chat, id], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The messages since `since` (Unix seconds) that are not deleted and keep their protocol
+    /// message, newest first, as row ids: what the background pass for photos and stickers looks
+    /// through (`crate::session::autodownload`).
+    pub fn rows_since(&self, since: i64) -> Result<Vec<i64>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT rowid FROM messages WHERE ts >= ?1 AND deleted = 0 AND raw IS NOT NULL
+             ORDER BY ts DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([since], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The chat, id, time and protocol message of each of these rows that is still there, in
+    /// the order given.
+    pub fn rows_raw(&self, rows: &[i64]) -> Result<Vec<RawRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT chat, id, ts, raw FROM messages
+             WHERE rowid = ?1 AND deleted = 0 AND raw IS NOT NULL",
+        )?;
+        let mut found = Vec::with_capacity(rows.len());
+        for rowid in rows {
+            let row = stmt
+                .query_row([rowid], |r| {
+                    Ok(RawRow {
+                        chat: r.get(0)?,
+                        id: r.get(1)?,
+                        ts: r.get(2)?,
+                        raw: r.get(3)?,
+                    })
+                })
+                .optional()?;
+            found.extend(row);
+        }
+        Ok(found)
     }
 
     /// Looks for GIFs among messages stored before the GIF list existed, `chunk` rows at a time
@@ -1155,6 +1232,9 @@ fn apply_edit(original: Body, edit: Body) -> Body {
 
 /// The file's SHA-256 when a message is a GIF (a video sent to play as one).
 pub fn gif_file(message: &wa::Message) -> Option<Vec<u8>> {
+    if message.is_view_once() {
+        return None;
+    }
     message
         .get_base_message()
         .video_message
@@ -1172,6 +1252,15 @@ fn shared_of(message: &wa::Message) -> Shared {
     }
 }
 
+/// A stored message as its protocol bytes, with where and when it was sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawRow {
+    pub chat: String,
+    pub id: String,
+    pub ts: i64,
+    pub raw: Vec<u8>,
+}
+
 /// Writes inside one transaction.
 pub struct Batch<'a> {
     conn: &'a Connection,
@@ -1180,8 +1269,12 @@ pub struct Batch<'a> {
 impl Batch<'_> {
     /// Stores a message; returns false when it was already there.
     pub fn insert_message(&self, m: &Stored<'_>) -> Result<bool> {
-        let raw = m.raw.map(|raw| raw.encode_to_vec());
-        let body = match m.raw.map(parse) {
+        // A view-once message keeps only what it was, never a way to its media, whoever
+        // stores it (a sync, a live message, our own send).
+        let safe = m.raw.and_then(crate::view_once::sanitized);
+        let message = safe.as_ref().or(m.raw);
+        let raw = message.map(|raw| raw.encode_to_vec());
+        let body = match message.map(parse) {
             Some(Parsed::Content { body, .. }) if m.notice.is_none() => Some(body),
             _ => None,
         };
@@ -1191,14 +1284,14 @@ impl Batch<'_> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![m.chat, m.id, m.sender, m.push_name, m.from_me as i64, m.ts, m.status.code(), m.notice, raw, shared.code()],
         )? > 0;
-        if inserted && let Some(sha) = m.raw.and_then(gif_file) {
+        if inserted && let Some(sha) = message.and_then(gif_file) {
             self.conn.execute(
                 "INSERT OR IGNORE INTO gifs (chat, id, sha256, ts) VALUES (?1, ?2, ?3, ?4)",
                 params![m.chat, m.id, sha, m.ts],
             )?;
         }
         if inserted {
-            if let Some(raw) = m.raw {
+            if let Some(raw) = message {
                 let seen = crate::stickers::Seen {
                     chat: m.chat.to_owned(),
                     id: m.id.to_owned(),
@@ -1207,7 +1300,7 @@ impl Batch<'_> {
                 };
                 self.note_sticker(raw, seen)?;
             }
-            let link: Option<LinkPreview> = m.raw.and_then(link_of);
+            let link: Option<LinkPreview> = message.and_then(link_of);
             let text = body.as_ref().map_or_else(String::new, |body| {
                 crate::search::index_text(body, link.as_ref())
             });

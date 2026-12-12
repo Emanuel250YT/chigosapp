@@ -86,6 +86,35 @@ impl std::fmt::Display for Unavailable {
 
 impl std::error::Error for Unavailable {}
 
+/// What a download does when the CDN no longer has the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    /// Asks the phone to upload it again, once (the person asked for this media).
+    AskPhone,
+    /// Gives up with [`Expired`]: downloads nobody asked for (the background ones in
+    /// `autodownload`) never bother the phone.
+    CdnOnly,
+}
+
+impl Recovery {
+    /// Whether an expired reference is taken to the phone.
+    pub fn asks_phone(self) -> bool {
+        self == Recovery::AskPhone
+    }
+}
+
+/// The CDN no longer has the file, and the download was not to ask the phone for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Expired;
+
+impl std::fmt::Display for Expired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("this media expired on WhatsApp's servers")
+    }
+}
+
+impl std::error::Error for Expired {}
+
 /// Whether a download failed because its reference expired or was revoked: the CDN refused it
 /// (the library's `ReferenceRejected`: 401 after a fresh route, 403, 404 or 410). Only a new
 /// upload by the phone fixes that.
@@ -103,7 +132,11 @@ pub fn bad_file(error: &ClientDownloadError) -> bool {
 
 /// The media a stored message downloads, and what to call it in the log. Same order as
 /// [`Ingest::download`]'s file names.
+/// View-once media is never downloaded here (WhatsApp keeps it for the phone).
 pub fn media_of(message: &wa::Message) -> Option<(&dyn Downloadable, &'static str)> {
+    if message.is_view_once() {
+        return None;
+    }
     let base = message.get_base_message();
     if let Some(image) = base.image_message.as_option() {
         return Some((image, "photo"));
@@ -318,19 +351,24 @@ fn why(error: &MediaReuploadError) -> Unavailable {
 
 impl Ingest {
     /// A stored message's media (`raw` is the message): downloaded, and when its reference
-    /// expired, asked from the phone once and downloaded again.
+    /// expired, asked from the phone once and downloaded again, if `recovery` says so
+    /// ([`Expired`] otherwise).
     pub(super) async fn download_stored(
         &self,
         client: &Client,
         chat: &str,
         id: &str,
         raw: &wa::Message,
+        recovery: Recovery,
     ) -> Result<Vec<u8>> {
         let (media, kind) = media_of(raw).context("nothing to download")?;
         match fetch(client, media).await {
             Ok(bytes) => return Ok(bytes),
             Err(error) if expired(&error) => {}
             Err(error) => return Err(error.into()),
+        }
+        if !recovery.asks_phone() {
+            return Err(Expired.into());
         }
         let result = self.renew(client, chat, id).await;
         match &result {
@@ -516,6 +554,29 @@ mod tests {
         assert!(!params.requires_encrypted_hash());
         assert_eq!(params.direct_path(), Some("/v/t62.7118-24/new.enc?oe=2"));
         assert_eq!(params.file_sha256(), Some(&[2; 32][..]));
+    }
+
+    #[test]
+    fn view_once_media_is_never_downloaded() {
+        let mut flagged = image();
+        flagged.view_once = Some(true);
+        let mut message = wa::Message::default();
+        message.image_message = MessageField::some(flagged);
+        assert!(media_of(&message).is_none());
+        // Inside the wrapper, without the flag, too.
+        let mut inner = wa::Message::default();
+        inner.image_message = MessageField::some(image());
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(inner);
+        let mut wrapped = wa::Message::default();
+        wrapped.view_once_message = MessageField::some(wrapper);
+        assert!(media_of(&wrapped).is_none());
+    }
+
+    #[test]
+    fn only_asked_for_downloads_take_expired_media_to_the_phone() {
+        assert!(Recovery::AskPhone.asks_phone());
+        assert!(!Recovery::CdnOnly.asks_phone());
     }
 
     #[test]

@@ -148,6 +148,29 @@ impl Sound {
     }
 }
 
+/// How long a sticker that could not be downloaded or recovered stays out of the stickers tab
+/// before it is tried again.
+pub const UNAVAILABLE_FOR: i64 = 3 * 24 * 3600;
+
+/// The stored message a sticker was last seen in: what asks the phone for it again when its own
+/// download reference expired.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub chat: String,
+    pub id: String,
+}
+
+/// Whether a sticker marked unavailable at `unavailable_ts` (0: never) stays out of the tab at
+/// `now`.
+pub fn hidden(unavailable_ts: i64, now: i64) -> bool {
+    unavailable_ts > 0 && unavailable_ts > retry_cutoff(now)
+}
+
+/// Stickers marked unavailable at or before this time are shown (and tried) again.
+pub fn retry_cutoff(now: i64) -> i64 {
+    now - UNAVAILABLE_FOR
+}
+
 /// One sticker of the store.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sticker {
@@ -170,6 +193,11 @@ pub struct Sticker {
     /// The WebP on this computer.
     pub file: Option<PathBuf>,
     pub sound: Option<Sound>,
+    /// The newest stored message carrying this sticker.
+    pub seen_in: Option<Seen>,
+    /// Unix seconds its download and recovery last failed for good; 0 when it did not. Such a
+    /// sticker stays out of the tab for [`UNAVAILABLE_FOR`].
+    pub unavailable_ts: i64,
 }
 
 impl Sticker {
@@ -188,6 +216,8 @@ impl Sticker {
             created_ts: 0,
             file: None,
             sound: None,
+            seen_in: None,
+            unavailable_ts: 0,
         }
     }
 
@@ -197,11 +227,20 @@ impl Sticker {
     }
 
     /// The same sticker seen again (in a chat, or synced): keeps what this copy knows and takes
-    /// the newer download reference, since WhatsApp's direct paths expire.
+    /// the newer download reference, since WhatsApp's direct paths expire. The newest sighting
+    /// is the message it is recovered through; a new reference or sighting makes an unavailable
+    /// sticker worth trying again.
     pub fn merge(mut self, newer: Sticker) -> Sticker {
         let fresher = newer.last_used >= self.last_used;
+        let (media_before, seen_before) = (self.media.clone(), self.seen_in.clone());
         if newer.media.is_some() && (self.media.is_none() || fresher) {
             self.media = newer.media;
+        }
+        if newer.seen_in.is_some() && (self.seen_in.is_none() || fresher) {
+            self.seen_in = newer.seen_in;
+        }
+        if self.media != media_before || self.seen_in != seen_before {
+            self.unavailable_ts = 0;
         }
         if newer.width > 0 && newer.height > 0 && self.origin != Origin::Created {
             self.width = newer.width;
@@ -590,6 +629,50 @@ mod tests {
         let merged = old.merge(seen);
         assert_eq!(merged.media.unwrap().direct_path, "/old");
         assert_eq!(merged.last_used, 100);
+    }
+
+    #[test]
+    fn the_newest_sighting_wins_and_a_fresh_one_makes_it_worth_trying_again() {
+        let seen = |id: &str| {
+            Some(Seen {
+                chat: "1@s.whatsapp.net".into(),
+                id: id.into(),
+            })
+        };
+        let mut stored = Sticker::new("h".into(), Origin::Favorite);
+        stored.last_used = 100;
+        stored.seen_in = seen("old");
+        stored.unavailable_ts = 5_000;
+
+        // An older sighting changes nothing, so it stays unavailable.
+        let mut older = Sticker::new("h".into(), Origin::Seen);
+        older.last_used = 50;
+        older.seen_in = seen("older");
+        let merged = stored.clone().merge(older);
+        assert_eq!(merged.seen_in, seen("old"));
+        assert_eq!(merged.unavailable_ts, 5_000);
+
+        // A favorite synced again with the same fields: still unavailable.
+        let same = Sticker::new("h".into(), Origin::Favorite);
+        assert_eq!(stored.clone().merge(same).unavailable_ts, 5_000);
+
+        // A newer sighting is where it is recovered through now, and is tried.
+        let mut newer = Sticker::new("h".into(), Origin::Seen);
+        newer.last_used = 200;
+        newer.seen_in = seen("new");
+        let merged = stored.merge(newer);
+        assert_eq!(merged.seen_in, seen("new"));
+        assert_eq!(merged.unavailable_ts, 0);
+    }
+
+    #[test]
+    fn unavailable_stickers_are_hidden_for_a_few_days() {
+        let now = 1_800_000_000;
+        assert!(!hidden(0, now), "never failed");
+        assert!(hidden(now, now));
+        assert!(hidden(now - UNAVAILABLE_FOR + 1, now));
+        assert!(!hidden(now - UNAVAILABLE_FOR, now), "time to try again");
+        assert_eq!(retry_cutoff(now), now - UNAVAILABLE_FOR);
     }
 
     #[test]

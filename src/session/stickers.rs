@@ -8,9 +8,12 @@ use anyhow::{Context as _, Result, bail};
 use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::wacore::download::MediaType;
+use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{AppStateResyncMode, WAPatchName};
 
+use crate::db::Sighting;
 use crate::paths;
+use crate::session::reupload::{self, Unavailable};
 use crate::session::{Event, Ingest, media_dir, preview_path, write_preview};
 use crate::stickers::{self, MediaRef, Sticker, Uploaded};
 
@@ -52,23 +55,99 @@ pub(super) async fn sync_favorites(client: &Client) {
     }
 }
 
+/// How a sticker's file came to this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Got {
+    /// It was here already.
+    Here,
+    /// From its own download reference.
+    Direct,
+    /// From the newest stored message carrying it, whose reference still worked.
+    Sighting,
+    /// The phone uploaded it again for that message.
+    Renewed,
+}
+
+/// The stored message a sticker is recovered through: of the sightings (newest first), the
+/// first one that still holds this very sticker with a key to download it, and that the phone
+/// can be asked about. A favorite synced from the phone has only its own media fields; this is
+/// how it finds a message to ask through.
+fn recovery_message<'a>(hash: &str, sightings: &'a [Sighting]) -> Option<&'a Sighting> {
+    sightings.iter().find(|sighting| {
+        !sighting.deleted
+            && sighting
+                .message
+                .as_ref()
+                .is_some_and(|message| holds(message, hash))
+            && reupload::target_of(
+                &sighting.chat,
+                &sighting.id,
+                &sighting.sender,
+                sighting.from_me,
+            )
+            .is_ok()
+    })
+}
+
+/// Whether a message carries the sticker with this file hash, downloadable.
+fn holds(message: &wa::Message, hash: &str) -> bool {
+    let Some(sticker) = message.get_base_message().sticker_message.as_option() else {
+        return false;
+    };
+    sticker
+        .file_sha256
+        .as_deref()
+        .and_then(stickers::hash_of_sha)
+        .is_some_and(|found| found == hash)
+        && sticker
+            .media_key
+            .as_ref()
+            .is_some_and(|key| key.len() == 32)
+        && sticker
+            .direct_path
+            .as_deref()
+            .is_some_and(|path| !path.is_empty())
+}
+
+/// What the log calls a sticker.
+fn kind(sticker: &Sticker) -> &'static str {
+    if sticker.favorite {
+        "favorite sticker"
+    } else if sticker.last_used > 0 {
+        "recent sticker"
+    } else {
+        "sticker"
+    }
+}
+
+/// Whether a sticker's fetch failed for good: the phone cannot help, or the file behind every
+/// reference does not match it. Waiting for the phone or the network is not for good.
+fn lasting(error: &anyhow::Error) -> bool {
+    if let Some(why) = error.downcast_ref::<Unavailable>() {
+        return why.lasting();
+    }
+    error
+        .downcast_ref::<whatsapp_rust::download::ClientDownloadError>()
+        .is_some_and(reupload::bad_file)
+}
+
 impl Ingest {
     /// A sticker's WebP on this computer, downloaded (and checked against its hash) when needed.
     async fn sticker_file(&self, client: &Client, sticker: &Sticker) -> Result<PathBuf> {
+        Ok(self.sticker_file_got(client, sticker).await?.0)
+    }
+
+    /// [`Self::sticker_file`], saying how the file came.
+    async fn sticker_file_got(&self, client: &Client, sticker: &Sticker) -> Result<(PathBuf, Got)> {
         if let Some(path) = sticker.local_file() {
             if !preview_path(path).exists() {
                 let (bytes, preview) = (std::fs::read(path)?, preview_path(path));
                 tokio::task::spawn_blocking(move || write_preview(&bytes, PREVIEW_SIDE, &preview))
                     .await??;
             }
-            return Ok(path.to_owned());
+            return Ok((path.to_owned(), Got::Here));
         }
-        let message =
-            stickers::downloadable(sticker).context("this sticker cannot be downloaded")?;
-        let bytes = client
-            .download(&message, DownloadLimits::default())
-            .await
-            .context("download sticker")?;
+        let (bytes, got) = self.sticker_bytes(client, sticker).await?;
         if stickers::filehash(&bytes) != sticker.hash {
             bail!("the downloaded sticker is not the one asked for");
         }
@@ -82,7 +161,40 @@ impl Ingest {
             .await??;
         self.db
             .write(|b| b.set_sticker_file(&sticker.hash, &path))?;
-        Ok(path)
+        Ok((path, got))
+    }
+
+    /// A sticker's file from WhatsApp's servers: from its own reference, else through the newest
+    /// stored message carrying it (that message's reference, then the phone's new upload).
+    async fn sticker_bytes(&self, client: &Client, sticker: &Sticker) -> Result<(Vec<u8>, Got)> {
+        let mut failed_path = None;
+        if let Some(message) = stickers::downloadable(sticker) {
+            match client.download(&message, DownloadLimits::default()).await {
+                Ok(bytes) => return Ok((bytes, Got::Direct)),
+                // Expired, or not this file: a stored message may know better.
+                Err(error) if reupload::expired(&error) || reupload::bad_file(&error) => {
+                    failed_path = message.direct_path.clone();
+                }
+                Err(error) => return Err(anyhow::Error::new(error).context("download sticker")),
+            }
+        }
+        let sightings = self.db.sticker_sightings(sticker)?;
+        let sighting = recovery_message(&sticker.hash, &sightings).ok_or(Unavailable::NoMessage)?;
+        let media = sighting
+            .message
+            .as_ref()
+            .and_then(|message| message.get_base_message().sticker_message.as_option())
+            .context("this sticker cannot be downloaded")?;
+        // A recent sticker's own reference is its newest sighting's: already tried.
+        if media.direct_path != failed_path {
+            match reupload::fetch(client, media).await {
+                Ok(bytes) => return Ok((bytes, Got::Sighting)),
+                Err(error) if reupload::expired(&error) => {}
+                Err(error) => return Err(anyhow::Error::new(error).context("download sticker")),
+            }
+        }
+        let bytes = self.renew(client, &sighting.chat, &sighting.id).await?;
+        Ok((bytes, Got::Renewed))
     }
 
     /// A sticker's sound on this computer, downloaded when needed.
@@ -201,18 +313,71 @@ impl Ingest {
         Ok(())
     }
 
-    /// Downloads a sticker of the store for the stickers tab.
+    /// Downloads a sticker of the store for the stickers tab, recovering an expired one through
+    /// a stored message. One that cannot be had for good is marked unavailable, so the tab
+    /// leaves it out for [`stickers::UNAVAILABLE_FOR`]. Always answers with
+    /// [`Event::StickerFile`]: the tab waits for it before asking for more.
     pub(super) async fn fetch_sticker(&self, client: &Client, hash: &str) -> Result<()> {
-        let sticker = self.db.sticker(hash)?.context("this sticker is gone")?;
-        let result = self.sticker_file(client, &sticker).await;
-        if let Err(error) = &result {
-            paths::debug_log(&format!("stickers: download failed: {error:#}"));
-        }
+        let ok = match self.db.sticker(hash) {
+            // Found unavailable lately (the tab's list was read before): not asked again yet.
+            Ok(Some(sticker))
+                if sticker.local_file().is_none()
+                    && stickers::hidden(sticker.unavailable_ts, paths::now_secs()) =>
+            {
+                false
+            }
+            Ok(Some(sticker)) => {
+                let result = self.sticker_file_got(client, &sticker).await;
+                self.sticker_outcome(&sticker, &result);
+                result.is_ok()
+            }
+            Ok(None) => false,
+            Err(error) => {
+                paths::debug_log(&format!("stickers: store not read: {error:#}"));
+                false
+            }
+        };
         self.out.send(Event::StickerFile {
             hash: hash.to_owned(),
-            ok: result.is_ok(),
+            ok,
         });
         Ok(())
+    }
+
+    /// Logs how a sticker's fetch ended, and marks it unavailable when it failed for good.
+    fn sticker_outcome(&self, sticker: &Sticker, result: &Result<(PathBuf, Got)>) {
+        let kind = kind(sticker);
+        match result {
+            Ok((_, Got::Here | Got::Direct)) => {}
+            Ok((_, Got::Sighting)) => self.note(
+                format!("stickers: expired {kind} downloaded through a stored message"),
+                "recovered",
+            ),
+            Ok((_, Got::Renewed)) => self.note(
+                format!("stickers: expired {kind} uploaded again by the phone"),
+                "recovered",
+            ),
+            Err(error) => {
+                let why = error.downcast_ref::<Unavailable>();
+                let label = why.map_or("download failed", |why| why.label());
+                let reason = why.map_or_else(|| format!("{error:#}"), |why| why.label().to_owned());
+                if lasting(error) {
+                    let now = paths::now_secs();
+                    if let Err(error) = self
+                        .db
+                        .write(|b| b.mark_sticker_unavailable(&sticker.hash, now))
+                    {
+                        paths::debug_log(&format!("stickers: not marked unavailable: {error:#}"));
+                    }
+                    self.note(
+                        format!("stickers: {kind} unavailable ({reason}), hidden for a few days"),
+                        label,
+                    );
+                } else {
+                    self.note(format!("stickers: {kind} not downloaded: {reason}"), label);
+                }
+            }
+        }
     }
 
     /// Deletes a sticker made here (its files too), taking it out of the phone's favorites.
@@ -296,5 +461,82 @@ pub fn delete_files(sticker: &Sticker) {
         if file.starts_with(&dir) {
             let _ = std::fs::remove_file(file);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whatsapp_rust::prelude::MessageField;
+
+    const GROUP: &str = "120363000000000001@g.us";
+    const MEMBER: &str = "15550000003@s.whatsapp.net";
+
+    fn sighting(id: &str, seed: u8) -> Sighting {
+        let mut sticker = wa::message::StickerMessage::default();
+        sticker.file_sha256 = Some(vec![seed; 32]);
+        sticker.direct_path = Some(format!("/v/{id}"));
+        sticker.media_key = Some(vec![1; 32]);
+        sticker.file_enc_sha256 = Some(vec![2; 32]);
+        let mut message = wa::Message::default();
+        message.sticker_message = MessageField::some(sticker);
+        Sighting {
+            chat: GROUP.into(),
+            id: id.into(),
+            sender: MEMBER.into(),
+            from_me: false,
+            deleted: false,
+            message: Some(message),
+        }
+    }
+
+    #[test]
+    fn a_favorite_is_recovered_through_the_newest_usable_message() {
+        let hash = stickers::hash_of_sha(&[7; 32]).unwrap();
+        let usable = sighting("usable", 7);
+        let older = sighting("older", 7);
+
+        // Deleted for everyone: the phone dropped its file.
+        let mut deleted = sighting("deleted", 7);
+        deleted.deleted = true;
+        // Another sticker.
+        let other = sighting("other", 8);
+        // No key to ask with.
+        let mut keyless = sighting("keyless", 7);
+        if let Some(message) = keyless.message.as_mut()
+            && let Some(sticker) = message.sticker_message.as_option_mut()
+        {
+            sticker.media_key = None;
+        }
+        // Someone else's group message without its sender cannot be asked about.
+        let mut nameless = sighting("nameless", 7);
+        nameless.sender = String::new();
+        // The message itself is gone from the store.
+        let mut gone = sighting("gone", 7);
+        gone.message = None;
+
+        let sightings = [deleted, other, keyless, nameless, gone, usable, older];
+        let chosen = recovery_message(&hash, &sightings).expect("a message to ask through");
+        assert_eq!(chosen.id, "usable");
+        assert!(recovery_message(&hash, &sightings[..5]).is_none());
+        assert!(recovery_message(&hash, &[]).is_none());
+
+        // Our own message in a group needs no sender.
+        let mut mine = sighting("mine", 7);
+        mine.from_me = true;
+        mine.sender = String::new();
+        assert_eq!(recovery_message(&hash, &[mine]).unwrap().id, "mine");
+    }
+
+    #[test]
+    fn only_failures_the_phone_cannot_fix_are_for_good() {
+        assert!(lasting(&anyhow::Error::new(Unavailable::NotOnPhone)));
+        assert!(lasting(&anyhow::Error::new(Unavailable::NoMessage)));
+        assert!(!lasting(&anyhow::Error::new(Unavailable::NoAnswer)));
+        assert!(!lasting(&anyhow::anyhow!("connection reset")));
+        // Context added on the way keeps it recognisable.
+        assert!(lasting(
+            &anyhow::Error::new(Unavailable::PhoneFailed).context("download sticker")
+        ));
     }
 }

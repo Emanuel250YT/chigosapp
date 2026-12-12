@@ -9,7 +9,7 @@ use whatsapp_rust::prelude::ProtoMessage;
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::db::{Batch, Db};
-use crate::stickers::{MediaRef, Origin, Sound, Sticker};
+use crate::stickers::{MediaRef, Origin, Seen, Sound, Sticker};
 
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS stickers (
@@ -38,7 +38,10 @@ CREATE TABLE IF NOT EXISTS stickers (
     sound_seconds INTEGER,
     sound_waveform BLOB,
     sound_file TEXT,
-    has_sound INTEGER NOT NULL DEFAULT 0
+    has_sound INTEGER NOT NULL DEFAULT 0,
+    seen_chat TEXT,
+    seen_id TEXT,
+    unavailable_ts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS stickers_recent ON stickers (last_used) WHERE last_used > 0;
 ";
@@ -46,7 +49,8 @@ CREATE INDEX IF NOT EXISTS stickers_recent ON stickers (last_used) WHERE last_us
 const COLUMNS: &str = "hash, direct_path, media_key, file_enc_sha256, file_length, mimetype, \
     width, height, animated, lottie, origin, favorite, favorite_ts, last_used, created_ts, file, \
     sound_direct_path, sound_media_key, sound_file_enc_sha256, sound_file_length, sound_mimetype, \
-    sound_sha256, sound_seconds, sound_waveform, sound_file, has_sound";
+    sound_sha256, sound_seconds, sound_waveform, sound_file, has_sound, seen_chat, seen_id, \
+    unavailable_ts";
 
 /// The tab's sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +116,14 @@ fn read(row: &Row<'_>) -> rusqlite::Result<Sticker> {
         created_ts: row.get(14)?,
         file: path(row.get(15)?),
         sound,
+        seen_in: match (
+            row.get::<_, Option<String>>(26)?,
+            row.get::<_, Option<String>>(27)?,
+        ) {
+            (Some(chat), Some(id)) => Some(Seen { chat, id }),
+            _ => None,
+        },
+        unavailable_ts: row.get(28)?,
     })
 }
 
@@ -130,7 +142,7 @@ fn put(conn: &Connection, s: &Sticker) -> Result<()> {
     conn.prepare_cached(&format!(
         "INSERT OR REPLACE INTO stickers ({COLUMNS}) VALUES
          (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
-          ?20, ?21, ?22, ?23, ?24, ?25, ?26)"
+          ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)"
     ))?
     .execute(params![
         s.hash,
@@ -159,6 +171,9 @@ fn put(conn: &Connection, s: &Sticker) -> Result<()> {
         sound.map(|sound| &sound.waveform),
         text(sound.and_then(|sound| sound.file.as_ref())),
         sound.is_some() as i64,
+        s.seen_in.as_ref().map(|seen| &seen.chat),
+        s.seen_in.as_ref().map(|seen| &seen.id),
+        s.unavailable_ts,
     ])?;
     Ok(())
 }
@@ -177,21 +192,11 @@ fn add(conn: &Connection, sticker: Sticker) -> Result<Sticker> {
 /// existed get their recent stickers. Only rows that can hold a sticker are decoded (the
 /// sticker field's tag, 0xD2 0x01, is somewhere in the bytes).
 pub(super) fn backfill(conn: &Connection) -> Result<usize> {
-    let rows: Vec<(i64, Vec<u8>)> = {
-        let mut stmt = conn.prepare(
-            "SELECT ts, raw FROM messages
-             WHERE deleted = 0 AND raw IS NOT NULL AND instr(raw, X'D201') > 0",
-        )?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        rows.flatten().collect()
-    };
     let mut count = 0;
-    for (ts, raw) in rows {
-        let Ok(message) = wa::Message::decode_from_slice(&raw) else {
-            continue;
-        };
+    for (chat, id, ts, message) in sticker_messages(conn)? {
         if let Some(mut sticker) = crate::stickers::of_message(&message) {
             sticker.last_used = ts;
+            sticker.seen_in = Some(Seen { chat, id });
             add(conn, sticker)?;
             count += 1;
         }
@@ -199,10 +204,80 @@ pub(super) fn backfill(conn: &Connection) -> Result<usize> {
     Ok(count)
 }
 
+/// Every stored message that can hold a sticker (chat, id, time, message), oldest first.
+fn sticker_messages(conn: &Connection) -> Result<Vec<(String, String, i64, wa::Message)>> {
+    let mut stmt = conn.prepare(
+        "SELECT chat, id, ts, raw FROM messages
+         WHERE deleted = 0 AND raw IS NOT NULL AND instr(raw, X'D201') > 0 ORDER BY ts",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Vec<u8>>(3)?,
+        ))
+    })?;
+    Ok(rows
+        .flatten()
+        .filter_map(|(chat, id, ts, raw)| {
+            let message = wa::Message::decode_from_slice(&raw).ok()?;
+            Some((chat, id, ts, message))
+        })
+        .collect())
+}
+
+/// Columns added to the stickers table after it first shipped. A store from before learns where
+/// each sticker was last seen from its messages, once.
+pub(super) fn upgrade(conn: &Connection) -> Result<()> {
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(stickers)")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        names.flatten().collect()
+    };
+    let has = |name: &str| columns.iter().any(|c| c == name);
+    if !has("unavailable_ts") {
+        conn.execute_batch(
+            "ALTER TABLE stickers ADD COLUMN unavailable_ts INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    if !has("seen_chat") {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE stickers ADD COLUMN seen_chat TEXT;
+             ALTER TABLE stickers ADD COLUMN seen_id TEXT;",
+        )?;
+        fill_sightings(&tx)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Points every sticker at the newest stored message carrying it. Returns how many messages
+/// were looked at.
+fn fill_sightings(conn: &Connection) -> Result<usize> {
+    let messages = sticker_messages(conn)?;
+    let mut stmt =
+        conn.prepare_cached("UPDATE stickers SET seen_chat = ?2, seen_id = ?3 WHERE hash = ?1")?;
+    // Oldest first: the newest sighting is written last and wins.
+    for (chat, id, _, message) in &messages {
+        if let Some(sticker) = crate::stickers::of_message(message) {
+            stmt.execute(params![sticker.hash, chat, id])?;
+        }
+    }
+    Ok(messages.len())
+}
+
 impl Db {
     /// One section of the stickers tab, at most `limit` of them. Lottie stickers are left out:
-    /// they cannot be drawn or sent here.
+    /// they cannot be drawn or sent here. So are the ones found unavailable lately (see
+    /// [`crate::stickers::hidden`]).
     pub fn stickers(&self, section: Section, limit: usize) -> Result<Vec<Sticker>> {
+        self.stickers_at(section, limit, crate::paths::now_secs())
+    }
+
+    /// [`Self::stickers`] as seen at `now` (Unix seconds).
+    pub fn stickers_at(&self, section: Section, limit: usize, now: i64) -> Result<Vec<Sticker>> {
         let filter = match section {
             Section::Favorites => "favorite = 1 ORDER BY favorite_ts DESC, rowid DESC",
             Section::Recent => "last_used > 0 ORDER BY last_used DESC, rowid DESC",
@@ -210,15 +285,57 @@ impl Db {
         };
         let conn = self.lock();
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {COLUMNS} FROM stickers WHERE lottie = 0 AND {filter} LIMIT ?1"
+            "SELECT {COLUMNS} FROM stickers WHERE lottie = 0 AND unavailable_ts <= ?2 AND {filter}
+             LIMIT ?1"
         ))?;
-        let rows = stmt.query_map([limit as i64], read)?;
+        let rows = stmt.query_map(
+            params![limit as i64, crate::stickers::retry_cutoff(now)],
+            read,
+        )?;
         Ok(rows.flatten().collect())
     }
 
     pub fn sticker(&self, hash: &str) -> Result<Option<Sticker>> {
         get(&self.lock(), hash)
     }
+
+    /// The stored messages a sticker can be recovered through, newest first: the newest one
+    /// carrying it (the store keeps one sighting per sticker).
+    pub fn sticker_sightings(&self, sticker: &Sticker) -> Result<Vec<Sighting>> {
+        let Some(seen) = &sticker.seen_in else {
+            return Ok(Vec::new());
+        };
+        let row: Option<(String, i64, i64, Option<Vec<u8>>)> = self
+            .lock()
+            .query_row(
+                "SELECT sender, from_me, deleted, raw FROM messages WHERE chat = ?1 AND id = ?2",
+                params![seen.chat, seen.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        Ok(row
+            .map(|(sender, from_me, deleted, raw)| Sighting {
+                chat: seen.chat.clone(),
+                id: seen.id.clone(),
+                sender,
+                from_me: from_me != 0,
+                deleted: deleted != 0,
+                message: raw.and_then(|raw| wa::Message::decode_from_slice(&raw).ok()),
+            })
+            .into_iter()
+            .collect())
+    }
+}
+
+/// A stored message carrying a sticker, as the stickers tab may recover the sticker through it.
+#[derive(Clone, Debug)]
+pub struct Sighting {
+    pub chat: String,
+    pub id: String,
+    pub sender: String,
+    pub from_me: bool,
+    pub deleted: bool,
+    pub message: Option<wa::Message>,
 }
 
 impl Batch<'_> {
@@ -236,10 +353,20 @@ impl Batch<'_> {
         put(self.conn, sticker)
     }
 
-    /// Records the sticker a stored message carries as a recent one.
-    pub(super) fn note_sticker(&self, raw: &wa::Message, ts: i64) -> Result<()> {
+    /// Records the sticker a stored message carries as a recent one, seen in that message.
+    pub(super) fn note_sticker(
+        &self,
+        raw: &wa::Message,
+        chat: &str,
+        id: &str,
+        ts: i64,
+    ) -> Result<()> {
         if let Some(mut sticker) = crate::stickers::of_message(raw) {
             sticker.last_used = ts;
+            sticker.seen_in = Some(Seen {
+                chat: chat.to_owned(),
+                id: id.to_owned(),
+            });
             add(self.conn, sticker)?;
         }
         Ok(())
@@ -252,10 +379,20 @@ impl Batch<'_> {
         )? > 0)
     }
 
+    /// The sticker's file is on this computer now, so it is available again.
     pub fn set_sticker_file(&self, hash: &str, file: &Path) -> Result<()> {
         self.conn.execute(
-            "UPDATE stickers SET file = ?2 WHERE hash = ?1",
+            "UPDATE stickers SET file = ?2, unavailable_ts = 0 WHERE hash = ?1",
             params![hash, file.to_string_lossy()],
+        )?;
+        Ok(())
+    }
+
+    /// Its download and recovery failed for good at `ts`: the tab leaves it out for a while.
+    pub fn mark_sticker_unavailable(&self, hash: &str, ts: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE stickers SET unavailable_ts = ?2 WHERE hash = ?1",
+            params![hash, ts.max(1)],
         )?;
         Ok(())
     }
@@ -421,6 +558,131 @@ mod tests {
         conn.execute_batch("DELETE FROM stickers").unwrap();
         assert_eq!(backfill(&conn).unwrap(), 1);
         drop(conn);
-        assert_eq!(db.stickers(Section::Recent, 10).unwrap().len(), 1);
+        let recent = db.stickers(Section::Recent, 10).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].seen_in.as_ref().unwrap().id, "a");
+    }
+
+    fn store_in(db: &Db, chat: &str, id: &str, ts: i64, message: &wa::Message) {
+        db.write(|b| {
+            b.insert_message(&Stored {
+                chat,
+                id,
+                sender: "2@s.whatsapp.net",
+                push_name: None,
+                from_me: false,
+                ts,
+                status: Status::Delivered,
+                raw: Some(message),
+                notice: None,
+            })
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn the_newest_sighting_is_where_a_sticker_is_recovered_through() {
+        let db = Db::memory().unwrap();
+        let hash = crate::stickers::hash_of_sha(&[7; 32]).unwrap();
+        store_in(
+            &db,
+            "1@s.whatsapp.net",
+            "a",
+            100,
+            &sticker_message(7, false),
+        );
+        store_in(&db, "9@g.us", "b", 300, &sticker_message(7, false));
+        // An older message arriving later (history sync) does not move it.
+        store_in(
+            &db,
+            "1@s.whatsapp.net",
+            "c",
+            200,
+            &sticker_message(7, false),
+        );
+        let sticker = db.sticker(&hash).unwrap().unwrap();
+        let seen = sticker.seen_in.clone().unwrap();
+        assert_eq!((seen.chat.as_str(), seen.id.as_str()), ("9@g.us", "b"));
+
+        let sightings = db.sticker_sightings(&sticker).unwrap();
+        assert_eq!(sightings.len(), 1);
+        assert_eq!(sightings[0].sender, "2@s.whatsapp.net");
+        assert!(!sightings[0].from_me && !sightings[0].deleted);
+        let message = sightings[0].message.as_ref().unwrap();
+        assert_eq!(crate::stickers::of_message(message).unwrap().hash, hash);
+
+        // A favorite never seen in a chat has nothing to be recovered through.
+        let favorite = crate::stickers::Sticker::new("fav".into(), Origin::Favorite);
+        assert!(db.sticker_sightings(&favorite).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unavailable_stickers_stay_out_for_a_few_days() {
+        let db = Db::memory().unwrap();
+        let hash = crate::stickers::hash_of_sha(&[7; 32]).unwrap();
+        store(&db, "a", 100, &sticker_message(7, false));
+        let now = 1_800_000_000;
+        db.write(|b| b.mark_sticker_unavailable(&hash, now))
+            .unwrap();
+        assert_eq!(db.sticker(&hash).unwrap().unwrap().unavailable_ts, now);
+        assert!(db.stickers_at(Section::Recent, 10, now).unwrap().is_empty());
+        assert!(
+            db.stickers_at(
+                Section::Recent,
+                10,
+                now + crate::stickers::UNAVAILABLE_FOR - 1
+            )
+            .unwrap()
+            .is_empty()
+        );
+        // A few days later it is shown, and so tried, again.
+        let later = now + crate::stickers::UNAVAILABLE_FOR;
+        assert_eq!(db.stickers_at(Section::Recent, 10, later).unwrap().len(), 1);
+
+        // Its file arriving makes it available.
+        db.write(|b| b.set_sticker_file(&hash, Path::new("x.webp")))
+            .unwrap();
+        assert_eq!(db.sticker(&hash).unwrap().unwrap().unavailable_ts, 0);
+        assert_eq!(db.stickers_at(Section::Recent, 10, now).unwrap().len(), 1);
+
+        // So does a new sighting with a fresh reference.
+        db.write(|b| b.mark_sticker_unavailable(&hash, now))
+            .unwrap();
+        let mut newer = sticker_message(7, false);
+        if let Some(sticker) = newer.sticker_message.as_option_mut() {
+            sticker.direct_path = Some("/v/fresh".into());
+        }
+        store(&db, "d", 400, &newer);
+        let sticker = db.sticker(&hash).unwrap().unwrap();
+        assert_eq!(sticker.unavailable_ts, 0);
+        assert_eq!(sticker.seen_in.unwrap().id, "d");
+    }
+
+    #[test]
+    fn stores_from_before_learn_where_their_stickers_were_seen() {
+        let db = Db::memory().unwrap();
+        store(&db, "a", 100, &sticker_message(7, false));
+        store(&db, "b", 300, &sticker_message(7, false));
+        let hash = crate::stickers::hash_of_sha(&[7; 32]).unwrap();
+        let conn = db.lock_for_tests();
+        // The table as it was before sightings and unavailability were kept.
+        let old = SCHEMA.replace(
+            ",\n    seen_chat TEXT,\n    seen_id TEXT,\n    unavailable_ts INTEGER NOT NULL DEFAULT 0",
+            "",
+        );
+        assert_ne!(old, SCHEMA);
+        conn.execute_batch(&format!("DROP TABLE stickers; {old}"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO stickers (hash, last_used) VALUES (?1, 300)",
+            [&hash],
+        )
+        .unwrap();
+        upgrade(&conn).unwrap();
+        upgrade(&conn).unwrap();
+        drop(conn);
+        let sticker = db.sticker(&hash).unwrap().unwrap();
+        assert_eq!(sticker.seen_in.unwrap().id, "b");
+        assert_eq!(sticker.unavailable_ts, 0);
     }
 }

@@ -21,7 +21,7 @@ use crate::model::{
     Body, Chat, ChatKind, LinkPreview, Message, Reaction, ReceiptCounts, SeenGif, Shared, Status,
     bare_jid, is_masked_number,
 };
-pub use stickers::Section;
+pub use stickers::{Section, Sighting};
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -109,6 +109,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     // The stickers table came later: a store from before gets the stickers its messages hold.
     let new_stickers = !has("stickers", "hash")?;
     conn.execute_batch(stickers::SCHEMA)?;
+    stickers::upgrade(conn)?;
     if new_stickers {
         stickers::backfill(conn)?;
     }
@@ -388,6 +389,19 @@ impl Db {
             .into_iter()
             .rev()
             .find(|m| m.id == id))
+    }
+
+    /// Who sent a stored message, and whether we did: what asking the phone for its media again
+    /// needs.
+    pub fn envelope(&self, chat: &str, id: &str) -> Result<Option<(String, bool)>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT sender, from_me FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, id],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?)
     }
 
     /// The decrypted protocol message, for media downloads.
@@ -1185,7 +1199,7 @@ impl Batch<'_> {
         }
         if inserted {
             if let Some(raw) = m.raw {
-                self.note_sticker(raw, m.ts)?;
+                self.note_sticker(raw, m.chat, m.id, m.ts)?;
             }
             let link: Option<LinkPreview> = m.raw.and_then(link_of);
             let text = body.as_ref().map_or_else(String::new, |body| {
@@ -1427,6 +1441,15 @@ impl Batch<'_> {
         let a = self.alias(&a)?.unwrap_or(a);
         let b = self.alias(&b)?.unwrap_or(b);
         Ok(a == b)
+    }
+
+    /// Replaces a stored message's protocol bytes with the same message changed (its media's
+    /// download reference renewed). What it is found and listed by stays as it is.
+    pub fn set_raw(&self, chat: &str, id: &str, raw: &wa::Message) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE messages SET raw = ?3 WHERE chat = ?1 AND id = ?2 AND raw IS NOT NULL",
+            params![chat, id, raw.encode_to_vec()],
+        )? > 0)
     }
 
     pub fn set_edit(&self, chat: &str, target: &str, edit: &wa::Message) -> Result<bool> {

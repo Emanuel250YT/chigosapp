@@ -27,7 +27,9 @@ use crate::paths;
 use crate::share::{Card, Place};
 
 mod reupload;
+mod status;
 mod stickers;
+pub use status::{StatusCommand, StatusEvent};
 pub use stickers::delete_files as delete_sticker_files;
 
 #[derive(Debug)]
@@ -118,6 +120,8 @@ pub enum Command {
     },
     /// Changes our own profile.
     EditProfile(ProfileEdit),
+    /// Statuses: a download, or one seen.
+    Status(StatusCommand),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -134,6 +138,7 @@ impl Command {
                 | Command::Profile(_)
                 | Command::MyProfile
                 | Command::FetchSticker(_)
+                | Command::Status(_)
         )
     }
 }
@@ -247,6 +252,7 @@ pub enum Event {
     },
     /// GIFs found among older stored messages: the GIF panel's list changed.
     GifsFound,
+    Status(StatusEvent),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,6 +349,7 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
         let (db, out) = (db.clone(), out.clone());
         move || index_gifs(&db, &out)
     });
+    tokio::spawn(status::keep_tidy(db.clone(), out.clone()));
     loop {
         match connect_once(&db, &out, &mut commands).await {
             Ok(Ended::LoggedOut) => {
@@ -478,6 +485,7 @@ async fn connect_once(
         calls,
         reuploads: tokio::sync::Semaphore::new(reupload::AT_ONCE),
         tally: Default::default(),
+        receipts: Default::default(),
     });
     let (logged_out_tx, mut logged_out) = tokio::sync::watch::channel(false);
     let (live_tx, live_rx) = unbounded_channel();
@@ -590,6 +598,8 @@ struct Ingest {
     reuploads: tokio::sync::Semaphore,
     /// Media recovery outcomes waiting for their summary line in the debug log.
     tally: reupload::SharedTally,
+    /// Whether the account's read receipts are off, as last asked (status view receipts).
+    receipts: status::ReceiptsGate,
 }
 
 fn me(client: &Client) -> String {
@@ -903,7 +913,11 @@ impl Ingest {
         info: &MessageInfo,
     ) -> Result<()> {
         let source = &info.source;
-        if source.chat.to_non_ad_string() == "status@broadcast" || info.is_status_stanza {
+        if source.chat.to_non_ad_string() == crate::status::CHAT {
+            return self.live_status(client, message, info).await;
+        }
+        // Statuses posted to groups are not shown.
+        if info.is_status_stanza {
             return Ok(());
         }
         // Learn LID -> number pairs the envelope reveals.
@@ -1018,6 +1032,9 @@ impl Ingest {
     }
 
     async fn receipt(&self, client: &Client, receipt: &whatsapp_rust::types::events::Receipt) {
+        if receipt.source.chat.to_non_ad_string() == crate::status::CHAT {
+            return self.status_receipt(receipt);
+        }
         let chat = self.chat_key(client, &receipt.source.chat).await;
         let status = match receipt.r#type {
             ReceiptType::Delivered => Status::Delivered,
@@ -1336,6 +1353,7 @@ impl Ingest {
             }
             Command::FetchSticker(hash) => self.fetch_sticker(client, &hash).await,
             Command::DeleteSticker(hash) => self.delete_sticker(client, &hash).await,
+            Command::Status(command) => self.status_command(client, command).await,
             Command::StickerSound { chat, id } => {
                 let result = self
                     .sticker_sound(client, &chat, &id)
@@ -2228,6 +2246,8 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
                 b.set_push_name(&bare_jid(id), name)?;
             }
         }
+        // Statuses go to a table of their own, never into the chats.
+        status::store_history(b, history, me, paths::now_secs())?;
         let mut count = 0;
         for conversation in &history.conversations {
             let mut chat = bare_jid(&conversation.id);

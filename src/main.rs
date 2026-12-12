@@ -23,6 +23,7 @@ mod profile;
 mod search;
 mod session;
 mod share;
+mod status;
 mod stickers;
 mod theme;
 mod thumbs;

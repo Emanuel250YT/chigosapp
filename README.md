@@ -70,6 +70,15 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   ("cancion" finds "Canción"); a result shows its message in the chat. Esc closes it.
 - Links come with the preview the sender's phone attached: picture, title and site.
 - Your profile (click your picture above the chats): change your photo, name and About.
+- Status: the ring button above the chats (a green dot while updates wait) opens your contacts'
+  status updates and the ones you posted from your phone, as "My status", "Recent updates" and
+  "Viewed updates". Click one to watch it full window: photos for 5 seconds, videos to their end,
+  texts on their colour; click the right or left half (or press the arrows) for the next or
+  previous one, Space pauses, Esc closes. After someone's last update the next person's unseen
+  ones follow. Only the update shown and the next one are downloaded. Updates are kept apart from
+  the chats, disappear 24 hours after they were posted (their downloads too) and when their poster
+  deletes them. Watching one sends the poster a view receipt, unless read receipts are off in your
+  privacy settings.
 - Communities: their groups sit inside one folder row in the chat list.
 - Runs in the background: closing the window leaves Chigosapp in the notification area, still
   connected, with a dot on its icon while chats wait unread. Click the icon to bring the window
@@ -100,7 +109,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|shared-docs\|shared-links\|search\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file\|formatting\|stickers\|sticker-maker\|emoji\|gifs` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `shared-docs`: a group's documents; `shared-links`: links searched for "costa"; `search`: the chat searched for "cancion", the newest result shown; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card; `stickers`: the stickers tab with drawn favorites, recent stickers (one with a sound) and made ones, and a sound sticker in the chat; `sticker-maker`: the sticker maker with a drawn picture, a caption and a sound; `formatting`: a list, a quote and code in a message, and a formatted draft; `emoji`: the emoji panel searching "heart"; `gifs`: the GIF panel with made-up GIFs playing, converted from .gif at run time). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|shared-docs\|shared-links\|search\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file\|formatting\|stickers\|sticker-maker\|emoji\|gifs\|status\|status-viewer` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `shared-docs`: a group's documents; `shared-links`: links searched for "costa"; `search`: the chat searched for "cancion", the newest result shown; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card; `stickers`: the stickers tab with drawn favorites, recent stickers (one with a sound) and made ones, and a sound sticker in the chat; `sticker-maker`: the sticker maker with a drawn picture, a caption and a sound; `formatting`: a list, a quote and code in a message, and a formatted draft; `emoji`: the emoji panel searching "heart"; `gifs`: the GIF panel with made-up GIFs playing, converted from .gif at run time; `status`: the Status pane with made-up updates, some seen; `status-viewer`: the status viewer on a drawn photo with a caption, the second of three). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
@@ -128,6 +137,8 @@ dropped and shown and sound frames played when a player closes.
 | `src/profile.rs`, `src/ui/profile.rs` | The contact and group info panel: what WhatsApp answers, and the chat's media, docs and links from the store, page by page and searchable. |
 | `src/ui/me.rs`, `src/ui/photo.rs` | Your profile's settings, and profile photos full size. |
 | `src/badge.rs` | The unread count on the taskbar button (a Windows overlay icon). |
+| `src/status.rs`, `src/ui/status.rs` | Status updates: what one shows, the pane's sections and order, the viewer's place and timing, their downloads; the header button, the Status pane and the full-window viewer. |
+| `src/db/status.rs`, `src/session/status.rs` | The statuses store (apart from the chats; expiry after 24 hours, deletions, LID posters filed under their number) and statuses on the wire: live and history sync, downloads and their recovery, view receipts. |
 | `src/instance.rs`, `src/tray.rs` | One copy at a time (a named mutex, and events for "show" and "quit"), and the notification-area icon. |
 | `src/clipboard.rs` | Clipboard keys; Ctrl+V reads files, pictures and text from the latest copy. |
 | `src/markup.rs` | WhatsApp text formatting and links. |

@@ -25,6 +25,7 @@ mod photo;
 mod player;
 mod profile;
 mod search;
+mod status;
 pub mod stickers;
 
 /// The widest and tallest texture (see Chigocord): keeps egui's font atlas from growing huge.
@@ -40,6 +41,7 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        status::take_keys(self, raw_input);
         crate::clipboard::translate(self, ctx, raw_input);
         raw_input.max_texture_side = Some(
             raw_input
@@ -58,6 +60,7 @@ impl eframe::App for App {
         confirm_logout(self, &ui.ctx().clone());
         call::show(self, &ui.ctx().clone());
         photo::show(self, &ui.ctx().clone());
+        status::viewer(self, &ui.ctx().clone());
         notice(self, ui);
         // GIFs, stickers and the viewer's video that were not drawn this frame stop here, and so
         // does a document no longer shown.
@@ -544,6 +547,8 @@ fn main_view(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             if app.my_profile.is_some() {
                 me::view(app, ui);
+            } else if app.statuses.pane {
+                status::pane(app, ui);
             } else {
                 chat_list(app, ui);
             }
@@ -601,10 +606,10 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
         &status,
         FontId::proportional(12.0),
         color,
-        full.width() - 120.0,
+        full.width() - 160.0,
     );
     // Our picture and name open the profile settings.
-    let mine = Rect::from_min_max(header.min, pos2(header.right() - 56.0, header.max.y));
+    let mine = Rect::from_min_max(header.min, pos2(header.right() - 96.0, header.max.y));
     if ui
         .interact(mine, egui::Id::unique("my-profile-open"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -621,6 +626,7 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
     if icon_button(&mut menu_ui, glyph::SIGN_OUT, "Log out", 34.0).clicked() {
         app.confirm_logout = true;
     }
+    status::header_button(app, ui, pos2(header.right() - 68.0, header.center().y));
 
     // Search.
     ui.add_space(8.0);

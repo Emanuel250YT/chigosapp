@@ -181,6 +181,8 @@ pub struct App {
     pub expressions: crate::ui::expressions::Expressions,
     /// Downloads nobody clicked (the GIF panel's tiles): a failure shows no notice.
     pub quiet_downloads: HashSet<(ChatId, String)>,
+    /// Contacts' status updates: the Status pane and its viewer.
+    pub statuses: crate::status::StatusState,
 }
 
 /// The interface can shrink to half and grow to double.
@@ -367,6 +369,7 @@ impl App {
             stickers: Default::default(),
             expressions: Default::default(),
             quiet_downloads: HashSet::new(),
+            statuses: Default::default(),
         };
         app.reload();
         app.me = app.db.my_jid();
@@ -412,6 +415,7 @@ impl App {
         if let Ok(communities) = self.db.communities() {
             self.communities = communities;
         }
+        self.reload_statuses();
         if self
             .community_pictures_at
             .is_none_or(|at| at.elapsed() > Duration::from_secs(60))
@@ -546,6 +550,7 @@ impl App {
                 self.my_profile = None;
                 self.photo = None;
                 self.communities.clear();
+                self.statuses = Default::default();
                 self.names = Names::default();
                 self.qr = None;
                 self.pair_code = None;
@@ -661,6 +666,7 @@ impl App {
                 }
             }
             Event::GifsFound => self.expressions.gifs_changed(),
+            Event::Status(event) => self.status_event(event),
         }
     }
 

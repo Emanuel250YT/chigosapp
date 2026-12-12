@@ -16,11 +16,13 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::convert::{Parsed, body_of, link_of, parse};
 
+mod status;
 mod stickers;
 use crate::model::{
     Body, Chat, ChatKind, LinkPreview, Message, Reaction, ReceiptCounts, SeenGif, Shared, Status,
     bare_jid, is_masked_number,
 };
+pub use status::NewStatus;
 pub use stickers::{Section, Sighting};
 
 const SCHEMA: &str = "
@@ -110,6 +112,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     let new_stickers = !has("stickers", "hash")?;
     conn.execute_batch(stickers::SCHEMA)?;
     stickers::upgrade(conn)?;
+    conn.execute_batch(status::SCHEMA)?;
     if new_stickers {
         stickers::backfill(conn)?;
     }
@@ -953,7 +956,7 @@ impl Db {
     /// Forgets everything: used when the phone unlinks this device.
     pub fn wipe(&self) -> Result<()> {
         self.lock().execute_batch(
-            "DELETE FROM search; DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities; DELETE FROM stickers; DELETE FROM gifs; DELETE FROM gif_scan;",
+            "DELETE FROM search; DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities; DELETE FROM stickers; DELETE FROM gifs; DELETE FROM gif_scan; DELETE FROM statuses;",
         )?;
         Ok(())
     }
@@ -1593,6 +1596,8 @@ impl Batch<'_> {
             "INSERT INTO aliases (lid, pn) VALUES (?1, ?2) ON CONFLICT(lid) DO UPDATE SET pn = excluded.pn",
             params![lid, pn],
         )?;
+        // Statuses are filed under the person like chats, whether or not a chat moves.
+        self.move_status_sender(lid, pn)?;
         let moved: bool = self
             .conn
             .query_row("SELECT 1 FROM chats WHERE id = ?1", [lid], |_| Ok(true))

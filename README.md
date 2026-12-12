@@ -28,6 +28,10 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   fetches those of the last 30 days that are not on disk yet, newest first. Two downloads run at a
   time; these never ask your phone for expired media, and the pass pauses and gives up quietly when
   downloads keep failing. Nothing deletes them.
+- Downloads are named by a hash of their chat and message id, so a message in one chat can never
+  stand in for another's file; files older versions named by the id alone are used only when their
+  SHA-256 is the message's. Photos and stickers from others decode under fixed limits (16384 px a
+  side, 256 MiB): a bigger one fails that one download and is counted in the log.
 - View-once messages: WhatsApp gives their media to the phone only, so a received one shows as
   "View once message" (or photo, video, voice message when known) with "Open it on your phone", in
   the chat, the chat list and unread counts. Their media is never shown, downloaded, kept, searched or

@@ -1348,7 +1348,8 @@ impl App {
                 // shows at once.
                 if !self.demo
                     && matches!(message.body, Body::Image { .. } | Body::Sticker { .. })
-                    && let Some(path) = crate::session::downloaded_file(&message.id, &message.body)
+                    && let Some(path) =
+                        crate::session::downloaded_file(&message.chat, &message.id, &message.body)
                 {
                     self.media.insert(key, Media::Ready(path));
                     return;

@@ -837,7 +837,7 @@ fn gif_tab(app: &mut App, ui: &mut Ui, chat_id: &str) {
 fn gif_tile(app: &mut App, ui: &Ui, gif: &SeenGif, rect: Rect, response: &egui::Response) {
     let key = (gif.chat.clone(), gif.id.clone());
     if !app.media.contains_key(&key) && !app.demo {
-        let kept = crate::session::video_path(&gif.id);
+        let kept = crate::session::video_path(&gif.chat, &gif.id);
         if kept.exists() {
             app.media.insert(key.clone(), Media::Ready(kept));
         } else {

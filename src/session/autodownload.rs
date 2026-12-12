@@ -93,9 +93,9 @@ pub struct Picked {
     pub on_disk: usize,
 }
 
-/// The photos and stickers among `rows` (chat, id, time, stored message) sent at `since` or
-/// later and not on disk yet, newest first.
-pub fn pick(rows: Vec<RawRow>, since: i64, on_disk: impl Fn(&str, Kind) -> bool) -> Picked {
+/// The photos and stickers among `rows` sent at `since` or later and not on disk yet (`on_disk`
+/// is asked with their chat, id and kind), newest first.
+pub fn pick(rows: Vec<RawRow>, since: i64, on_disk: impl Fn(&str, &str, Kind) -> bool) -> Picked {
     let mut picked = Picked::default();
     for RawRow { chat, id, ts, raw } in rows {
         if ts < since {
@@ -108,7 +108,7 @@ pub fn pick(rows: Vec<RawRow>, since: i64, on_disk: impl Fn(&str, Kind) -> bool)
         else {
             continue;
         };
-        if on_disk(&id, kind) {
+        if on_disk(&chat, &id, kind) {
             picked.on_disk += 1;
         } else {
             picked.queue.push(Candidate { chat, id, ts, kind });
@@ -131,6 +131,8 @@ pub enum Outcome {
     OnDisk,
     /// The CDN no longer has it; the phone is not asked.
     Expired,
+    /// Over the size limits for pictures from others: not decoded, not kept.
+    TooBig,
     Failed,
     /// No longer something to keep (deleted, or not a photo or sticker any more).
     Skipped,
@@ -241,7 +243,7 @@ pub(super) async fn work(ingest: Arc<Ingest>, client: Arc<Client>, jobs: Jobs) {
 impl Ingest {
     /// Downloads one queued photo or sticker, never asking the phone (see [`RECOVERY`]).
     async fn keep(&self, client: &Client, job: &Job) -> Outcome {
-        if crate::session::stored_picture(&job.id, job.kind == Kind::Sticker).is_some() {
+        if crate::session::stored_picture(&job.chat, &job.id, job.kind == Kind::Sticker).is_some() {
             return Outcome::OnDisk;
         }
         match self.db.raw(&job.chat, &job.id) {
@@ -255,6 +257,7 @@ impl Ingest {
         {
             Ok(_) => Outcome::Downloaded,
             Err(error) if error.is::<Expired>() => Outcome::Expired,
+            Err(error) if error.is::<crate::playback::picture::TooBig>() => Outcome::TooBig,
             Err(_) => Outcome::Failed,
         }
     }
@@ -267,6 +270,7 @@ struct Tally {
     downloaded: usize,
     on_disk: usize,
     expired: usize,
+    too_big: usize,
     failed: usize,
     skipped: usize,
     failed_in_a_row: usize,
@@ -291,6 +295,7 @@ impl Tally {
             Outcome::Downloaded => self.downloaded += 1,
             Outcome::OnDisk => self.on_disk += 1,
             Outcome::Expired => self.expired += 1,
+            Outcome::TooBig => self.too_big += 1,
             Outcome::Failed => self.failed += 1,
             Outcome::Skipped => self.skipped += 1,
         }
@@ -313,12 +318,13 @@ impl Tally {
     fn line(&self) -> String {
         format!(
             "media: background pass over the last month's photos and stickers: {} to fetch, \
-             {} downloaded, {} on disk, {} expired (not asked from the phone), {} failed, \
-             {} skipped, {} pauses{}",
+             {} downloaded, {} on disk, {} expired (not asked from the phone), {} too big, \
+             {} failed, {} skipped, {} pauses{}",
             self.looked,
             self.downloaded,
             self.on_disk,
             self.expired,
+            self.too_big,
             self.failed,
             self.skipped,
             self.pauses,
@@ -374,8 +380,8 @@ async fn feed(
         let chunk = chunk.to_vec();
         let picked = tokio::task::spawn_blocking(move || {
             db.rows_raw(&chunk).map(|rows| {
-                pick(rows, since, |id, kind| {
-                    crate::session::stored_picture(id, kind == Kind::Sticker).is_some()
+                pick(rows, since, |chat, id, kind| {
+                    crate::session::stored_picture(chat, id, kind == Kind::Sticker).is_some()
                 })
             })
         })
@@ -544,7 +550,7 @@ mod tests {
                 raw: vec![0xFF, 0xFF, 0xFF],
             },
         ];
-        let picked = pick(rows, since, |id, _| id == "ONDISK");
+        let picked = pick(rows, since, |_, id, _| id == "ONDISK");
         let ids: Vec<(&str, Kind)> = picked
             .queue
             .iter()
@@ -585,8 +591,9 @@ mod tests {
         for _ in 0..FAILURES_BEFORE_PAUSE - 1 {
             assert_eq!(tally.count(Outcome::Failed), Next::Go);
         }
-        // Anything else breaks the run: expired files are an answer, not trouble.
+        // Anything else breaks the run: expired or oversized files are an answer, not trouble.
         assert_eq!(tally.count(Outcome::Expired), Next::Go);
+        assert_eq!(tally.count(Outcome::TooBig), Next::Go);
         let mut next = Vec::new();
         for _ in 0..(PAUSES + 1) * FAILURES_BEFORE_PAUSE {
             next.push(tally.count(Outcome::Failed));
@@ -602,6 +609,7 @@ mod tests {
             FAILURES_BEFORE_PAUSE - 1 + (PAUSES + 1) * FAILURES_BEFORE_PAUSE
         )));
         assert!(line.contains("1 expired"));
+        assert!(line.contains("1 too big"));
         assert!(!line.contains('@'));
     }
 

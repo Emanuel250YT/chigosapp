@@ -95,7 +95,9 @@ impl Thumbs {
         }
         self.files
             .entry((message.chat.clone(), message.id.clone()))
-            .or_insert_with(|| crate::session::downloaded_file(&message.id, &message.body))
+            .or_insert_with(|| {
+                crate::session::downloaded_file(&message.chat, &message.id, &message.body)
+            })
             .clone()
     }
 

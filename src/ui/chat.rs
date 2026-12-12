@@ -1605,7 +1605,10 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
 
 /// Puts a downloaded picture on the clipboard, replacing whatever was copied before.
 fn copy_image(ctx: &egui::Context, path: &std::path::Path) {
-    match image::open(path) {
+    let picture = std::fs::read(path)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| crate::playback::picture::decode(&bytes));
+    match picture {
         Ok(picture) => {
             let rgba = picture.to_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];

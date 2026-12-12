@@ -113,11 +113,113 @@ pub fn bgrx_image<'a>(layout: &Layout, row: impl Fn(usize) -> &'a [u8]) -> Color
     ColorImage::new([out_w, out_h], pixels)
 }
 
+/// Pictures from other people (photos, stickers, what the sticker maker opens) decode at most
+/// this wide and tall…
+pub const MAX_SIDE: u32 = 16_384;
+/// …and with at most this much memory: a header can claim any size, and these decode by
+/// themselves as they arrive.
+pub const MAX_ALLOC: u64 = 256 << 20;
+
+/// The limits pictures from other people decode under (see [`MAX_SIDE`], [`MAX_ALLOC`]).
+pub fn limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ALLOC);
+    limits
+}
+
+/// A picture from someone else, decoded under [`limits`]: one over them fails with
+/// [`TooBig`] instead of taking the memory it claims.
+pub fn decode(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| anyhow::anyhow!("read picture: {e}"))?;
+    reader.limits(limits());
+    reader.decode().map_err(|error| match error {
+        image::ImageError::Limits(_) => anyhow::Error::new(TooBig),
+        other => anyhow::Error::new(other).context("decode picture"),
+    })
+}
+
+/// A picture larger than [`limits`] allow: it is not decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooBig;
+
+impl std::fmt::Display for TooBig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the picture is too big to show")
+    }
+}
+
+impl std::error::Error for TooBig {}
+
 #[cfg(test)]
 mod tests {
     use egui::{Color32, Vec2, vec2};
 
     use crate::playback::picture::*;
+
+    /// A tiny PNG claiming `width`×`height` RGBA pixels: its header, an empty compressed
+    /// stream (decoders read up to the first data chunk before they look at the size) and its
+    /// end.
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        fn crc(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for byte in bytes {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let sum = crc(&out[start..]);
+            out.extend_from_slice(&sum.to_be_bytes());
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = Vec::new();
+        header.extend_from_slice(&width.to_be_bytes());
+        header.extend_from_slice(&height.to_be_bytes());
+        // 8 bits per channel, RGBA, deflate, standard filters, no interlacing.
+        header.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &header);
+        chunk(
+            &mut png,
+            b"IDAT",
+            &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        );
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn huge_pictures_are_refused_before_they_take_memory() {
+        let error = decode(&png_header(100_000, 100_000)).expect_err("refused");
+        assert!(error.is::<TooBig>(), "{error:#}");
+        // Within the sides but over the memory: 16384² RGBA would take 1 GiB.
+        let error = decode(&png_header(MAX_SIDE, MAX_SIDE)).expect_err("refused");
+        assert!(error.is::<TooBig>(), "{error:#}");
+        // An ordinary picture still decodes.
+        let mut small = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(3, 2, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut small, image::ImageFormat::Png)
+            .unwrap();
+        let picture = decode(small.get_ref()).unwrap();
+        assert_eq!((picture.width(), picture.height()), (3, 2));
+        // Not a picture at all is an ordinary failure, not "too big".
+        let error = decode(b"not a picture").expect_err("not a picture");
+        assert!(!error.is::<TooBig>());
+    }
 
     #[test]
     fn pictures_shrink_to_fit_but_never_grow() {

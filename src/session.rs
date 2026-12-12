@@ -8,7 +8,6 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context as _, Result};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use whatsapp_rust::download::DownloadLimits;
 use whatsapp_rust::media::{self, DocumentOptions, ImageOptions, VideoOptions};
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
@@ -27,6 +26,7 @@ use crate::model::{ChatId, ChatKind, Member, Message, MyProfile, ProfileInfo, St
 use crate::paths;
 use crate::share::{Card, Place};
 
+mod reupload;
 mod stickers;
 pub use stickers::delete_files as delete_sticker_files;
 
@@ -476,6 +476,8 @@ async fn connect_once(
         db: db.clone(),
         out: out.clone(),
         calls,
+        reuploads: tokio::sync::Semaphore::new(reupload::AT_ONCE),
+        tally: Default::default(),
     });
     let (logged_out_tx, mut logged_out) = tokio::sync::watch::channel(false);
     let (live_tx, live_rx) = unbounded_channel();
@@ -584,6 +586,10 @@ struct Ingest {
     db: Arc<Db>,
     out: Out,
     calls: Arc<crate::call::Calls>,
+    /// Turns for asking the phone to upload expired media again (see [`reupload::AT_ONCE`]).
+    reuploads: tokio::sync::Semaphore,
+    /// Media recovery outcomes waiting for their summary line in the debug log.
+    tally: reupload::SharedTally,
 }
 
 fn me(client: &Client) -> String {
@@ -1684,20 +1690,8 @@ impl Ingest {
         if path.exists() && preview_ready {
             return Ok(path);
         }
-        let limits = DownloadLimits::default();
-        let bytes = if let Some(image) = base.image_message.as_option() {
-            client.download(image, limits).await?
-        } else if let Some(video) = base.video_message.as_option() {
-            client.download(video, limits).await?
-        } else if let Some(audio) = base.audio_message.as_option() {
-            client.download(audio, limits).await?
-        } else if let Some(sticker) = base.sticker_message.as_option() {
-            client.download(sticker, limits).await?
-        } else if let Some(doc) = base.document_message.as_option() {
-            client.download(doc, limits).await?
-        } else {
-            anyhow::bail!("nothing to download");
-        };
+        // An expired reference is renewed by the phone once (see `reupload`).
+        let bytes = self.download_stored(client, chat, id, &raw).await?;
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder)?;
         }

@@ -36,6 +36,9 @@ const RECENT_LIMIT: usize = 60;
 const KEPT_LIMIT: usize = 2_000;
 /// The previews the tab draws (written next to each sticker file).
 const PREVIEW_SIDE: u32 = 160;
+/// Stickers the tab downloads at once. Each expired one asks the phone for a new upload, so a
+/// tab full of them is worked through a few at a time, only for the tiles on screen.
+const FETCHES_AT_ONCE: usize = 4;
 /// Pictures the maker opens.
 const PICTURES: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 /// Sounds the maker takes.
@@ -48,8 +51,11 @@ const PACK_NAME: &str = "Chigosapp";
 #[derive(Default)]
 pub struct StickerPanel {
     lists: Option<Rc<Lists>>,
-    /// Stickers whose download was asked for this run, and the ones that failed.
+    /// Stickers whose download was asked for this run, the ones still on their way, and the ones
+    /// that failed (left out of the tab for the rest of the run; the store keeps the ones that
+    /// failed for good out for a few days).
     requested: HashSet<String>,
+    fetching: HashSet<String>,
     failed: HashSet<String>,
     /// Sounds of sound stickers in chats.
     sounds: HashMap<(ChatId, String), SoundFile>,
@@ -77,7 +83,7 @@ impl Lists {
                 .unwrap_or_default()
                 .into_iter()
                 // Nothing to draw or send: not here, and no way to download it.
-                .filter(|s| s.local_file().is_some() || s.media.is_some())
+                .filter(|s| s.local_file().is_some() || s.media.is_some() || s.seen_in.is_some())
                 .collect()
         };
         Self {
@@ -102,11 +108,22 @@ impl StickerPanel {
 
     /// A [`Command::FetchSticker`] ended.
     pub fn file_arrived(&mut self, hash: String, ok: bool) {
+        self.fetching.remove(&hash);
         if ok {
             self.lists = None;
         } else {
             self.failed.insert(hash);
         }
+    }
+
+    /// Whether a sticker's download may be asked for now: once per run, and only while fewer than
+    /// [`FETCHES_AT_ONCE`] are on their way. Notes it as asked for when it may.
+    fn may_fetch(&mut self, hash: &str) -> bool {
+        if self.fetching.len() >= FETCHES_AT_ONCE || !self.requested.insert(hash.to_owned()) {
+            return false;
+        }
+        self.fetching.insert(hash.to_owned());
+        true
     }
 
     /// The maker is open: a pasted picture goes to it.
@@ -179,11 +196,16 @@ pub fn tab(app: &mut App, ui: &mut Ui, chat_id: &str) {
                         .font(theme::bold(12.5))
                         .color(theme::MUTED),
                 );
-                if list.is_empty() {
+                // Ones that could not be downloaded leave no empty tile behind.
+                let shown: Vec<&Sticker> = list
+                    .iter()
+                    .filter(|s| !app.stickers.failed.contains(&s.hash))
+                    .collect();
+                if shown.is_empty() {
                     ui.label(RichText::new(empty).size(12.5).color(theme::FAINT));
                     continue;
                 }
-                for row in list.chunks(per_row) {
+                for row in shown.chunks(per_row) {
                     ui.horizontal(|ui| {
                         for sticker in row {
                             cell(app, ui, sticker, chat_id, section);
@@ -241,22 +263,18 @@ fn cell(app: &mut App, ui: &mut Ui, sticker: &Sticker, chat_id: &str, section: S
     match sticker.local_file() {
         Some(file) => paint_sticker(app, ui, sticker, file, inner, hovered),
         None => {
-            // Not on this computer yet: download it, once per run.
-            if !app.demo && app.stickers.requested.insert(sticker.hash.clone()) {
+            // Not on this computer yet: download it, once per run and a few at a time (a tile
+            // waiting for its turn asks once one of those ends).
+            if !app.demo && app.stickers.may_fetch(&sticker.hash) {
                 app.send(Command::FetchSticker(sticker.hash.clone()));
             }
             ui.painter()
                 .rect_filled(inner.shrink(6.0), 10.0, theme::SELECTED);
-            let failed = app.stickers.failed.contains(&sticker.hash);
             ui.painter().text(
                 inner.center(),
                 Align2::CENTER_CENTER,
-                if failed { glyph::ERROR } else { "…" },
-                if failed {
-                    theme::icon(14.0)
-                } else {
-                    theme::bold(16.0)
-                },
+                "…",
+                theme::bold(16.0),
                 theme::FAINT,
             );
         }
@@ -511,7 +529,14 @@ pub fn menu_entry(app: &mut App, ui: &mut Ui, m: &Message) {
         // The store files every sticker it stores a message of; one from before it did may
         // be missing.
         if stored.is_none() {
-            let _ = app.db.write(|b| b.add_sticker(found.clone()));
+            let mut found = found.clone();
+            found.seen_in = Some(stickers::Seen {
+                chat: m.chat.clone(),
+                id: m.id.clone(),
+                ts: m.ts,
+                from_me: m.from_me,
+            });
+            let _ = app.db.write(|b| b.add_sticker(found));
         }
         set_favorite(app, &found.hash, !favorite);
         ui.close();
@@ -1249,6 +1274,27 @@ pub fn demo(app: &mut App, scene: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tab_downloads_a_few_stickers_at_a_time_and_drops_failed_ones() {
+        let mut panel = StickerPanel::default();
+        let hashes: Vec<String> = (0..FETCHES_AT_ONCE + 2).map(|n| n.to_string()).collect();
+        for hash in &hashes[..FETCHES_AT_ONCE] {
+            assert!(panel.may_fetch(hash));
+        }
+        // The rest wait for a turn.
+        assert!(!panel.may_fetch(&hashes[FETCHES_AT_ONCE]));
+        panel.file_arrived(hashes[0].clone(), true);
+        panel.file_arrived(hashes[1].clone(), false);
+        assert!(panel.failed.contains(&hashes[1]));
+        assert!(!panel.failed.contains(&hashes[0]));
+        assert!(panel.may_fetch(&hashes[FETCHES_AT_ONCE]));
+        assert!(panel.may_fetch(&hashes[FETCHES_AT_ONCE + 1]));
+        // Each is asked for once per run, failed or not.
+        assert!(!panel.may_fetch(&hashes[1]));
+        panel.file_arrived(hashes[2].clone(), true);
+        assert!(!panel.may_fetch(&hashes[1]));
+    }
 
     #[test]
     fn the_maker_saves_a_sound_sticker_to_created() {

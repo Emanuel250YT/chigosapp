@@ -23,6 +23,9 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
 - Replies (quotes), reactions, edits and deletions, in both directions.
 - Photos (downloaded automatically, viewer with "Save as"), videos, voice notes, audio, documents,
   stickers, locations, contacts and polls.
+- Old media whose download link expired is asked from your phone again, as WhatsApp's own clients
+  do; the new link is kept with the message. Stickers your phone no longer has leave the stickers
+  tab for three days, then are tried again.
 - Documents open inside the app: PDFs page by page with Windows' own renderer (zoom with Ctrl +
   wheel, the bar's buttons or Ctrl + plus/minus, fit width, a page counter), text and source files
   as selectable text, and a card with "Open in another app", "Show in folder" and "Save as…" for
@@ -133,7 +136,8 @@ dropped and shown and sound frames played when a player closes.
 | `src/playback/transcode.rs` | GIF files into the silent H.264 MP4s WhatsApp sends as GIFs (Media Foundation's Sink Writer). |
 | `src/share.rs` | Contact cards (vCards) and locations to send, and reading map links and coordinates. |
 | `src/stickers.rs`, `src/stickers/` | Stickers to send: file hashes, the sticker and sound-sticker messages, favorites' app-state values; the maker's 512×512 framing, meme captions, lossy WebP fitted to 100 KB (500 KB animated) with the sticker-pack EXIF, and Ogg Opus sounds. |
-| `src/db/stickers.rs`, `src/session/stickers.rs` | The stickers store (favorites, recent, made here) and stickers on the wire: sending, favorites to and from the phone, downloads. |
+| `src/db/stickers.rs`, `src/session/stickers.rs` | The stickers store (favorites, recent, made here, the last few messages each was seen in, which are unavailable) and stickers on the wire: sending, favorites to and from the phone, downloads and their recovery through those messages. |
+| `src/session/reupload.rs` | Expired media: asking the phone to upload it again, storing the new path, downloading once more, and summing up the outcomes in the log. |
 | `src/ui/stickers.rs` | The stickers tab, the sticker maker and sound stickers in chats. |
 | `src/locate.rs` | Where this computer is, from Windows location services. |
 | `src/docview.rs`, `src/docview/`, `src/ui/docview.rs` | The document viewer: what kind a file is, PDF pages rendered by `Windows.Data.Pdf` on their own thread in tiles, text decoding, and the viewer over the chat. |

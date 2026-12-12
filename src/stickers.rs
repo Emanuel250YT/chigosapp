@@ -148,12 +148,44 @@ impl Sound {
     }
 }
 
+/// How long a sticker that could not be downloaded or recovered stays out of the stickers tab
+/// before it is tried again.
+pub const UNAVAILABLE_FOR: i64 = 3 * 24 * 3600;
+
+/// A stored message carrying a sticker: what asks the phone for it again when its own download
+/// reference expired. The store keeps the few newest per sticker (see
+/// [`crate::db::Batch::add_sticker`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Seen {
+    pub chat: String,
+    pub id: String,
+    /// The message's time (Unix seconds).
+    pub ts: i64,
+    /// We sent it: nobody else can have written its reference.
+    pub from_me: bool,
+}
+
+/// Whether a sticker marked unavailable at `unavailable_ts` (0: never) stays out of the tab at
+/// `now`.
+pub fn hidden(unavailable_ts: i64, now: i64) -> bool {
+    unavailable_ts > 0 && unavailable_ts > retry_cutoff(now)
+}
+
+/// Stickers marked unavailable at or before this time are shown (and tried) again.
+pub fn retry_cutoff(now: i64) -> i64 {
+    now - UNAVAILABLE_FOR
+}
+
 /// One sticker of the store.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sticker {
     /// Base64 SHA-256 of the WebP file.
     pub hash: String,
     pub media: Option<MediaRef>,
+    /// `media` came from our own account: the phone's favorites sync, or our own upload. Anyone
+    /// can send a message claiming a sticker's hash with any reference, so a chat message never
+    /// replaces such a reference; it only adds a sighting.
+    pub media_ours: bool,
     pub width: u32,
     pub height: u32,
     pub animated: bool,
@@ -170,6 +202,12 @@ pub struct Sticker {
     /// The WebP on this computer.
     pub file: Option<PathBuf>,
     pub sound: Option<Sound>,
+    /// The newest stored message carrying this sticker. One coming from a message brings that
+    /// message here; the store adds it to the sticker's sightings.
+    pub seen_in: Option<Seen>,
+    /// Unix seconds its download and recovery last failed for good; 0 when it did not. Such a
+    /// sticker stays out of the tab for [`UNAVAILABLE_FOR`].
+    pub unavailable_ts: i64,
 }
 
 impl Sticker {
@@ -177,6 +215,7 @@ impl Sticker {
         Self {
             hash,
             media: None,
+            media_ours: false,
             width: SIDE,
             height: SIDE,
             animated: false,
@@ -188,6 +227,8 @@ impl Sticker {
             created_ts: 0,
             file: None,
             sound: None,
+            seen_in: None,
+            unavailable_ts: 0,
         }
     }
 
@@ -197,11 +238,28 @@ impl Sticker {
     }
 
     /// The same sticker seen again (in a chat, or synced): keeps what this copy knows and takes
-    /// the newer download reference, since WhatsApp's direct paths expire.
+    /// the newer download reference, since WhatsApp's direct paths expire. A reference from our
+    /// own account (see [`Self::media_ours`]) is never replaced by one from a chat, only by our
+    /// account's newer word; between chat references the freshest wins. A new reference or a
+    /// newer sighting makes an unavailable sticker worth trying again.
     pub fn merge(mut self, newer: Sticker) -> Sticker {
         let fresher = newer.last_used >= self.last_used;
-        if newer.media.is_some() && (self.media.is_none() || fresher) {
+        let (media_before, seen_before) = (self.media.clone(), self.seen_in.clone());
+        let take_media = self.media.is_none() || newer.media_ours || (!self.media_ours && fresher);
+        if newer.media.is_some() && take_media {
             self.media = newer.media;
+            self.media_ours = newer.media_ours;
+        }
+        let newest_seen = match (&self.seen_in, &newer.seen_in) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(mine), Some(seen)) => seen.ts >= mine.ts,
+        };
+        if newest_seen {
+            self.seen_in = newer.seen_in;
+        }
+        if self.media != media_before || self.seen_in != seen_before {
+            self.unavailable_ts = 0;
         }
         if newer.width > 0 && newer.height > 0 && self.origin != Origin::Created {
             self.width = newer.width;
@@ -330,6 +388,8 @@ pub fn of_favorite(hash: &str, action: &wa::sync_action_value::StickerAction) ->
         action.file_length,
         action.mimetype.as_deref(),
     );
+    // Our own account's app state: no chat message wrote it.
+    sticker.media_ours = sticker.media.is_some();
     sticker.width = action.width.unwrap_or(SIDE);
     sticker.height = action.height.unwrap_or(SIDE);
     sticker.lottie = action.is_lottie.unwrap_or(false);
@@ -565,31 +625,132 @@ mod tests {
         assert!(of_message(&wa::Message::default()).is_none());
     }
 
+    fn reference(path: &str) -> Option<MediaRef> {
+        Some(MediaRef {
+            direct_path: path.into(),
+            ..Default::default()
+        })
+    }
+
+    fn seen_at(id: &str, ts: i64) -> Option<Seen> {
+        Some(Seen {
+            chat: "1@s.whatsapp.net".into(),
+            id: id.into(),
+            ts,
+            from_me: false,
+        })
+    }
+
     #[test]
-    fn merging_keeps_the_newest_download_reference() {
-        let mut old = Sticker::new("h".into(), Origin::Created);
+    fn chat_references_follow_the_newest_sighting() {
+        let mut old = Sticker::new("h".into(), Origin::Seen);
         old.file = Some(PathBuf::from("mine.webp"));
         old.last_used = 100;
-        old.media = Some(MediaRef {
-            direct_path: "/old".into(),
-            ..Default::default()
-        });
+        old.media = reference("/old");
         let mut seen = Sticker::new("h".into(), Origin::Seen);
         seen.last_used = 200;
-        seen.media = Some(MediaRef {
-            direct_path: "/new".into(),
-            ..Default::default()
-        });
+        seen.media = reference("/new");
         let merged = old.clone().merge(seen.clone());
-        assert_eq!(merged.origin, Origin::Created);
+        assert_eq!(merged.origin, Origin::Seen);
         assert_eq!(merged.last_used, 200);
-        assert_eq!(merged.media.unwrap().direct_path, "/new");
+        assert_eq!(merged.media, reference("/new"));
+        assert!(!merged.media_ours);
         assert_eq!(merged.file, Some(PathBuf::from("mine.webp")));
         // An older sighting does not replace a newer reference.
         seen.last_used = 50;
         let merged = old.merge(seen);
-        assert_eq!(merged.media.unwrap().direct_path, "/old");
+        assert_eq!(merged.media, reference("/old"));
         assert_eq!(merged.last_used, 100);
+    }
+
+    #[test]
+    fn a_chat_message_never_replaces_our_own_reference() {
+        // A favorite as the phone synced it.
+        let favorite = of_favorite("h", &{
+            let mut action = wa::sync_action_value::StickerAction::default();
+            action.direct_path = Some("/synced".into());
+            action.media_key = Some(vec![1; 32]);
+            action.file_enc_sha256 = Some(vec![2; 32]);
+            action.is_favorite = Some(true);
+            action
+        });
+        assert!(favorite.media_ours);
+
+        // Anyone in a chat can send a newer message claiming its hash with another reference.
+        let mut claim = Sticker::new("h".into(), Origin::Seen);
+        claim.last_used = 900;
+        claim.media = reference("/claimed");
+        claim.seen_in = seen_at("claim", 900);
+        let merged = favorite.clone().merge(claim.clone());
+        assert_eq!(merged.media, favorite.media, "the synced reference stays");
+        assert!(merged.media_ours);
+        // It is only another message to recover through.
+        assert_eq!(merged.seen_in, seen_at("claim", 900));
+        assert_eq!(merged.last_used, 900);
+
+        // Our account's newer word replaces it, and is protected in turn.
+        let mut resynced = favorite.clone();
+        resynced.media.as_mut().unwrap().direct_path = "/resynced".into();
+        let merged = merged.merge(resynced).merge(claim.clone());
+        assert_eq!(merged.media.unwrap().direct_path, "/resynced");
+
+        // A sticker first seen in a chat takes the favorites sync's reference over the chat's.
+        let mut chat = claim.clone();
+        chat.media = reference("/chat");
+        let merged = chat.merge(favorite.clone()).merge(claim.clone());
+        assert_eq!(merged.media, favorite.media);
+        assert!(merged.media_ours);
+
+        // A sticker made here keeps the reference of our own upload.
+        let mut made = Sticker::new("h".into(), Origin::Created);
+        made.media = reference("/uploaded");
+        made.media_ours = true;
+        let merged = made.merge(claim.clone());
+        assert_eq!(merged.media, reference("/uploaded"));
+        assert_eq!(merged.origin, Origin::Created);
+
+        // One with no reference yet takes the chat's, which stays a chat reference.
+        let merged = Sticker::new("h".into(), Origin::Favorite).merge(claim);
+        assert_eq!(merged.media, reference("/claimed"));
+        assert!(!merged.media_ours);
+    }
+
+    #[test]
+    fn the_newest_sighting_wins_and_a_fresh_one_makes_it_worth_trying_again() {
+        let mut stored = Sticker::new("h".into(), Origin::Favorite);
+        stored.last_used = 100;
+        stored.seen_in = seen_at("old", 100);
+        stored.unavailable_ts = 5_000;
+
+        // An older sighting changes nothing, so it stays unavailable.
+        let mut older = Sticker::new("h".into(), Origin::Seen);
+        older.last_used = 50;
+        older.seen_in = seen_at("older", 50);
+        let merged = stored.clone().merge(older);
+        assert_eq!(merged.seen_in, seen_at("old", 100));
+        assert_eq!(merged.unavailable_ts, 5_000);
+
+        // A favorite synced again with the same fields: still unavailable.
+        let same = Sticker::new("h".into(), Origin::Favorite);
+        assert_eq!(stored.clone().merge(same).unavailable_ts, 5_000);
+
+        // A newer sighting is the first message recovered through now, and is tried.
+        let mut newer = Sticker::new("h".into(), Origin::Seen);
+        newer.last_used = 200;
+        newer.seen_in = seen_at("new", 200);
+        let merged = stored.merge(newer);
+        assert_eq!(merged.seen_in, seen_at("new", 200));
+        assert_eq!(merged.unavailable_ts, 0);
+    }
+
+    #[test]
+    fn unavailable_stickers_are_hidden_for_a_few_days() {
+        let now = 1_800_000_000;
+        assert!(!hidden(0, now), "never failed");
+        assert!(hidden(now, now));
+        assert!(hidden(now - UNAVAILABLE_FOR + 1, now));
+        assert!(!hidden(now - UNAVAILABLE_FOR, now), "time to try again");
+        assert_eq!(retry_cutoff(now), now - UNAVAILABLE_FOR);
     }
 
     #[test]

@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.95.0"
+  # Read from the environment in the scripts, never pasted into them.
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  release:
+    name: Build, sign and publish the Windows zip
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup default $env:RUST_TOOLCHAIN
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Calls build libopus with CMake. CMake may not know the generator the `cmake` crate picks
+      # for the newest Visual Studio, so name the one installed on the runner.
+      - name: Pick the CMake generator
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $major = (& $vswhere -latest -products * -property installationVersion).Split('.')[0]
+          $generator = switch ($major) { "17" { "Visual Studio 17 2022" } "18" { "Visual Studio 18 2026" } default { throw "Unknown Visual Studio $major" } }
+          cmake --version
+          "Using $generator"
+          "CMAKE_GENERATOR=$generator" >> $env:GITHUB_ENV
+
+      # The update signature covers the version built in, and clients compare it with the tag.
+      - name: Check the tag matches the version
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ("v$version" -ne $env:TAG) { throw "Tag $env:TAG does not match Cargo.toml version $version." }
+
+      - name: Tests
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        id: package
+        run: |
+          $version = $env:TAG.TrimStart("v")
+          $name = "Chigosapp-$version-windows-x64"
+          $dir = "dist/Chigosapp"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item target/release/chigosapp.exe, packaging/README.txt, LICENSE $dir
+
+          # The Visual C++ runtime the executable links, deployed next to it so nothing has to
+          # be installed.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory |
+            Where-Object { $_.Name -match '^\d+(\.\d+)+$' } |
+            Sort-Object { [version]$_.Name } | Select-Object -Last 1
+          $crt = Get-ChildItem "$($redist.FullName)\x64" -Directory -Filter "Microsoft.VC*.CRT" | Select-Object -First 1
+          Copy-Item "$($crt.FullName)\vcruntime140.dll", "$($crt.FullName)\vcruntime140_1.dll" $dir
+
+          Compress-Archive -Path $dir -DestinationPath "dist/$name.zip"
+          $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
+          "name=$name" >> $env:GITHUB_OUTPUT
+          "hash=$hash" >> $env:GITHUB_OUTPUT
+
+      # Chigosapp installs an update only when it carries a signature, by the release key built
+      # into it (src/update/sign.rs), of its version and its chigosapp.exe's SHA-256. The key's
+      # private half is the UPDATE_SIGNING_KEY secret (base64 32-byte ed25519 seed). Signing
+      # reads chigosapp.exe back out of the zip with the updater's own reader, checks it is this
+      # very build, and checks the key against the one built in.
+      - name: Sign
+        env:
+          CHIGOSAPP_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          if (-not $env:CHIGOSAPP_SIGNING_KEY) { throw "The UPDATE_SIGNING_KEY secret is not set." }
+          $zip = "dist/${{ steps.package.outputs.name }}.zip"
+          # A release build has no console, so wait for it and read its exit code.
+          $sign = Start-Process -FilePath target/release/chigosapp.exe -ArgumentList "--sign-release", $zip -Wait -PassThru -NoNewWindow
+          if ($sign.ExitCode -ne 0) { throw "Signing failed with exit code $($sign.ExitCode)." }
+          if (-not (Test-Path "$zip.sig")) { throw "Signing wrote no $zip.sig." }
+
+      - name: Release notes
+        run: |
+          $notes = "## Install`n`nExtract the zip and run ``chigosapp.exe`` (Windows 10 or 11, 64-bit). It is not signed, so SmartScreen may warn: choose **More info**, then **Run anyway**. Copies already installed update themselves.`n`nSHA-256 of ``${{ steps.package.outputs.name }}.zip``: ``${{ steps.package.outputs.hash }}```n`n> Chigosapp is unofficial and not endorsed by WhatsApp or Meta. Unofficial clients are against WhatsApp's Terms of Service; use it at your own risk."
+          $notes | Out-File -Encoding utf8 dist/notes.md
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = "${{ steps.package.outputs.name }}"
+          gh release create $env:TAG "dist/$name.zip" "dist/$name.zip.sha256" "dist/$name.zip.sig" `
+            --title "Chigosapp $env:TAG" --notes-file dist/notes.md --generate-notes

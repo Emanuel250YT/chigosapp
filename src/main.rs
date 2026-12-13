@@ -29,6 +29,7 @@ mod theme;
 mod thumbs;
 mod tray;
 mod ui;
+mod update;
 mod video;
 mod view_once;
 
@@ -54,6 +55,10 @@ fn main() -> eframe::Result {
         default_hook(info);
     }));
     paths::install_logger();
+    // `--apply-update` (the update helper) and `--sign-release` (the release workflow).
+    if let Some(code) = update::cli(&args) {
+        std::process::exit(code);
+    }
 
     // One copy at a time (crate::instance). Screenshots and the QR probe run beside the app;
     // the demo has a scope of its own.
@@ -83,6 +88,10 @@ fn main() -> eframe::Result {
     } else {
         None
     };
+    // An update an earlier run downloaded but never got to install goes in place first.
+    if _instance.is_some() && !demo && !demo_login && update::apply_on_start(&args) {
+        return Ok(());
+    }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -107,6 +116,9 @@ fn main() -> eframe::Result {
         .and_then(|i| args.get(i + 1))
         .map(std::path::PathBuf::from);
     let repaint: session::Repaint = Arc::new(OnceLock::new());
+    let updater = (background && !demo && !demo_login)
+        .then(|| update::Updater::start(repaint.clone()))
+        .flatten();
 
     let (db, commands, events, session) = if demo || demo_login {
         let db = Arc::new(Db::memory().expect("in-memory store"));
@@ -154,6 +166,7 @@ fn main() -> eframe::Result {
             theme::install(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
             let mut app = App::new(commands, events, db);
+            app.updater = updater;
             if demo {
                 let chat = args
                     .iter()
@@ -190,6 +203,8 @@ fn main() -> eframe::Result {
     runtime.shutdown_timeout(Duration::from_secs(2));
     // Only now may another copy start: the session's keys and the stores are saved.
     drop(_instance);
+    // A verified update replaces this executable now that everything is saved.
+    update::finish();
     result
 }
 

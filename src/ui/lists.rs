@@ -231,11 +231,7 @@ pub fn list_menu(app: &mut App, ui: &mut Ui, chat: &Chat) {
     let lists = app.lists.shown.clone();
     for list in &lists {
         let held = app.lists.holds(&list.id, &chat.id);
-        let label = if held {
-            format!("{}  {}", glyph::CHECK, list.name)
-        } else {
-            format!("      {}", list.name)
-        };
+        let label = crate::ui::icon_text(ui, glyph::CHECK, &list.name, None, held);
         if ui.button(label).clicked() {
             let (add, remove) = if held {
                 (Vec::new(), vec![chat.id.clone()])

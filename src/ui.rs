@@ -766,6 +766,36 @@ fn main_view(app: &mut App, ui: &mut Ui) {
         });
 }
 
+/// A menu entry's text: `icon` from the icon font (the text fonts do not fall back to it, so a
+/// glyph inside plain text draws as a box), then `label`. `color` paints both, else the menu's
+/// text colour; with `icon_shown` off the icon keeps its room but is not drawn, so entries with
+/// and without one line up.
+pub(crate) fn icon_text(
+    ui: &Ui,
+    icon: &str,
+    label: &str,
+    color: Option<Color32>,
+    icon_shown: bool,
+) -> LayoutJob {
+    let color = color.unwrap_or(Color32::PLACEHOLDER);
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let format = |font_id: FontId, color: Color32| egui::TextFormat {
+        font_id,
+        color,
+        valign: egui::Align::Center,
+        ..Default::default()
+    };
+    let mut job = LayoutJob::default();
+    let icon_color = if icon_shown {
+        color
+    } else {
+        Color32::TRANSPARENT
+    };
+    job.append(icon, 0.0, format(theme::icon(font.size * 0.95), icon_color));
+    job.append(label, 10.0, format(font, color));
+    job
+}
+
 /// A section's header on the left side: its title, as the chat list's, and the line that parts
 /// the left side from the right.
 pub(crate) fn pane_header(ui: &mut Ui, title: &str) -> Rect {

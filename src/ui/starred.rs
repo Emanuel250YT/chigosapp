@@ -42,18 +42,8 @@ pub(super) fn menu_button(
     label: &str,
     color: Option<egui::Color32>,
 ) -> egui::Response {
-    let color = color.unwrap_or(egui::Color32::PLACEHOLDER);
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let mut job = LayoutJob::default();
-    let format = |font_id: FontId| egui::TextFormat {
-        font_id,
-        color,
-        valign: egui::Align::Center,
-        ..Default::default()
-    };
-    job.append(icon, 0.0, format(theme::icon(font.size * 0.95)));
-    job.append(label, 10.0, format(font));
-    ui.button(job)
+    let text = crate::ui::icon_text(ui, icon, label, color, true);
+    ui.button(text)
 }
 
 /// A bubble's time line, with a star in front when the message is starred.

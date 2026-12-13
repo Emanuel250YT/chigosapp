@@ -140,10 +140,8 @@ fn draw(app: &mut App, ui: &mut Ui, chat: &Chat) {
             app.jump_to(&target);
             ui.close();
         }
-        if ui
-            .button(format!("{}  {}", glyph::PIN, t!("Unpin")))
-            .clicked()
-        {
+        let text = crate::ui::icon_text(ui, glyph::PIN, t!("Unpin"), None, true);
+        if ui.button(text).clicked() {
             pin(app, &message, None);
             ui.close();
         }
@@ -166,16 +164,15 @@ pub fn menu_entry(app: &mut App, ui: &mut Ui, m: &Message) {
         return;
     }
     if app.pins.is_pinned(&m.chat, &m.id) {
-        if ui
-            .button(format!("{}  {}", glyph::PIN, t!("Unpin")))
-            .clicked()
-        {
+        let text = crate::ui::icon_text(ui, glyph::PIN, t!("Unpin"), None, true);
+        if ui.button(text).clicked() {
             pin(app, m, None);
             ui.close();
         }
         return;
     }
-    ui.menu_button(format!("{}  {}", glyph::PIN, t!("Pin")), |ui| {
+    let text = crate::ui::icon_text(ui, glyph::PIN, t!("Pin"), None, true);
+    ui.menu_button(text, |ui| {
         ui.set_min_width(110.0);
         for duration in PinFor::ALL {
             if ui.button(duration.label()).clicked() {

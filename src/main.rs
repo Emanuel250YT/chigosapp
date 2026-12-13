@@ -38,6 +38,7 @@ mod update;
 mod video;
 mod view_once;
 mod voice_note;
+mod watchdog;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -225,7 +226,11 @@ fn main() -> eframe::Result {
             if background {
                 let (signals, receiver) = std::sync::mpsc::channel();
                 app.tray = tray::Tray::new(&cc.egui_ctx, signals.clone());
-                app.badge = window_handle(cc).and_then(badge::Badge::new);
+                let window = window_handle(cc);
+                app.badge = window.and_then(badge::Badge::new);
+                if let Some(window) = window {
+                    watchdog::start(window, app.db.clone());
+                }
                 instance::listen(scope, cc.egui_ctx.clone(), signals);
                 app.signals = Some(receiver);
             }

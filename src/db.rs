@@ -365,6 +365,14 @@ impl Db {
         self.lock()
     }
 
+    /// Whether another thread holds the connection right now (the hang watchdog asks).
+    pub fn busy(&self) -> bool {
+        matches!(
+            self.conn.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn
             .lock()

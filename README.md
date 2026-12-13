@@ -180,7 +180,10 @@ the chats, `media\` the downloads, `stickers\` the stickers made here and the on
 downloaded, `update\` a verified new version waiting to be installed, `models\` the speech model
 for transcripts (once you agree to download it), `zoom.txt` and `language.txt` the interface's size
 and language, and `debug.log` the client's own log (states and errors, never message text or
-transcripts).
+transcripts). If the window stops answering for more than 10 seconds, a watchdog thread notes it in
+`debug.log` (and whether the message store was locked) and writes, once per run, `hang-<time>.dmp`:
+the stack of every thread, without message contents, to open with the build's `chigosapp.pdb` in a
+debugger.
 
 Logging out (the button next to "Chats") unlinks the device and deletes everything stored there.
 

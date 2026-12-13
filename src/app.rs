@@ -204,6 +204,8 @@ pub struct App {
     pub calls: crate::calls::CallsState,
     /// The language picked on the profile page; `None` follows Windows' (`crate::i18n`).
     pub language: Option<crate::i18n::Language>,
+    /// The business tools: the account's kind, their pages and quick replies.
+    pub business: crate::business::Business,
 }
 
 /// The interface can shrink to half and grow to double.
@@ -418,8 +420,10 @@ impl App {
             pins: Default::default(),
             calls: Default::default(),
             language: crate::i18n::chosen(),
+            business: Default::default(),
         };
         app.reload();
+        app.business.load(&app.db);
         app.me = app.db.my_jid();
         // A stored session with chats shows them at once; the connection catches up.
         if !app.chats.is_empty() {
@@ -601,6 +605,7 @@ impl App {
                 self.communities.clear();
                 self.statuses = Default::default();
                 self.calls = Default::default();
+                self.business = Default::default();
                 self.names = Names::default();
                 self.qr = None;
                 self.pair_code = None;
@@ -730,6 +735,7 @@ impl App {
             Event::Lists => self.reload_soon(),
             Event::Pins(chat) => self.pins.changed(chat.as_deref()),
             Event::Calls(event) => crate::calls::event(self, event),
+            Event::Business(event) => self.business_event(event),
         }
     }
 

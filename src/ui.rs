@@ -72,6 +72,7 @@ impl eframe::App for App {
         confirm_logout(self, &ui.ctx().clone());
         chat_menu::confirm(self, &ui.ctx().clone());
         lists::dialogs(self, &ui.ctx().clone());
+        business::dialogs(self, &ui.ctx().clone());
         call::show(self, &ui.ctx().clone());
         photo::show(self, &ui.ctx().clone());
         status::viewer(self, &ui.ctx().clone());

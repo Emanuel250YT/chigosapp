@@ -9,6 +9,7 @@
 mod i18n;
 mod app;
 mod badge;
+mod business;
 mod call;
 mod calls;
 mod clipboard;

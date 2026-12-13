@@ -18,6 +18,7 @@ use crate::convert::{Parsed, body_of, for_sender, link_of, parse};
 use crate::i18n::Composed;
 
 mod audio;
+mod business;
 mod calls;
 mod chats;
 mod lists;
@@ -125,6 +126,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(pins::SCHEMA)?;
     conn.execute_batch(audio::SCHEMA)?;
     conn.execute_batch(calls::SCHEMA)?;
+    conn.execute_batch(business::SCHEMA)?;
     if new_stickers {
         stickers::backfill(conn)?;
     }
@@ -1152,9 +1154,13 @@ impl Db {
         self.lock().execute_batch(
             "DELETE FROM search; DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities; DELETE FROM stickers; DELETE FROM gifs; DELETE FROM gif_scan; DELETE FROM statuses;",
         )?;
-        self.lock()
-            .execute_batch(&format!("{}{}", lists::WIPE, pins::WIPE))?;
-        self.lock().execute_batch(calls::WIPE)?;
+        self.lock().execute_batch(&format!(
+            "{}{}{}{}",
+            lists::WIPE,
+            pins::WIPE,
+            calls::WIPE,
+            business::WIPE
+        ))?;
         Ok(())
     }
 

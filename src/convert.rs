@@ -307,6 +307,10 @@ pub fn body_of(message: &wa::Message) -> Body {
 /// Kinds drawn as text or as a notice: shared history, pins, events, invitations, sticker
 /// packs, and what businesses and AI chats send.
 fn other_kinds(message: &wa::Message) -> Option<Body> {
+    // Products and orders a business or its customers sent.
+    if let Some(body) = crate::business::message_body(message) {
+        return Some(body);
+    }
     // A group's admin shared its recent messages with new members.
     let history = message
         .message_history_notice

@@ -35,6 +35,12 @@ pub enum CallCommand {
         group: bool,
         video: bool,
     },
+    /// Ring several people at once in one call (two or more, not bound to a group); a video
+    /// call with our camera on when `video`. Shown as a group call on `people[0]`'s chat.
+    StartWith {
+        people: Vec<ChatId>,
+        video: bool,
+    },
     /// Answer the ringing call; with our camera on when `video` (a video call only).
     Accept {
         video: bool,
@@ -344,7 +350,20 @@ impl Calls {
     ) -> Result<()> {
         match command {
             CallCommand::Start { chat, group, video } => {
-                let started = self.start(client, chat, group, video).await;
+                let started = self.start(client, chat, group, video, Vec::new()).await;
+                if started.is_err() {
+                    // The card shown while placing it has no id yet.
+                    (self.notify)(CallUpdate::Ended {
+                        id: String::new(),
+                        reason: t!("Call failed").to_owned(),
+                    });
+                }
+                started
+            }
+            CallCommand::StartWith { people, video } => {
+                let chat = people.first().cloned().unwrap_or_default();
+                let group = people.len() > 1;
+                let started = self.start(client, chat, group, video, people).await;
                 if started.is_err() {
                     // The card shown while placing it has no id yet.
                     (self.notify)(CallUpdate::Ended {
@@ -452,18 +471,25 @@ impl Calls {
         })
     }
 
+    /// Places a call to `chat` (a person or a group), or with `people` one call ringing them
+    /// all (`chat` is then the first of them, where the card shows the call).
     async fn start(
         self: &Arc<Self>,
         client: &Arc<Client>,
         chat: ChatId,
         group: bool,
         video: bool,
+        people: Vec<ChatId>,
     ) -> Result<()> {
         let mut state = self.state.lock().await;
         if state.active.is_some() || state.ringing.is_some() {
             return Err(anyhow!(said!("You are already on a call.")));
         }
         let jid: Jid = chat.parse().context("chat id")?;
+        let people: Vec<Jid> = people
+            .iter()
+            .map(|person| person.parse().context("chat id"))
+            .collect::<Result<_>>()?;
         let media = self.media()?;
         let voip = client.voip();
         // A video call starts with our camera; without one it is a voice call.
@@ -492,7 +518,18 @@ impl Calls {
             let _ = video;
             None
         };
-        let started = if group {
+        let started = if people.len() > 1 {
+            let (source, sink) = codec::group_bridge(media.mic.clone(), media.mixer.clone())?;
+            let builder =
+                voip.group_call(&people)
+                    .encoded_audio(AudioFormat::MLOW_16KHZ_60MS, source, sink);
+            #[cfg(windows)]
+            let builder = match endpoints {
+                Some((camera, sink)) => builder.video(camera, sink),
+                None => builder,
+            };
+            builder.start().await
+        } else if group {
             let (source, sink) = codec::group_bridge(media.mic.clone(), media.mixer.clone())?;
             let builder = voip.group_call_by_id(&jid).encoded_audio(
                 AudioFormat::MLOW_16KHZ_60MS,

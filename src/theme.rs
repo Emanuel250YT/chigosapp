@@ -63,6 +63,7 @@ pub mod glyph {
     pub const SEARCH: &str = "\u{E721}";
     pub const BACK: &str = "\u{E72B}";
     pub const CHEVRON_RIGHT: &str = "\u{E76C}";
+    pub const CHEVRON_LEFT: &str = "\u{E76B}";
     pub const CHEVRON_DOWN: &str = "\u{E70D}";
     pub const GLOBE: &str = "\u{E774}";
     // The navigation rail and the sections behind it (checked in Segoe Fluent Icons).
@@ -124,6 +125,13 @@ pub mod glyph {
     pub const BULB: &str = "\u{EA80}";
     pub const SYMBOLS: &str = "\u{ED58}";
     pub const FLAG: &str = "\u{E7C1}";
+    /// The Calls section's actions (checked in Segoe Fluent Icons).
+    pub const LINK: &str = "\u{E71B}";
+    pub const DIAL_PAD: &str = "\u{E75F}";
+    pub const CALENDAR: &str = "\u{E787}";
+    pub const COPY: &str = "\u{E8C8}";
+    pub const SHARE: &str = "\u{E72D}";
+    pub const BACKSPACE: &str = "\u{E750}";
 }
 
 pub fn icon(size: f32) -> FontId {

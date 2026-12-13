@@ -200,6 +200,8 @@ pub struct App {
     pub lists: crate::lists::Lists,
     /// The open chat's pinned messages.
     pub pins: crate::pins::PinBar,
+    /// The Calls section: the call history and its panels.
+    pub calls: crate::calls::CallsState,
     /// The language picked on the profile page; `None` follows Windows' (`crate::i18n`).
     pub language: Option<crate::i18n::Language>,
 }
@@ -414,6 +416,7 @@ impl App {
             statuses: Default::default(),
             lists: Default::default(),
             pins: Default::default(),
+            calls: Default::default(),
             language: crate::i18n::chosen(),
         };
         app.reload();
@@ -597,6 +600,7 @@ impl App {
                 self.photo = None;
                 self.communities.clear();
                 self.statuses = Default::default();
+                self.calls = Default::default();
                 self.names = Names::default();
                 self.qr = None;
                 self.pair_code = None;
@@ -725,6 +729,7 @@ impl App {
             Event::Status(event) => self.status_event(event),
             Event::Lists => self.reload_soon(),
             Event::Pins(chat) => self.pins.changed(chat.as_deref()),
+            Event::Calls(event) => crate::calls::event(self, event),
         }
     }
 

@@ -374,6 +374,27 @@ fn other_kinds(message: &wa::Message) -> Option<Body> {
         if let Some(description) = event.description.as_deref().filter(|d| !d.is_empty()) {
             text = text.and_text("\n").and_text(literal(description));
         }
+        // A scheduled call's event carries the call link to join it.
+        if let Some(link) = event.join_link.as_deref().filter(|l| !l.is_empty()) {
+            text = text.and_text("\n📞 ").and_text(literal(link));
+        }
+        return Some(Body::Text(text.encode()));
+    }
+    // Scheduled calls as older phones sent them (groups only).
+    if let Some(call) = message.scheduled_call_creation_message.as_option() {
+        use wa::message::scheduled_call_creation_message::CallType;
+        let kind = if call.call_type == Some(CallType::VIDEO) {
+            say!("Scheduled video call")
+        } else {
+            say!("Scheduled voice call")
+        };
+        let mut text = Composed::text("📅 ").and(kind);
+        if let Some(title) = call.title.as_deref().filter(|t| !t.is_empty()) {
+            text = text.and_text("\n").and_text(literal(title));
+        }
+        if let Some(start) = call.scheduled_timestamp_ms.and_then(|ms| when(ms / 1000)) {
+            text = text.and_text("\n🕒 ").and(start);
+        }
         return Some(Body::Text(text.encode()));
     }
     if let Some(invite) = message.group_invite_message.as_option() {

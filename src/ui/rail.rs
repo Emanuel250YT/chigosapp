@@ -70,6 +70,7 @@ pub fn sync(app: &mut App) {
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     sync(app);
+    crate::calls::refresh(app);
     let full = ui.max_rect();
     ui.painter().vline(
         full.right() - 0.5,
@@ -103,7 +104,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             Section::Calls,
             Icon::Glyph(glyph::PHONE),
             t!("Calls"),
-            Badge::None,
+            count(app.calls.unseen),
         ),
         (
             Section::Status,

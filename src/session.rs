@@ -31,12 +31,15 @@ use crate::share::{Card, Place};
 mod autodownload;
 mod chat_actions;
 mod lists;
+mod message_actions;
 mod pins;
 mod reupload;
 mod status;
+mod status_actions;
 mod stickers;
 mod voice;
 pub use chat_actions::{ChatAction, EIGHT_HOURS, ONE_WEEK};
+pub use message_actions::{FORWARD_TO_AT_MOST, MessageCommand};
 pub use status::{StatusCommand, StatusEvent};
 pub use stickers::delete_files as delete_sticker_files;
 pub use voice::{Samples, VoiceCommand};
@@ -148,6 +151,8 @@ pub enum Command {
     },
     /// Voice messages: sending a recording, and "recording audio…" meanwhile.
     Voice(VoiceCommand),
+    /// Starring, deleting for me and forwarding stored messages.
+    Messages(MessageCommand),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -286,6 +291,13 @@ pub enum Event {
     Lists,
     /// A message was pinned or unpinned in this chat (`None`: in any chat).
     Pins(Option<ChatId>),
+    /// A message was starred or unstarred in this chat (`None`: in any chat).
+    Starred(Option<ChatId>),
+    /// These messages of a chat were deleted for me, here or on the phone.
+    DeletedForMe {
+        chat: ChatId,
+        ids: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1084,6 +1096,11 @@ impl Ingest {
                 }
                 self.out.send(Event::Stickers);
             }
+            Event_::StarUpdate(update) => self.star_update(client, update).await,
+            Event_::DeleteMessageForMeUpdate(update) => {
+                self.deleted_for_me_elsewhere(client, update).await
+            }
+            Event_::UserStatusMuteUpdate(update) => self.status_mute_update(client, update).await,
             Event_::LabelEditUpdate(_)
             | Event_::LabelAssociationUpdate(_)
             | Event_::FavoritesUpdate(_) => self.list_event(client, event).await,
@@ -1727,6 +1744,7 @@ impl Ingest {
                 self.pin_command(client, &chat, &target, pin).await
             }
             Command::Voice(command) => self.voice_command(client, command).await,
+            Command::Messages(command) => self.message_command(client, command).await,
             Command::StickerSound { chat, id } => {
                 let result = self
                     .sticker_sound(client, &chat, &id)
@@ -2865,6 +2883,7 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
                     }
                 }
                 pins::store_history_pins(b, &chat, &sender, me, info)?;
+                message_actions::store_history_star(b, &chat, id, info)?;
                 for reaction in &info.reactions {
                     let Some(rkey) = reaction.key.as_option() else {
                         continue;

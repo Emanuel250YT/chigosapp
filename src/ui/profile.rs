@@ -313,6 +313,7 @@ fn overview(
     }
 
     shared_preview(app, ui, view, actions);
+    crate::ui::starred::info_row(app, ui, &chat.id, SIDE);
 
     if let Some(info) = info.filter(|i| !i.members.is_empty()) {
         section(ui, |ui| {
@@ -534,7 +535,7 @@ fn filter_field(ui: &mut Ui, tab: ProfileTab, list: &mut SharedList) {
 
 /// Items under a header per month ("This month", "November", "December 2025"): the index of
 /// each month's first item and its header.
-fn months(items: &[Message]) -> Vec<(usize, String)> {
+pub(super) fn months(items: &[Message]) -> Vec<(usize, String)> {
     let today = chrono::Local::now().date_naive();
     let mut out: Vec<(usize, String)> = Vec::new();
     let mut last = None;
@@ -598,13 +599,23 @@ fn media_grid(app: &mut App, ui: &mut Ui, list: &SharedList, actions: &mut Vec<A
 /// download on its way. Photos and GIFs download by themselves once in view. Returns whether
 /// it was clicked.
 fn thumbnail(app: &mut App, ui: &mut Ui, message: &Message, cell: Rect) -> bool {
+    thumbnail_tile(app, ui, message, cell).clicked()
+}
+
+/// [`thumbnail`], answering with the tile's response (for its right-click menu).
+pub(super) fn thumbnail_tile(
+    app: &mut App,
+    ui: &mut Ui,
+    message: &Message,
+    cell: Rect,
+) -> egui::Response {
     let response = ui.interact(
         cell,
         egui::Id::unique(("profile-thumb", &message.chat, &message.id)),
         Sense::click(),
     );
     if !ui.is_rect_visible(cell) {
-        return false;
+        return response;
     }
     let radius = CornerRadius::same(4);
     ui.painter().rect_filled(cell, radius, theme::SELECTED);
@@ -725,7 +736,7 @@ fn thumbnail(app: &mut App, ui: &mut Ui, message: &Message, cell: Rect) -> bool 
             .rect_filled(cell, radius, Color32::from_white_alpha(18));
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    response.clicked()
+    response
 }
 
 /// Which square of a picture a tile shows.
@@ -820,7 +831,7 @@ fn extension_of(name: &str) -> String {
 }
 
 /// "3 pages · PDF · 1.2 MB · 04/12/2026": what the docs list says under a file's name.
-fn doc_details(name: &str, size: u64, pages: u32, ts: i64) -> String {
+pub(super) fn doc_details(name: &str, size: u64, pages: u32, ts: i64) -> String {
     let extension = extension_of(name).to_ascii_uppercase();
     let pages = match pages {
         0 => String::new(),
@@ -844,7 +855,7 @@ fn doc_details(name: &str, size: u64, pages: u32, ts: i64) -> String {
 
 /// A document's tile: the first page the sender's phone drew, else the first page of the
 /// downloaded PDF, else a badge in the file type's color with its extension.
-fn doc_tile(app: &mut App, ui: &Ui, message: &Message, tile: Rect) {
+pub(super) fn doc_tile(app: &mut App, ui: &Ui, message: &Message, tile: Rect) {
     let Body::Document { name, thumb, .. } = &message.body else {
         return;
     };
@@ -971,7 +982,7 @@ fn docs(app: &mut App, ui: &mut Ui, list: &SharedList, actions: &mut Vec<Action>
 
 /// A link's tile: the preview picture the sender's phone made, else the domain's first letter.
 /// Nothing is ever fetched from the address.
-fn link_tile(app: &mut App, ui: &Ui, message: &Message, url: &str, tile: Rect) {
+pub(super) fn link_tile(app: &mut App, ui: &Ui, message: &Message, url: &str, tile: Rect) {
     let radius = CornerRadius::same(6);
     if let Some(bytes) = message.link.as_ref().and_then(|l| l.thumb.clone()) {
         let uri = format!("bytes://link-thumb/{}/{}.jpg", message.chat, message.id);
@@ -1003,7 +1014,7 @@ fn link_tile(app: &mut App, ui: &Ui, message: &Message, url: &str, tile: Rect) {
 }
 
 /// The address a links-list item opens: the preview's, else the first one in the text.
-fn link_url(message: &Message) -> Option<String> {
+pub(super) fn link_url(message: &Message) -> Option<String> {
     if let Some(link) = &message.link {
         return Some(link.url.clone());
     }
@@ -1193,7 +1204,7 @@ fn faint(ui: &mut Ui, text: &str) {
 }
 
 /// "Today", "Yesterday" or the date: list times show the hour for today, which reads oddly here.
-fn list_date(ts: i64) -> String {
+pub(super) fn list_date(ts: i64) -> String {
     use chrono::{Local, TimeZone};
     let Some(time) = Local.timestamp_opt(ts, 0).single() else {
         return String::new();

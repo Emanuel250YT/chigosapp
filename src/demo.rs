@@ -1,5 +1,6 @@
 //! `--demo`: made-up chats in an in-memory store, for screenshots and UI work without an account.
 
+mod collections;
 pub mod docs;
 mod lists;
 mod status;
@@ -931,6 +932,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             }
             crate::ui::expressions::demo(app, scene);
         }
+        Some(scene) if collections::handles(scene) => collections::enter(app, ctx, scene),
         _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));

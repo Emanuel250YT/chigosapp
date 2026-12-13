@@ -200,6 +200,10 @@ pub struct App {
     pub lists: crate::lists::Lists,
     /// The open chat's pinned messages.
     pub pins: crate::pins::PinBar,
+    /// Starred messages: the open chat's, and the "Starred messages" list.
+    pub starred: crate::starred::Starred,
+    /// The media of every chat (the Media section), once shown.
+    pub gallery: Option<crate::gallery::Gallery>,
     /// The language picked on the profile page; `None` follows Windows' (`crate::i18n`).
     pub language: Option<crate::i18n::Language>,
 }
@@ -414,6 +418,8 @@ impl App {
             statuses: Default::default(),
             lists: Default::default(),
             pins: Default::default(),
+            starred: Default::default(),
+            gallery: None,
             language: crate::i18n::chosen(),
         };
         app.reload();
@@ -597,6 +603,8 @@ impl App {
                 self.photo = None;
                 self.communities.clear();
                 self.statuses = Default::default();
+                self.starred = Default::default();
+                self.gallery = None;
                 self.names = Names::default();
                 self.qr = None;
                 self.pair_code = None;
@@ -725,6 +733,8 @@ impl App {
             Event::Status(event) => self.status_event(event),
             Event::Lists => self.reload_soon(),
             Event::Pins(chat) => self.pins.changed(chat.as_deref()),
+            Event::Starred(chat) => self.starred.changed(chat.as_deref()),
+            Event::DeletedForMe { chat, ids } => self.deleted_for_me(&chat, &ids),
         }
     }
 

@@ -12,6 +12,7 @@ use crate::playback::picture;
 use crate::status::{self as story, Group, Kind, Step, Update};
 use crate::theme::{self, glyph};
 use crate::ui::chat::picture_size;
+use crate::ui::starred::menu_button;
 use crate::ui::{avatar, bytes_uri, icon_button, paint_text};
 
 /// The viewer's background.
@@ -94,19 +95,21 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
     let now = paths::now_secs();
     let sections = story::sections(&app.statuses.updates, now);
     let mut open = None;
+    let mut mute = None;
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if let Some(mine) = &sections.mine {
                 heading(ui, t!("My status"));
-                if row(app, ui, mine, t!("My status"), now) {
+                if row(app, ui, mine, t!("My status"), now).clicked() {
                     open = Some(mine.sender.clone());
                 }
             }
-            for (title, groups) in [
-                (t!("Recent updates"), &sections.recent),
-                (t!("Viewed updates"), &sections.viewed),
+            for (title, groups, muted) in [
+                (t!("Recent updates"), &sections.recent, false),
+                (t!("Viewed updates"), &sections.viewed, false),
+                (t!("Muted updates"), &sections.muted, true),
             ] {
                 if groups.is_empty() {
                     continue;
@@ -114,18 +117,34 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
                 heading(ui, title);
                 for group in groups {
                     let name = app.person_name(&group.sender);
-                    if row(app, ui, group, &name, now) {
+                    let response = row(app, ui, group, &name, now);
+                    if response.clicked() {
                         open = Some(group.sender.clone());
                     }
+                    // Right-click: mute or unmute their updates, as on the phone.
+                    response.context_menu(|ui| {
+                        let label = if muted { t!("Unmute") } else { t!("Mute") };
+                        if menu_button(ui, glyph::MUTE, label, None).clicked() {
+                            mute = Some((group.sender.clone(), !muted));
+                            ui.close();
+                        }
+                    });
                 }
             }
-            if sections.mine.is_none() && sections.recent.is_empty() && sections.viewed.is_empty() {
+            if sections.mine.is_none()
+                && sections.recent.is_empty()
+                && sections.viewed.is_empty()
+                && sections.muted.is_empty()
+            {
                 empty(ui);
             }
             ui.add_space(12.0);
         });
     if let Some(sender) = open {
         app.open_status(&sender);
+    }
+    if let Some((sender, muted)) = mute {
+        app.mute_status_updates(&sender, muted);
     }
 }
 
@@ -140,16 +159,19 @@ fn heading(ui: &mut Ui, title: &str) {
     );
 }
 
-/// One person's row: their picture in its ring, their name and how long ago they posted. Returns
-/// whether it was clicked.
-fn row(app: &mut App, ui: &mut Ui, group: &Group, name: &str, now: i64) -> bool {
+/// One person's row: their picture in its ring, their name and how long ago they posted.
+fn row(app: &mut App, ui: &mut Ui, group: &Group, name: &str, now: i64) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.hovered() {
         ui.painter().rect_filled(rect, 0.0, theme::HOVER);
     }
     let center = pos2(rect.left() + 38.0, rect.center().y);
-    let unseen: Vec<bool> = group.updates.iter().map(Update::unviewed).collect();
+    let unseen: Vec<bool> = group
+        .updates
+        .iter()
+        .map(|u| u.unviewed() && !u.muted)
+        .collect();
     ring(ui.painter(), center, 26.0, &unseen);
     avatar(
         app,
@@ -190,7 +212,7 @@ fn row(app: &mut App, ui: &mut Ui, group: &Group, name: &str, now: i64) -> bool 
         rect.bottom() - 0.5,
         Stroke::new(1.0, theme::LINE),
     );
-    response.clicked()
+    response
 }
 
 /// The name a picture's initials come from: ours for "My status", else the person's.
@@ -221,21 +243,60 @@ fn empty(ui: &mut Ui) {
 
 // ---- Viewer --------------------------------------------------------------------------------
 
+/// The reply field's id: its focus says whether keys go to it.
+const REPLY_FIELD: &str = "status-reply";
+/// The height of the reply bar at the foot of someone else's status.
+const REPLY_BAR: f32 = 76.0;
+/// Room at each side of the window for the arrows to the previous and next person.
+const ARROWS: f32 = 76.0;
+/// Glyphs of Segoe Fluent Icons used only here.
+const CHEVRON_LEFT: &str = "\u{E76B}";
+const HEART: &str = "\u{EB51}";
+const HEART_FILLED: &str = "\u{EB52}";
+/// What the reply field's emoji button offers.
+const EMOJI: [&str; 24] = [
+    "😀", "😂", "🤣", "😊", "😍", "🥰", "😘", "😎", "😉", "😅", "🤔", "😮", "😢", "😭", "😡", "😴",
+    "👍", "🙏", "👏", "🙌", "💪", "🔥", "🎉", "💯",
+];
+/// How long a reaction just sent shows big.
+const BURST: f32 = 0.9;
+
+fn reply_field() -> egui::Id {
+    egui::Id::unique(REPLY_FIELD)
+}
+
 /// Takes this frame's keys while the viewer is open: Space, the arrows and Esc drive it, and
-/// nothing reaches the chat behind it (its message box, Ctrl+V). Runs before anything else sees
-/// the input.
+/// nothing reaches the chat behind it (its message box, Ctrl+V). While the reply field has the
+/// keyboard, keys and text go to it, but for Esc (which leaves it) and Ctrl+V (which pastes
+/// text only, never a file for the chat behind). Runs before anything else sees the input.
 pub fn take_keys(app: &mut App, raw: &mut egui::RawInput) {
     if app.statuses.viewer.is_none() {
         return;
     }
+    let typing = app.statuses.typing;
     let keys = &mut app.statuses.keys;
+    let mut paste = false;
     raw.events.retain(|event| match event {
         egui::Event::Key {
             key,
             pressed,
             repeat,
+            modifiers,
             ..
         } => {
+            if typing {
+                if *key == Key::Escape {
+                    if *pressed && !*repeat {
+                        keys.push(Key::Escape);
+                    }
+                    return false;
+                }
+                if *key == Key::V && modifiers.ctrl && !modifiers.shift && !modifiers.alt {
+                    paste |= *pressed;
+                    return false;
+                }
+                return true;
+            }
             if *pressed
                 && !*repeat
                 && matches!(
@@ -251,9 +312,12 @@ pub fn take_keys(app: &mut App, raw: &mut egui::RawInput) {
         | egui::Event::Paste(_)
         | egui::Event::Copy
         | egui::Event::Cut
-        | egui::Event::Ime(_) => false,
+        | egui::Event::Ime(_) => typing,
         _ => true,
     });
+    if paste && let Some(text) = crate::clipboard::text() {
+        raw.events.push(egui::Event::Paste(text));
+    }
 }
 
 /// What the viewer was asked to do this frame.
@@ -263,21 +327,35 @@ struct Asked {
     previous: bool,
     pause: bool,
     close: bool,
+    /// On to the next person's updates (`true`) or the previous person's.
+    person: Option<bool>,
+    /// The video's sound on or off.
+    sound: bool,
+    /// Mute (`true`) or unmute the poster's updates.
+    mute_poster: Option<bool>,
+    open_chat: bool,
+    reply: bool,
+    react: Option<&'static str>,
+    /// Out of the reply field.
+    leave_field: bool,
 }
 
 /// The full-window viewer, over everything, while a status is open.
 pub fn viewer(app: &mut App, ctx: &egui::Context) {
     let Some(mut viewer) = app.statuses.viewer.clone() else {
         app.statuses.keys.clear();
+        app.statuses.typing = false;
         return;
     };
     let now = paths::now_secs();
+    let typing = app.statuses.typing;
     let mut asked = Asked::default();
     for key in std::mem::take(&mut app.statuses.keys) {
         match key {
             Key::ArrowRight => asked.next = true,
             Key::ArrowLeft => asked.previous = true,
             Key::Space => asked.pause = true,
+            Key::Escape if typing => asked.leave_field = true,
             Key::Escape => asked.close = true,
             _ => {}
         }
@@ -308,6 +386,12 @@ pub fn viewer(app: &mut App, ctx: &egui::Context) {
     } else {
         app.person_name(&update.sender)
     };
+    let earlier = viewer
+        .neighbour(&app.statuses.updates, now, false)
+        .is_some();
+    let later = viewer.neighbour(&app.statuses.updates, now, true).is_some();
+    // Typing a reply holds the status where it is.
+    let hold = typing;
 
     let mut done = false;
     let mut progress = 0.0;
@@ -317,31 +401,55 @@ pub fn viewer(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             let screen = ctx.content_rect();
             ui.painter().rect_filled(screen, 0.0, DARK);
-            // A click on the left half goes back, on the right half forward.
+            // A click on the left half goes back, on the right half forward; while typing, it
+            // only leaves the reply field.
             let click = ui.allocate_rect(screen, Sense::click());
             if click.clicked()
                 && let Some(at) = click.interact_pointer_pos()
             {
-                if at.x < screen.center().x {
+                if typing {
+                    asked.leave_field = true;
+                } else if at.x < screen.center().x {
                     asked.previous = true;
                 } else {
                     asked.next = true;
                 }
             }
-            let column_width = (screen.width() - 48.0).min(620.0);
+            let reply_top = if update.from_me {
+                screen.bottom()
+            } else {
+                screen.bottom() - REPLY_BAR
+            };
+            let column_width = (screen.width() - 2.0 * ARROWS).clamp(240.0, 620.0);
             let column = Rect::from_center_size(
                 pos2(screen.center().x, screen.center().y),
                 vec2(column_width, screen.height()),
             );
+            // The caption goes under the picture: laid out first, so the picture leaves room.
+            let caption = update
+                .content
+                .text
+                .as_deref()
+                .filter(|_| matches!(update.content.kind, Kind::Image | Kind::Video))
+                .map(|caption| caption_galley(ui, &crate::i18n::shown(caption), column));
+            let caption_height = caption.as_ref().map_or(0.0, |g| g.size().y + 16.0);
             let stage = Rect::from_min_max(
-                pos2(screen.left() + 24.0, screen.top() + 84.0),
-                pos2(screen.right() - 24.0, screen.bottom() - 20.0),
+                pos2(screen.left() + ARROWS, screen.top() + 84.0),
+                pos2(
+                    screen.right() - ARROWS,
+                    (reply_top - 12.0 - caption_height).max(screen.top() + 160.0),
+                ),
             );
             let shown = match update.content.kind {
                 Kind::Image => show_image(app, ui, &update, media.as_ref(), stage),
-                Kind::Video => {
-                    show_video(app, ui, &update, media.as_ref(), stage, &mut viewer.paused)
-                }
+                Kind::Video => show_video(
+                    app,
+                    ui,
+                    &update,
+                    media.as_ref(),
+                    stage,
+                    viewer.paused || hold,
+                ),
                 Kind::Text => {
                     show_text(ui, &update, column.intersect(stage));
                     Shown::Clock
@@ -359,12 +467,13 @@ pub fn viewer(app: &mut App, ctx: &egui::Context) {
                 viewer.paused = !viewer.paused;
             }
             let dt = ui.input(|i| i.stable_dt).min(0.1);
+            let mut sound = false;
             match shown {
                 Shown::Clock | Shown::Failed => {
                     let length = update.shown_for();
-                    done = viewer.tick(dt, length);
+                    done = viewer.tick(if hold { 0.0 } else { dt }, length);
                     progress = viewer.shown / length;
-                    if !viewer.paused {
+                    if !viewer.paused && !hold {
                         ctx.request_repaint();
                     }
                 }
@@ -372,50 +481,69 @@ pub fn viewer(app: &mut App, ctx: &egui::Context) {
                     position,
                     length,
                     ended,
+                    sound: has_sound,
                 } => {
                     done = ended;
+                    sound = has_sound;
                     progress = if length > 0.0 { position / length } else { 0.0 };
                 }
                 Shown::Waiting => {}
             }
-            if let Some(caption) = update
-                .content
-                .text
-                .as_deref()
-                .filter(|_| matches!(update.content.kind, Kind::Image | Kind::Video))
-            {
-                caption_band(ui, &crate::i18n::shown(caption), column, screen);
+            if let Some(galley) = caption {
+                ui.painter().galley(
+                    pos2(column.center().x, stage.bottom() + 8.0),
+                    galley,
+                    theme::BRIGHT,
+                );
             }
             top(ui, &viewer, &update, &name, progress, column, now, app);
-            let close = Rect::from_center_size(
-                pos2(screen.right() - 36.0, screen.top() + 52.0),
-                vec2(40.0, 40.0),
-            );
-            let mut close_ui = ui.new_child(egui::UiBuilder::new().max_rect(close));
-            if icon_button(&mut close_ui, glyph::CLOSE, t!("Close"), 40.0).clicked() {
-                asked.close = true;
+            buttons(app, ui, &viewer, &update, screen, sound, &mut asked);
+            let middle = stage.center().y;
+            if earlier && arrow(ui, pos2(screen.left() + ARROWS / 2.0, middle), false) {
+                asked.person = Some(false);
             }
-            let pause = close.translate(vec2(-46.0, 0.0));
-            let mut pause_ui = ui.new_child(egui::UiBuilder::new().max_rect(pause));
-            let (icon, tip) = if viewer.paused {
-                (glyph::PLAY, t!("Play"))
-            } else {
-                (glyph::PAUSE, t!("Pause"))
-            };
-            if icon_button(&mut pause_ui, icon, tip, 40.0).clicked() {
-                viewer.paused = !viewer.paused;
+            if later && arrow(ui, pos2(screen.right() - ARROWS / 2.0, middle), true) {
+                asked.person = Some(true);
             }
+            if !update.from_me {
+                reply_bar(app, ui, &update, column, reply_top, &mut asked);
+            }
+            burst(app, ui, stage);
         });
 
     if asked.close {
         app.close_status_viewer();
         return;
     }
+    if asked.leave_field {
+        ctx.memory_mut(|m| m.surrender_focus(reply_field()));
+        app.statuses.typing = false;
+    }
+    if asked.sound {
+        app.playback.volume = if app.playback.volume > 0.0 { 0.0 } else { 1.0 };
+    }
+    if let Some(muted) = asked.mute_poster {
+        app.mute_status_updates(&update.sender, muted);
+    }
+    if asked.open_chat {
+        app.open_poster_chat(ctx, &update.sender);
+        return;
+    }
+    if asked.reply {
+        app.reply_to_status(&update.id);
+    }
+    if let Some(emoji) = asked.react {
+        app.react_to_status(&update.id, emoji);
+    }
     let before = viewer.current().map(str::to_owned);
-    let step = if asked.previous {
+    let before_person = viewer.sender.clone();
+    let step = if let Some(forward) = asked.person {
+        viewer.switch_person(&app.statuses.updates, now, forward);
+        Step::Open
+    } else if asked.previous {
         viewer.previous();
         Step::Open
-    } else if asked.next || done {
+    } else if (asked.next || done) && !hold {
         viewer.next(&app.statuses.updates, now)
     } else {
         Step::Open
@@ -430,7 +558,286 @@ pub fn viewer(app: &mut App, ctx: &egui::Context) {
         viewer.paused = false;
         ctx.request_repaint();
     }
+    if viewer.sender != before_person {
+        // A reply started to one person is not sent to the next.
+        app.statuses.reply.clear();
+        app.statuses.reacted = None;
+    }
     app.statuses.viewer = Some(viewer);
+}
+
+/// The buttons at the top right: close, the menu (others' statuses), pause and a video's
+/// sound.
+fn buttons(
+    app: &App,
+    ui: &mut Ui,
+    viewer: &story::Viewer,
+    update: &Update,
+    screen: Rect,
+    sound: bool,
+    asked: &mut Asked,
+) {
+    let mut rect = Rect::from_center_size(
+        pos2(screen.right() - 36.0, screen.top() + 52.0),
+        vec2(40.0, 40.0),
+    );
+    let mut child = |rect: Rect| ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    if icon_button(&mut child(rect), glyph::CLOSE, t!("Close"), 40.0).clicked() {
+        asked.close = true;
+    }
+    if !update.from_me {
+        rect = rect.translate(vec2(-46.0, 0.0));
+        let response = more_button(&mut child(rect), rect);
+        let mut menu = egui::Popup::menu(&response);
+        // `--demo-chat status-menu` shows it open.
+        let demo_open = egui::Id::unique("demo-status-menu");
+        if response
+            .ctx
+            .data_mut(|d| d.remove_temp::<bool>(demo_open))
+            .unwrap_or(false)
+        {
+            menu = menu.open_memory(egui::SetOpenCommand::Bool(true));
+        }
+        menu.show(|ui| {
+            ui.set_min_width(230.0);
+            ui.spacing_mut().button_padding = vec2(12.0, 7.0);
+            let label = if update.muted {
+                t!("Unmute status updates")
+            } else {
+                t!("Mute status updates")
+            };
+            if menu_button(ui, glyph::MUTE, label, None).clicked() {
+                asked.mute_poster = Some(!update.muted);
+                ui.close();
+            }
+            if menu_button(ui, glyph::CHATS, t!("Open chat"), None).clicked() {
+                asked.open_chat = true;
+                ui.close();
+            }
+        });
+    }
+    rect = rect.translate(vec2(-46.0, 0.0));
+    let (icon, tip) = if viewer.paused {
+        (glyph::PLAY, t!("Play"))
+    } else {
+        (glyph::PAUSE, t!("Pause"))
+    };
+    if icon_button(&mut child(rect), icon, tip, 40.0).clicked() {
+        asked.pause = true;
+    }
+    if sound {
+        rect = rect.translate(vec2(-46.0, 0.0));
+        let muted = app.playback.volume <= 0.0;
+        let (icon, tip) = if muted {
+            (glyph::MUTE, t!("Unmute"))
+        } else {
+            (glyph::VOLUME, t!("Mute"))
+        };
+        if icon_button(&mut child(rect), icon, tip, 40.0).clicked() {
+            asked.sound = true;
+        }
+    }
+}
+
+/// A round button with three dots stacked: the viewer's menu.
+fn more_button(ui: &mut Ui, rect: Rect) -> egui::Response {
+    let response = ui
+        .allocate_rect(rect, Sense::click())
+        .on_hover_text(t!("Menu"));
+    let color = if response.hovered() {
+        ui.painter()
+            .circle_filled(rect.center(), rect.width() / 2.0, theme::HOVER);
+        theme::BRIGHT
+    } else {
+        theme::MUTED
+    };
+    for dy in [-6.0, 0.0, 6.0] {
+        ui.painter()
+            .circle_filled(rect.center() + vec2(0.0, dy), 2.0, color);
+    }
+    response
+}
+
+/// An arrow at the window's side to the previous or next person; returns whether clicked.
+fn arrow(ui: &mut Ui, center: Pos2, forward: bool) -> bool {
+    let rect = Rect::from_center_size(center, vec2(48.0, 48.0));
+    let (icon, tip) = if forward {
+        (glyph::CHEVRON_RIGHT, t!("Next"))
+    } else {
+        (CHEVRON_LEFT, t!("Previous"))
+    };
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    icon_button(&mut child, icon, tip, 48.0).clicked()
+}
+
+/// The foot of someone else's status: the reply field with its emoji button, and the quick
+/// reactions and the heart, or the send button once something is typed.
+fn reply_bar(
+    app: &mut App,
+    ui: &mut Ui,
+    update: &Update,
+    column: Rect,
+    top: f32,
+    asked: &mut Asked,
+) {
+    let y = top + REPLY_BAR / 2.0;
+    let typed = !app.statuses.reply.trim().is_empty();
+    let reactions_width = if typed { 48.0 } else { 4.0 * 42.0 + 6.0 };
+    let field = Rect::from_min_max(
+        pos2(column.left() + 12.0, y - 21.0),
+        pos2(column.right() - 12.0 - reactions_width, y + 21.0),
+    );
+    ui.painter().rect_filled(field, 21.0, theme::INPUT);
+    // The emoji button, inside the field on the left.
+    let smile = Rect::from_center_size(pos2(field.left() + 22.0, y), vec2(34.0, 34.0));
+    let smile = icon_button(
+        &mut ui.new_child(egui::UiBuilder::new().max_rect(smile)),
+        glyph::SMILE,
+        t!("Emoji"),
+        34.0,
+    );
+    let mut picked = None;
+    egui::Popup::menu(&smile).show(|ui| {
+        egui::Grid::new("status-reply-emoji")
+            .spacing(vec2(2.0, 2.0))
+            .show(ui, |ui| {
+                for (i, emoji) in EMOJI.iter().enumerate() {
+                    let button =
+                        egui::Button::new(egui::RichText::new(*emoji).font(theme::emoji(22.0)))
+                            .frame(false)
+                            .min_size(vec2(36.0, 36.0));
+                    if ui.add(button).clicked() {
+                        picked = Some(*emoji);
+                    }
+                    if i % 8 == 7 {
+                        ui.end_row();
+                    }
+                }
+            });
+    });
+    if let Some(emoji) = picked {
+        app.statuses.reply.push_str(emoji);
+        ui.memory_mut(|m| m.request_focus(reply_field()));
+    }
+    let edit = Rect::from_min_max(
+        pos2(field.left() + 44.0, field.top()),
+        pos2(field.right() - 16.0, field.bottom()),
+    );
+    let mut edit_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(edit)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+    );
+    let response = edit_ui.add(
+        egui::TextEdit::singleline(&mut app.statuses.reply)
+            .id(reply_field())
+            .hint_text(t!("Type a reply…"))
+            .font(FontId::proportional(15.0))
+            .text_color(theme::BRIGHT)
+            .frame(egui::Frame::NONE)
+            .desired_width(edit.width()),
+    );
+    app.statuses.typing = response.has_focus();
+    if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        asked.reply = true;
+    }
+    let mut x = field.right() + 8.0;
+    if typed {
+        let send = Rect::from_min_size(pos2(x + 4.0, y - 20.0), vec2(40.0, 40.0));
+        let response = ui
+            .allocate_rect(send, Sense::click())
+            .on_hover_text(t!("Send"));
+        ui.painter().circle_filled(
+            send.center(),
+            20.0,
+            if response.hovered() {
+                Color32::from_rgb(0x58, 0xe0, 0xb0)
+            } else {
+                theme::ACCENT
+            },
+        );
+        ui.painter().text(
+            send.center(),
+            Align2::CENTER_CENTER,
+            glyph::SEND,
+            theme::icon(16.0),
+            theme::CHAT,
+        );
+        if response.clicked() {
+            asked.reply = true;
+        }
+        return;
+    }
+    let mine = app.statuses.reactions.get(&update.id).map(String::as_str);
+    for emoji in story::QUICK_REACTIONS {
+        let rect = Rect::from_min_size(pos2(x, y - 20.0), vec2(40.0, 40.0));
+        let response = ui.allocate_rect(rect, Sense::click());
+        if mine == Some(emoji) {
+            ui.painter()
+                .circle_filled(rect.center(), 20.0, theme::SELECTED);
+        } else if response.hovered() {
+            ui.painter()
+                .circle_filled(rect.center(), 20.0, theme::HOVER);
+        }
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            emoji,
+            theme::emoji(if response.hovered() { 25.0 } else { 23.0 }),
+            Color32::WHITE,
+        );
+        if response.clicked() {
+            asked.react = Some(emoji);
+        }
+        x += 42.0;
+    }
+    let liked = mine == Some(story::LIKE);
+    let rect = Rect::from_min_size(pos2(x + 4.0, y - 20.0), vec2(40.0, 40.0));
+    let response = ui
+        .allocate_rect(rect, Sense::click())
+        .on_hover_text(if liked { t!("Unlike") } else { t!("Like") });
+    if response.hovered() {
+        ui.painter()
+            .circle_filled(rect.center(), 20.0, theme::HOVER);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        if liked { HEART_FILLED } else { HEART },
+        theme::icon(20.0),
+        if liked {
+            theme::RED
+        } else if response.hovered() {
+            theme::BRIGHT
+        } else {
+            theme::TEXT
+        },
+    );
+    if response.clicked() {
+        asked.react = Some(story::LIKE);
+    }
+}
+
+/// The reaction just sent, rising big over the status for a moment.
+fn burst(app: &mut App, ui: &Ui, stage: Rect) {
+    let Some((emoji, at)) = &app.statuses.reacted else {
+        return;
+    };
+    let t = at.elapsed().as_secs_f32() / BURST;
+    if t >= 1.0 {
+        app.statuses.reacted = None;
+        return;
+    }
+    let alpha = ((1.0 - t) * 255.0) as u8;
+    let center = stage.center() - vec2(0.0, 60.0 * t);
+    ui.painter().text(
+        center,
+        Align2::CENTER_CENTER,
+        emoji,
+        theme::emoji(64.0 + 24.0 * t),
+        Color32::from_white_alpha(alpha),
+    );
+    ui.ctx().request_repaint();
 }
 
 /// How the current status is shown.
@@ -445,6 +852,8 @@ enum Shown {
         position: f32,
         length: f32,
         ended: bool,
+        /// It has sound to turn on or off.
+        sound: bool,
     },
     /// Still downloading: the clock waits.
     Waiting,
@@ -595,7 +1004,7 @@ fn show_video(
     update: &Update,
     media: Option<&Media>,
     stage: Rect,
-    paused: &mut bool,
+    paused: bool,
 ) -> Shown {
     let ctx = ui.ctx().clone();
     let natural = natural_size(update);
@@ -628,10 +1037,17 @@ fn show_video(
         screen.y.min(limit).max(64.0) as u32,
     ];
     let key = (story::CHAT.to_owned(), update.id.clone());
+    let volume = app.playback.volume;
     let player = app.playback.viewer(&ctx, &key, path, false, max_size);
-    if *paused && player.playing() {
+    if (player.volume() - volume).abs() > f32::EPSILON {
+        player.set_volume(volume);
+    }
+    // Paused before the first frame arrived would leave the picture blank:
+    // run until one shows, then hold it.
+    let paused = paused && player.texture().is_some();
+    if paused && player.playing() {
         player.pause();
-    } else if !*paused && !player.playing() && !player.ended() {
+    } else if !paused && !player.playing() && !player.ended() {
         player.play();
     }
     let size = player.size().unwrap_or(natural);
@@ -658,6 +1074,7 @@ fn show_video(
         position: player.position() as f32,
         length,
         ended: player.ended(),
+        sound: player.has_sound(),
     }
 }
 
@@ -736,8 +1153,8 @@ fn centered(ui: &Ui, text: &str, font: FontId, color: Color32, rect: Rect) {
     );
 }
 
-/// A photo's or video's caption on a dark band at the bottom.
-fn caption_band(ui: &Ui, caption: &str, column: Rect, screen: Rect) {
+/// A photo's or video's caption, laid out to go under it: four lines at most.
+fn caption_galley(ui: &Ui, caption: &str, column: Rect) -> std::sync::Arc<egui::Galley> {
     let mut job = LayoutJob::simple(
         caption.to_owned(),
         FontId::proportional(16.0),
@@ -745,16 +1162,9 @@ fn caption_band(ui: &Ui, caption: &str, column: Rect, screen: Rect) {
         column.width() - 48.0,
     );
     job.halign = Align::Center;
-    let galley = ui.painter().layout_job(job);
-    let height = (galley.size().y + 28.0).min(screen.height() * 0.4);
-    let band = Rect::from_min_max(pos2(screen.left(), screen.bottom() - height), screen.max);
-    ui.painter()
-        .rect_filled(band, 0.0, Color32::from_black_alpha(150));
-    ui.painter().with_clip_rect(band).galley(
-        pos2(band.center().x, band.top() + 14.0),
-        galley,
-        theme::BRIGHT,
-    );
+    job.wrap.max_rows = 4;
+    job.wrap.overflow_character = Some('…');
+    ui.painter().layout_job(job)
 }
 
 #[cfg(test)]

@@ -719,6 +719,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
     } else {
         time
     };
+    let footer_text = crate::ui::starred::with_star(app, m, footer_text);
     let footer = single_line(
         ui,
         &footer_text,
@@ -1550,6 +1551,7 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
     crate::ui::stickers::menu_entry(app, ui, m);
     crate::ui::pins::menu_entry(app, ui, m);
     crate::ui::voice::menu_entry(app, ui, m);
+    crate::ui::starred::menu_entry(app, ui, m);
     ui.separator();
     let when = Local
         .timestamp_opt(m.ts, 0)
@@ -1912,7 +1914,7 @@ fn view_once_toggle(app: &mut App, ui: &mut Ui, path: &std::path::Path, tile: Re
     }
 }
 
-fn viewer(app: &mut App, ctx: &egui::Context) {
+pub(super) fn viewer(app: &mut App, ctx: &egui::Context) {
     let Some((chat, id)) = app.viewer.clone() else {
         return;
     };
@@ -1922,6 +1924,7 @@ fn viewer(app: &mut App, ctx: &egui::Context) {
         .iter()
         .find(|m| m.chat == chat && m.id == id)
         .or_else(|| app.profile.as_ref().and_then(|p| p.message(&chat, &id)))
+        .or_else(|| app.gallery.as_ref().and_then(|g| g.message(&chat, &id)))
         .cloned()
     else {
         app.viewer = None;

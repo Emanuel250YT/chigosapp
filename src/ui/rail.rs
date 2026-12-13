@@ -31,6 +31,7 @@ enum Badge {
 /// Opens `section`: the status pane and the profile page keep their own state, the archived
 /// chats are the chat list's archived filter.
 pub fn go(app: &mut App, section: Section) {
+    app.starred.view = None;
     match section {
         Section::Status => app.open_status_pane(),
         Section::Profile => {

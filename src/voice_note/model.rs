@@ -194,4 +194,19 @@ mod tests {
         // Tests never look at the real data folder.
         assert!(path().starts_with(std::env::temp_dir()));
     }
+
+    /// Downloads the real model (190 MB) into the folder `CHIGOSAPP_MODEL_DOWNLOAD_DIR` names:
+    /// `cargo test downloads_the_real_model -- --ignored`.
+    #[test]
+    #[ignore = "downloads 190 MB"]
+    fn downloads_the_real_model() {
+        let dir = std::env::var_os("CHIGOSAPP_MODEL_DOWNLOAD_DIR").expect("a folder");
+        let dir = std::path::PathBuf::from(dir);
+        let shared = Shared::default();
+        fetch(&dir, &shared, &|| {}).unwrap();
+        let file = dir.join(FILE_NAME);
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), SIZE);
+        assert!(!dir.join(format!("{FILE_NAME}.part")).exists());
+        assert_eq!(shared.received.load(Ordering::Relaxed), SIZE);
+    }
 }

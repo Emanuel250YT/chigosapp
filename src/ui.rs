@@ -456,6 +456,7 @@ fn login_view(app: &mut App, ui: &mut Ui) {
     );
     ui.painter().galley(foot_pos, foot, theme::FAINT);
 
+    language_corner(app, ui, full);
     match app.link_mode {
         LinkMode::Qr => qr_panel(app, ui, qr_rect),
         LinkMode::Phone => phone_panel(
@@ -463,6 +464,127 @@ fn login_view(app: &mut App, ui: &mut Ui) {
             ui,
             Rect::from_min_size(qr_rect.min, vec2(qr_side, qr_side + 80.0)),
         ),
+    }
+}
+
+/// The interface's language at the top right of the link screen: a globe, the language and a
+/// chevron, framed only while hovered; a menu with Windows' language and each language.
+fn language_corner(app: &mut App, ui: &mut Ui, full: Rect) {
+    use crate::i18n::Language;
+    let hover_id = egui::Id::unique("link-language");
+    let hovered = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(hover_id))
+        .unwrap_or(false);
+    let color = if hovered { theme::BRIGHT } else { theme::MUTED };
+    let name = ui.painter().layout_no_wrap(
+        crate::i18n::current().name().to_owned(),
+        FontId::proportional(14.0),
+        color,
+    );
+    let (pad, gap, globe, chevron) = (14.0, 8.0, 16.0, 10.0);
+    let width = pad + globe + gap + name.size().x + gap + chevron + pad;
+    let rect = Rect::from_min_size(
+        pos2(full.right() - 24.0 - width, full.top() + 18.0),
+        vec2(width, 36.0),
+    );
+    let response = ui
+        .interact(rect, hover_id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(hover_id, response.hovered()));
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 18.0, theme::HOVER);
+    }
+    let mut x = rect.left() + pad;
+    ui.painter().text(
+        pos2(x + globe / 2.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        glyph::GLOBE,
+        theme::icon(globe),
+        color,
+    );
+    x += globe + gap;
+    let name_size = name.size();
+    ui.painter()
+        .galley(pos2(x, rect.center().y - name_size.y / 2.0), name, color);
+    x += name_size.x + gap;
+    ui.painter().text(
+        pos2(x + chevron / 2.0, rect.center().y + 1.0),
+        Align2::CENTER_CENTER,
+        glyph::CHEVRON_DOWN,
+        theme::icon(chevron),
+        color,
+    );
+    let mut chosen = app.language;
+    let mut popup = egui::Popup::menu(&response);
+    // `--demo-login language` shows the menu open.
+    let demo_open = egui::Id::unique("demo-language-open");
+    if ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<bool>(demo_open))
+        .unwrap_or(false)
+    {
+        popup = popup.open_memory(egui::SetOpenCommand::Bool(true));
+    }
+    popup.show(|ui| {
+        ui.set_min_width(rect.width().max(220.0));
+        ui.spacing_mut().button_padding = vec2(12.0, 7.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let automatic = t!(
+            "Same as Windows ({language})",
+            language = Language::of_windows().name()
+        );
+        if ui.selectable_label(chosen.is_none(), automatic).clicked() {
+            chosen = None;
+        }
+        for language in Language::ALL {
+            if ui
+                .selectable_label(chosen == Some(language), language.name())
+                .clicked()
+            {
+                chosen = Some(language);
+            }
+        }
+    });
+    me::set_language(app, chosen);
+}
+
+/// The link screen's main button: full width, its label centred with room on every side (a
+/// longer language wraps inside it instead of touching the edges), dimmed while it cannot be used.
+fn primary_button(ui: &mut Ui, text: &str, enabled: bool, width: f32) -> egui::Response {
+    let (pad_x, pad_y) = (20.0, 12.0);
+    let color = if enabled { theme::CHAT } else { theme::FAINT };
+    let galley = ui.painter().layout(
+        text.to_owned(),
+        theme::bold(15.0),
+        color,
+        width - pad_x * 2.0,
+    );
+    let height = (galley.size().y + pad_y * 2.0).max(44.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
+    let fill = if !enabled {
+        theme::INPUT
+    } else if response.is_pointer_button_down_on() {
+        Color32::from_rgb(0x33, 0xbb, 0x8b)
+    } else if response.hovered() {
+        Color32::from_rgb(0x58, 0xe0, 0xb0)
+    } else {
+        theme::ACCENT
+    };
+    ui.painter().rect_filled(rect, 10.0, fill);
+    let size = galley.size();
+    ui.painter()
+        .galley(rect.center() - size / 2.0, galley, color);
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
     }
 }
 
@@ -521,23 +643,13 @@ fn phone_panel(app: &mut App, ui: &mut Ui, rect: Rect) {
         TextEdit::singleline(&mut app.phone_input)
             .hint_text("+54 9 11 1234 5678")
             .desired_width(rect.width())
-            .margin(Margin::symmetric(10, 8))
+            .margin(Margin::symmetric(14, 12))
             .font(FontId::proportional(16.0)),
     );
     let digits = app.phone_input.chars().filter(char::is_ascii_digit).count();
     panel.add_space(10.0);
     let enter = response.lost_focus() && panel.input(|i| i.key_pressed(Key::Enter));
-    let button = panel.add_enabled(
-        digits >= 8,
-        egui::Button::new(
-            RichText::new(t!("Get code"))
-                .font(theme::bold(15.0))
-                .color(theme::CHAT),
-        )
-        .fill(theme::ACCENT)
-        .min_size(vec2(rect.width(), 38.0))
-        .corner_radius(19.0),
-    );
+    let button = primary_button(&mut panel, t!("Get code"), digits >= 8, rect.width());
     if (button.clicked() || enter) && digits >= 8 {
         app.pair_code = None;
         app.pair_error = None;

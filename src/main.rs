@@ -188,7 +188,8 @@ fn main() -> eframe::Result {
             } else if demo_login {
                 app.demo = true;
                 // `--demo-login splash` is the start-up screen, `waiting` the link screen before
-                // its code comes.
+                // its code comes, `phone` linking by phone number with its code shown, `language`
+                // the language menu open.
                 let stage = args
                     .iter()
                     .position(|a| a == "--demo-login")
@@ -197,6 +198,19 @@ fn main() -> eframe::Result {
                 match stage {
                     Some("splash") => {}
                     Some("waiting") => app.auth = app::Auth::LoggedOut,
+                    Some("language") => {
+                        app.auth = app::Auth::LoggedOut;
+                        app.qr = Some(demo::QR.to_owned());
+                        cc.egui_ctx.data_mut(|d| {
+                            d.insert_temp(egui::Id::unique("demo-language-open"), true)
+                        });
+                    }
+                    Some("phone") => {
+                        app.auth = app::Auth::LoggedOut;
+                        app.link_mode = app::LinkMode::Phone;
+                        app.phone_input = "+54 9 11 5555 0123".to_owned();
+                        app.pair_code = Some("K7PQ2XWD".to_owned());
+                    }
                     _ => {
                         app.auth = app::Auth::LoggedOut;
                         app.qr = Some(demo::QR.to_owned());

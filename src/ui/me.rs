@@ -342,6 +342,11 @@ fn language_choice(app: &mut App, ui: &mut Ui) {
                 ui.selectable_value(&mut chosen, Some(language), language.name());
             }
         });
+    set_language(app, chosen);
+}
+
+/// Shows the interface in `chosen` (`None`: Windows' language) and keeps it for the next launch.
+pub(crate) fn set_language(app: &mut App, chosen: Option<crate::i18n::Language>) {
     if chosen != app.language {
         app.language = chosen;
         crate::i18n::choose(chosen);

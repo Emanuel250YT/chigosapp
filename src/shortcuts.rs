@@ -24,6 +24,10 @@ pub struct Shortcut {
 /// Every shortcut, in the order the Settings page lists them.
 pub const LIST: &[Shortcut] = &[
     Shortcut {
+        keys: &["Ctrl", "N"],
+        what: || t!("New chat"),
+    },
+    Shortcut {
         keys: &["Ctrl", "Shift", "]"],
         what: || t!("Next chat"),
     },
@@ -112,6 +116,7 @@ pub const LIST: &[Shortcut] = &[
 /// What a shortcut asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
+    NewChat,
     Next,
     Previous,
     Archive,
@@ -156,6 +161,8 @@ pub fn before(app: &mut App, ctx: &egui::Context) {
             || i.consume_key(CTRL_SHIFT, Key::CloseCurlyBracket)
         {
             Some(Action::Next)
+        } else if i.consume_key(CTRL, Key::N) {
+            Some(Action::NewChat)
         } else if i.consume_key(CTRL_SHIFT, Key::U) {
             Some(Action::Unread)
         } else if i.consume_key(CTRL, Key::E) {
@@ -182,6 +189,10 @@ pub fn before(app: &mut App, ctx: &egui::Context) {
 fn run(app: &mut App, ctx: &egui::Context, action: Action) {
     match action {
         Action::Next | Action::Previous => step(app, ctx, action == Action::Next),
+        Action::NewChat => {
+            crate::ui::rail::go(app, Section::Chats);
+            crate::ui::new_chat::open_new_chat(app);
+        }
         Action::Profile => crate::ui::rail::go(app, Section::Profile),
         Action::Settings => crate::ui::rail::go(app, Section::Settings),
         Action::Lock => app.lock_now(),

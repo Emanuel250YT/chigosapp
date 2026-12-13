@@ -295,7 +295,7 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   Muted and archived chats never notify, nor anything while the window has the focus; a click
   brings the window back and opens the chat. Windows' Do not disturb and focus settings apply;
   during full-screen games and presentations they go straight to the notification center.
-- Keyboard shortcuts as WhatsApp's: Ctrl+Shift+] / Ctrl+Tab next chat, Ctrl+Shift+[ /
+- Keyboard shortcuts as WhatsApp's: Ctrl+N new chat, Ctrl+Shift+] / Ctrl+Tab next chat, Ctrl+Shift+[ /
   Ctrl+Shift+Tab previous chat, Ctrl+E archive, Ctrl+Shift+M mute, Ctrl+Shift+U mark as unread,
   Ctrl+Backspace delete (asked first), Ctrl+P profile, Ctrl+, settings, Ctrl+L lock. Ctrl+Shift+M
   and Ctrl+Backspace are the message box's (monospace, delete a word) while something is typed

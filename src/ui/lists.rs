@@ -1,6 +1,7 @@
 //! Favorites and chat lists in the window: the filter chips above the chats (Favorites, each
-//! list, "+" for a new one; right-click a list to edit or delete it), the list editor, the
-//! question before a list is deleted, and the chat menu's "Add to favorites" and "Add to list".
+//! list, "▾" for all the lists and a new one; right-click a list to edit or delete it), the list
+//! editor, the question before a list is deleted, and the chat menu's "Add to favorites" and
+//! "Add to list".
 
 use egui::{
     Align2, Color32, CornerRadius, FontId, Frame, Key, Margin, Pos2, Rect, RichText, Sense, Stroke,
@@ -53,7 +54,7 @@ pub fn send(app: &mut App, command: ListCommand) {
     }
 }
 
-fn chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+pub(crate) fn chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     let text =
         RichText::new(label)
             .size(13.5)
@@ -69,10 +70,10 @@ fn chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     ui.add(button)
 }
 
-/// The filter chips: All, Unread, Groups, Archived (when any chat is), then Favorites, each list
-/// and "+" for a new list. They scroll sideways when they do not fit.
+/// The filter chips: All, Unread, Favorites, Groups, each list, and "▾" with every list and a
+/// new one (the archived chats have their own section). They scroll sideways when they do not
+/// fit.
 pub fn filter_row(app: &mut App, ui: &mut Ui) {
-    let archived = app.chats.iter().filter(|c| c.archived).count();
     let lists = app.lists.shown.clone();
     // The wheel scrolls the chips sideways too (only here: hence the scope).
     ui.scope(|ui| {
@@ -87,13 +88,9 @@ pub fn filter_row(app: &mut App, ui: &mut Ui) {
                     for (filter, label) in [
                         (Filter::All, t!("All")),
                         (Filter::Unread, t!("Unread")),
-                        (Filter::Groups, t!("Groups")),
-                        (Filter::Archived, t!("Archived")),
                         (Filter::Favorites, t!("Favorites")),
+                        (Filter::Groups, t!("Groups")),
                     ] {
-                        if filter == Filter::Archived && archived == 0 {
-                            continue;
-                        }
                         let response = chip(ui, label, app.filter == filter);
                         if response.clicked() {
                             app.filter = filter;
@@ -115,21 +112,47 @@ pub fn filter_row(app: &mut App, ui: &mut Ui) {
                         }
                         response.context_menu(|ui| list_chip_menu(app, ui, list));
                     }
-                    let add = egui::Button::new(
-                        RichText::new(glyph::ADD)
-                            .font(theme::icon(12.0))
+                    let more = egui::Button::new(
+                        RichText::new(glyph::CHEVRON_DOWN)
+                            .font(theme::icon(11.0))
                             .color(theme::MUTED),
                     )
                     .fill(theme::INPUT)
                     .corner_radius(14.0)
-                    .min_size(vec2(28.0, 28.0));
-                    if ui.add(add).on_hover_text(t!("New list")).clicked() {
-                        app.lists.editor = Some(Editor::new_list(Vec::new()));
+                    .min_size(vec2(36.0, 28.0));
+                    let response = ui.add(more).on_hover_text(t!("Lists"));
+                    let mut popup = egui::Popup::menu(&response);
+                    if app.tools.demo_menu == Some("lists") {
+                        popup = popup.open_memory(egui::SetOpenCommand::Bool(true));
                     }
+                    popup.show(|ui| lists_menu(app, ui, &lists));
                     ui.add_space(12.0);
                 });
             });
     });
+}
+
+/// The "▾" chip's menu: each list (the one shown ticked) and a new one.
+fn lists_menu(app: &mut App, ui: &mut Ui, lists: &[ChatList]) {
+    ui.set_min_width(190.0);
+    ui.spacing_mut().button_padding = vec2(12.0, 7.0);
+    for list in lists {
+        let filter = Filter::List(list.key);
+        if ui
+            .selectable_label(app.filter == filter, &list.name)
+            .clicked()
+        {
+            app.filter = filter;
+            ui.close();
+        }
+    }
+    if !lists.is_empty() {
+        ui.separator();
+    }
+    if ui.button(t!("New list…")).clicked() {
+        app.lists.editor = Some(Editor::new_list(Vec::new()));
+        ui.close();
+    }
 }
 
 fn list_chip_menu(app: &mut App, ui: &mut Ui, list: &ChatList) {
@@ -234,10 +257,7 @@ pub fn list_menu(app: &mut App, ui: &mut Ui, chat: &Chat) {
     if !lists.is_empty() {
         ui.separator();
     }
-    if ui
-        .button(format!("{}  {}", glyph::ADD, t!("New list…")))
-        .clicked()
-    {
+    if ui.button(t!("New list…")).clicked() {
         app.lists.editor = Some(Editor::new_list([chat.id.clone()]));
         ui.close();
     }

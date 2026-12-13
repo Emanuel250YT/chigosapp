@@ -662,6 +662,18 @@ impl Db {
         )?)
     }
 
+    /// Each community's announcements group, by the community's JID.
+    pub fn announcement_groups(&self) -> Result<HashMap<String, String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT jid, announcements FROM communities WHERE announcements IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        Ok(rows.flatten().collect())
+    }
+
     /// Every community known, by JID.
     pub fn community_jids(&self) -> Result<Vec<String>> {
         let conn = self.lock();
@@ -2200,6 +2212,13 @@ mod tests {
             db.communities().unwrap().get("1@g.us").map(String::as_str),
             Some("Devs"),
             "a later unnamed sighting keeps the name"
+        );
+        assert_eq!(
+            db.announcement_groups()
+                .unwrap()
+                .get("1@g.us")
+                .map(String::as_str),
+            Some("10@g.us")
         );
         db.write(|b| b.set_community("10@g.us", None)).unwrap();
         assert_eq!(db.chat("10@g.us").unwrap().unwrap().community, None);

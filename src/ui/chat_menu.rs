@@ -40,6 +40,8 @@ pub fn entries(chat: &Chat, now: i64, favorite: bool) -> Vec<(&'static str, Entr
     ];
     if chat.unread > 0 {
         entries.push((t!("Mark as read"), Entry::Do(ChatAction::MarkRead)));
+    } else {
+        entries.push((t!("Mark as unread"), Entry::Do(ChatAction::MarkUnread)));
     }
     entries.push(if favorite {
         (t!("Remove from favorites"), Entry::Favorite(false))
@@ -283,6 +285,7 @@ mod tests {
             ["Archive chat", "Mute notifications", "Pin chat"]
         );
         assert!(!labels(&chat).contains(&"Mark as read"));
+        assert!(labels(&chat).contains(&"Mark as unread"));
         chat.archived = true;
         chat.pinned = true;
         chat.muted_until = -1;

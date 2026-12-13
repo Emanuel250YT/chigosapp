@@ -33,6 +33,7 @@ mod business;
 mod calls;
 mod channels;
 mod chat_actions;
+mod groups_create;
 mod lists;
 mod pins;
 mod reupload;
@@ -40,6 +41,10 @@ mod status;
 mod stickers;
 mod voice;
 pub use chat_actions::{ChatAction, EIGHT_HOURS, ONE_WEEK};
+pub use groups_create::{
+    CommunitySpec, ContactSpec, Found, GroupSpec, GroupsCommand, GroupsEvent, Joined, Subgroup,
+    looks_like_number, phone_digits,
+};
 pub use status::{StatusCommand, StatusEvent};
 pub use stickers::delete_files as delete_sticker_files;
 pub use voice::{Samples, VoiceCommand};
@@ -157,6 +162,8 @@ pub enum Command {
     Business(crate::business::BusinessCommand),
     /// Channels: reading them when the section opens, and what the person does to one.
     Channels(crate::channels::ChannelCommand),
+    /// New chats, groups, communities and contacts (`groups_create`).
+    Groups(GroupsCommand),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -309,6 +316,8 @@ pub enum Event {
     /// The business tools' answers and changes.
     Business(crate::business::BusinessEvent),
     Channels(crate::channels::ChannelEvent),
+    /// Answers about new chats, groups, communities and contacts.
+    Groups(GroupsEvent),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1781,6 +1790,10 @@ impl Ingest {
             Command::Voice(command) => self.voice_command(client, command).await,
             Command::Business(command) => self.business_command(client, command).await,
             Command::Channels(command) => self.channel_command(client, command).await,
+            Command::Groups(command) => {
+                self.groups_command(client, command).await;
+                Ok(())
+            }
             Command::StickerSound { chat, id } => {
                 let result = self
                     .sticker_sound(client, &chat, &id)

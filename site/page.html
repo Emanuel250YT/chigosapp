@@ -1,0 +1,544 @@
+<!doctype html>
+<html lang="{=lang}" data-type="software" data-radius="round" data-ground="sage" data-buttons="arrow" data-motion>
+<head>
+<meta charset="utf-8">
+{=generated}
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+{=redirect}<title>[[Chigosapp: a native WhatsApp client for Windows, written in Rust]]</title>
+<meta name="description" content="[[Chigosapp is an open source WhatsApp client for Windows written in Rust: chats, calls, statuses, channels and business tools in one {=disk_us} program with no browser inside.]]">
+<meta name="site-kind" content="software">
+<meta name="page-type" content="software">
+<meta name="theme-color" content="#0d1114">
+<link rel="canonical" href="{=url}">
+{=alternates}
+<link rel="icon" type="image/png" href="img/icon-64.png">
+<link rel="apple-touch-icon" href="img/apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="[[Chigosapp: a native WhatsApp client for Windows]]">
+<meta property="og:description" content="[[Chats, calls, statuses, channels and business tools in one {=disk_us} program written in Rust. Free and open source.]]">
+<meta property="og:url" content="{=url}">
+{=og_locale}
+<meta property="og:image" content="https://chigosapp.dev.ar/img/social.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"Chigosapp","operatingSystem":"Windows","applicationCategory":"CommunicationApplication","softwareVersion":"{=version}","license":"https://opensource.org/licenses/MIT","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"downloadUrl":"https://github.com/Emanuel250YT/chigosapp/releases/latest","codeRepository":"https://github.com/Emanuel250YT/chigosapp","programmingLanguage":"Rust"}
+</script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+{=font_link}
+<link rel="stylesheet" href="assets/system.css">
+<link rel="stylesheet" href="assets/ui/cards.css">
+<link rel="stylesheet" href="assets/motion/motion.css">
+<link rel="stylesheet" href="assets/backgrounds/backgrounds.css">
+<link rel="stylesheet" href="assets/layout/layout.css">
+<link rel="stylesheet" href="assets/icons/icon.css">
+<style>
+:root {
+  --p-bg: #0d1114; --p-surface: #1a1e23; --p-ink: #f5f7f8; --p-muted: #8d99a3;
+  --p-accent: #3dd69f; --p-accent-ink: #0d1114; --p-action: #3dd69f; --p-action-ink: #0d1114;
+  --p-inv-bg: #f5f7f8; --p-inv-surface: #e2e4e6; --p-inv-ink: #0d1114; --p-inv-muted: #5a5e61;
+  --p-inv-accent: #0d1114; --p-inv-accent-ink: #f5f7f8; --p-inv-action: #0d1114; --p-inv-action-ink: #f5f7f8;
+  --font-display: "Gabarito", system-ui, sans-serif;
+  --font-text: "Figtree", system-ui, sans-serif;
+  --font-mono: "DM Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --display-weight: 400;
+  --display-tracking: -0.03em;
+  --display-tracking-xl: -0.04em;
+  --ly-scale: 0.98;
+}
+</style>
+{=font_css}<link rel="stylesheet" href="assets/ui/base.css">
+<link rel="stylesheet" href="assets/diagrams/diagram.css">
+<script src="assets/backgrounds/backgrounds.js"></script>
+<style>
+  .skip { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .skip:focus { width: auto; height: auto; clip-path: none; z-index: 20; padding: var(--s-2) var(--s-3); background: var(--bg); border-radius: var(--r-sm); }
+
+  /* the app's own window: a Windows title bar over a real capture of Chigosapp's demo mode */
+  .win { border-radius: 10px; overflow: hidden; background: #0d1114; box-shadow: 0 0 0 1px rgb(0 0 0 / .5), 0 30px 60px -24px rgb(0 0 0 / .6); }
+  .win__bar { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 0 0 12px; background: #1a1e23; color: #8d99a3; font: 400 12px/1 var(--font-text); }
+  .win__bar img { width: 16px; height: 16px; }
+  .win__bar .sp { flex: 1; }
+  .win__bar i { width: 46px; height: 32px; display: grid; place-items: center; }
+  .win__bar i svg { width: 10px; height: 10px; stroke: currentColor; fill: none; stroke-width: 1; }
+  .win__shot { display: block; max-width: none; }
+  .win__pic { display: contents; }
+  .hero__window > .ly-piece.win { width: min(1120px, calc(100% - 2 * var(--s-6))); bottom: 0; display: flex; flex-direction: column; }
+  /* the window at its true size, cut by the frame; from 1280 the whole width of the window fits */
+  .hero__window .win__shot { flex: 1 1 0; min-height: 0; width: 100%; object-fit: none; object-position: left top; }
+  @media (min-width: 1280px) { .hero__window .win__shot { object-fit: cover; } }
+  @media (max-width: 1023px) { .hero__window > .ly-piece.win { width: 100%; } }
+
+  /* the two dealt grounds keep the system's section box: --padt above, the words at the top */
+  #calls, #tour { padding: var(--padt) 0 calc(var(--padb) + var(--bar)); align-content: stretch; }
+  /* every title in a box (the feature cards, the questions) in the display face, like the section heads */
+  main h3, main .card > h3, main .faq .faq__item > h3 { font-family: var(--font-display); font-weight: 500; letter-spacing: -0.01em; }
+  /* the centred hero (the page's one centred block) keeps its lead under half the wrap; under 1024 it moves to the left line */
+  .hero--centred .hero__lead { max-width: min(52ch, 640px); color: color-mix(in oklab, var(--p-ink) 45%, var(--p-muted)); }
+  @media (max-width: 1023px) {
+    .hero--centred .hero__c { justify-items: start; text-align: start; margin-inline: 0; }
+    .hero--centred .btn-row { justify-content: flex-start; }
+  }
+  /* the name's descenders stay inside its clipped line */
+  .close__word { padding-bottom: .12em; }
+
+  /* real captures on the calls frame, the feature panels and the tour, at their true size */
+  .shot { display: block; max-width: none; border-radius: 10px; box-shadow: 0 0 0 1px rgb(0 0 0 / .45), 0 24px 48px -20px rgb(0 0 0 / .65); }
+  #features .panel { --p-h: 352px; }
+  #features .stage > .at-rise { left: 50%; transform: translateX(-50%); }
+  /* a tablet: each screen's card row runs to that screen's foot, as from 1024 up */
+  @media (min-width: 1024px) and (max-width: 1279px) { #features .panel { --p-h: 280px; } }
+  /* a tablet: the four cards two by two on one screen, the shots scaled to their panels */
+  @media (min-width: 640px) and (max-width: 1023px) {
+    #features { --h: 1; }
+    #features > .wrap { display: flex; flex-direction: column; row-gap: var(--gutter); }
+    #features > .wrap > * { flex: none; }
+    #features-h .muted { display: none; }
+    #features .panel { --p-h: 200px; }
+  }
+  @media (min-width: 640px) and (max-width: 1023px) and (max-height: 1099px) { #features .card > p { display: none; } }
+  @media (max-width: 1279px) { #features .stage > .at-rise > .shot { max-width: calc(100cqw - 48px); } #features .panel { container-type: inline-size; } }
+  /* a phone: the bar holds the icon, the main button and the menu button, so the name waits for the sheet */
+  @media (max-width: 479px) { .nav .nav__name { display: none; } }
+  /* a phone: the first screen keeps the headline, the lead and the buttons; the version sits in the close */
+  @media (max-width: 639px) { .hero .pill { display: none; } }
+  @media (min-width: 640px) and (max-width: 1023px) { footer.closing > .wrap { row-gap: var(--s-5); } }
+  @media (max-width: 639px) {
+    .call-facts { display: none; }
+    #calls .frame--split { --ratio: 64%; }
+    #features .panel { --p-h: 176px; }
+    #features .card > p, #features-h .muted { display: none; }
+    #features .stage > .at-rise { transform: none; left: 16px; }
+    #features .stage > .at-rise > .shot, #features .stage > .at-corner > .shot { max-width: 100%; }
+    .compare { gap: var(--s-8); }
+  }
+
+  /* the comparison: one row a measure, both apps as bars on one scale per row */
+  .compare { display: grid; gap: var(--s-6); }
+  .compare__row { display: grid; gap: var(--s-3); padding-bottom: var(--s-6); border-bottom: 1px solid var(--line); }
+  .compare__row:last-child { border-bottom: 0; padding-bottom: 0; }
+  .compare__head { display: flex; justify-content: space-between; align-items: center; gap: var(--s-4); }
+  .compare__name { font: 500 var(--t-lead)/1.4 var(--font-text); margin: 0; }
+  /* how many times less, and the cut in per cent */
+  .gain { flex: none; display: inline-flex; align-items: baseline; gap: var(--s-2); padding: 3px 10px; border-radius: 999px; background: color-mix(in oklab, #3dd69f 16%, transparent); color: #6ee3b6; font: 600 var(--t-small)/1.3 var(--font-text); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .gain small { font: inherit; font-weight: 500; opacity: .85; }
+  .bar { margin: 0; display: grid; grid-template-columns: 96px minmax(0, 1fr); align-items: center; gap: var(--s-4); }
+  .bar dt { font-size: var(--t-small); color: var(--muted); }
+  .bar dd { margin: 0; display: flex; align-items: center; gap: var(--s-3); min-width: 0; }
+  .bar dd i { display: block; height: 12px; min-width: 4px; border-radius: 6px; background: color-mix(in oklab, var(--ink) 28%, transparent); width: var(--v); }
+  .bar--us dd i { background: #3dd69f; }
+  .bar dd b { font: 500 var(--t-body)/1 var(--font-text); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .stat-pair { display: grid; grid-template-columns: 1fr 1fr; gap: var(--s-6) var(--gutter); align-content: start; }
+  .stat-pair p { margin: 0; }
+  /* the two ratios lead the section, in the colour of Chigosapp's bars */
+  .stat-pair .t-stat--impact { font-size: var(--t-h2); line-height: 1; color: #6ee3b6; margin-bottom: var(--s-2); }
+  .stat-pair > .section-head, .stat-pair > .note { grid-column: 1 / -1; margin-bottom: 0; }
+  @media (min-width: 640px) and (max-width: 1023px) { .stat-pair { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: var(--s-5); } .stat-pair .note { margin-top: 0; } .compare__row { gap: var(--s-2); } .compare { gap: var(--s-5); } .compare__row { padding-bottom: var(--s-5); } }
+  /* a phone: the heading, the four figures and the footnote spread over the first screen, the bars on the second */
+  @media (max-width: 639px) {
+    #compare .grid { display: contents; }
+    #compare .stat-pair { align-self: start; height: calc(100svh - var(--padt) - var(--padb) - var(--bar)); align-content: space-between; row-gap: var(--s-5); }
+    #compare .compare { align-self: start; }
+    .stat-pair .note { margin-top: 0; }
+  }
+  .note { font-size: var(--t-label); color: var(--muted); max-width: none; margin-top: var(--s-4); }
+  @media (max-width: 639px) { .bar { grid-template-columns: 80px minmax(0, 1fr); gap: var(--s-3); } }
+
+  /* the tour: one screen per tab in a frame that never changes size */
+  .tour-col { display: grid; gap: var(--s-6); align-content: start; }
+  .tour-col [role="tabpanel"] { min-height: 3lh; }
+  .tour-col [role="tabpanel"] p { margin: 0; }
+  #tour .frame { background: #cdd6c6; border-color: transparent; }
+  #tour .shot { width: 900px; }
+  @media (max-width: 1023px) { #tour .frame--fill { --ratio: 0px; } }
+
+  /* the stack: the diagram across the wrap, then the four parts with their real marks */
+  /* the diagram's frame takes what the words and the parts leave of the screen */
+  #built .frame { --ratio: 0px; padding: 0; flex: 1 1 0; min-height: 300px; margin-top: var(--s-7); }
+  #built .frame .dg { position: absolute; inset: 0; }
+  .parts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--gutter); margin: var(--s-7) 0 0; padding: 0; list-style: none; }
+  .parts li { display: grid; justify-items: start; gap: var(--s-4); }
+  .parts li > span:last-child { display: grid; gap: var(--s-1); }
+  .parts strong { font-weight: 500; }
+  @media (min-width: 640px) and (max-width: 1023px) { .parts { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: var(--s-6); } }
+  /* a phone: the diagram takes the screen under the words; the lead already names the parts */
+  @media (max-width: 639px) { .parts { display: none; } #built .frame { min-height: 340px; margin-top: var(--s-5); } }
+
+  /* the questions: one grid on a desktop, the lead beside every answer; on a phone the lead and the
+     first answers take one screen and the other answers the next */
+  @media (min-width: 1024px) {
+    #faq .faq-grid { row-gap: 0; }
+    #faq .faq-part { display: contents; }
+    #faq .faq-rest > .faq { grid-row: 2; }
+    #faq .repo-card { grid-row: 2; grid-column: 1 / span 6; align-self: start; margin-top: var(--s-5); }
+  }
+  @media (min-width: 640px) and (max-width: 1023px) { #faq .faq-grid { row-gap: 0; } #faq .faq-part { grid-column: 1 / -1; } }
+  @media (max-width: 639px) { #faq .faq-grid { display: contents; } }
+  @media (max-width: 1023px) { #faq .faq-part { display: grid; gap: var(--s-7); align-content: start; } #faq .repo-card { margin-top: 0; } }
+  #faq .faq-rest .faq > :first-child { padding-top: var(--s-5); }
+  @media (max-width: 639px) { #faq .faq-rest .faq > :first-child { padding-top: 0; } }
+  @media (min-width: 1024px) and (min-height: 821px) { #faq .faq > .faq__item { padding-block: var(--s-7); } #faq .faq-rest .faq > :first-child { padding-top: var(--s-7); } }
+  /* a short desktop screen: the close takes one screen and the links the next, as on a phone */
+  @media (min-width: 1024px) and (max-height: 820px) {
+    footer.closing { --h: 2; }
+    footer.closing > .wrap { grid-template-rows: minmax(0, 1fr) minmax(0, 1fr); row-gap: calc(var(--padt) + var(--padb) + var(--bar)); }
+    footer.closing .closing__links { align-self: start; }
+  }
+  /* a short desktop screen (1024 x 768): the cards, the diagram and the questions close up so each section keeps its screens */
+  @media (min-width: 1024px) and (max-height: 820px) {
+    #features .panel { --p-h: 220px; }
+    #features-h .muted { display: none; }
+    #built .frame { min-height: 200px; }
+    .parts li .muted { display: none; }
+    #faq .faq > .faq__item { padding-block: var(--s-3); }
+    .compare { gap: var(--s-5); } .compare__row { padding-bottom: var(--s-5); }
+  }
+  .repo-card { flex-direction: row; align-items: center; gap: var(--s-4); margin-top: var(--s-6); }
+  .repo-card > span:last-child { display: grid; gap: var(--s-1); }
+  .repo-card .muted { font-size: var(--t-small); }
+  /* the language picker (site/build.py writes it): a disclosure of plain links in the bar from 1024 up,
+     a row of the phone sheet under 1024 (its links open like the Features row), and the same disclosure,
+     opening upwards, in the footer's legal line, where the sheet's row and a phone without script lead */
+  .lang { position: relative; }
+  .lang > summary { list-style: none; cursor: pointer; }
+  .lang > summary::-webkit-details-marker { display: none; }
+  .lang > summary > svg:first-child { width: 16px; height: 16px; flex: none; }
+  .lang[open] > summary .chev { transform: rotate(180deg); }
+  .lang[open] > summary::before { transform: scaleX(1); transform-origin: left; }
+  .lang__menu { position: absolute; top: calc(100% + var(--s-3)); right: 0; z-index: 2; display: grid; min-width: 232px;
+                padding: var(--s-2); background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-md); }
+  .lang__menu a { display: flex; align-items: center; justify-content: space-between; gap: var(--s-4); min-height: 40px; padding: 0 var(--s-3);
+                  border-radius: var(--r-sm); font-size: 15px; font-weight: 500; white-space: nowrap; transition: color var(--dur) var(--ease); }
+  .lang__menu a:hover, .lang__menu a:focus-visible { color: var(--action); }
+  .lang__menu a > svg { width: 16px; height: 16px; flex: none; }
+  .nav__item--lang > .nav__link { gap: var(--s-2); }
+  .nav__item--lang > .nav__link > svg { width: 18px; height: 18px; flex: none; }
+  .nav__item--lang .menu-col a[aria-current] { color: var(--action); }
+  @media (min-width: 1024px) { .nav__item--lang { display: none; } }
+  @media (max-width: 1023px) { .nav.is-open .lang { display: none; } }
+  /* a desktop under 1440: the words, the picker and the main button share the bar in every language, so
+     GitHub waits for the hero, the FAQ card and the footer; under 1280 the words follow the logo (the plain
+     nav type) and the picker shows its globe only; under 1100 the logo keeps its icon */
+  @media (min-width: 1024px) and (max-width: 1439px) { .nav__actions > .nav__link { display: none; } }
+  @media (min-width: 1024px) and (max-width: 1279px) {
+    .nav--centre .nav__bar { display: flex; }
+    .nav--centre .nav__links { flex: 1; justify-content: flex-start; }
+    .lang > summary > span { display: none; }
+  }
+  @media (min-width: 1024px) and (max-width: 1099px) { .nav .nav__name { display: none; } }
+  .lang .chev { width: 12px; height: 12px; opacity: .6; transition: transform var(--dur) var(--ease); }
+  .footer__start { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-6); }
+  .lang--up > summary { display: inline-flex; align-items: center; gap: var(--s-1); color: var(--muted); transition: color var(--dur) var(--ease); }
+  .lang--up > summary:hover, .lang--up[open] > summary { color: var(--ink); }
+  .lang--up > summary > svg:first-child { width: 14px; height: 14px; }
+  .lang--up .lang__menu { top: auto; bottom: calc(100% + var(--s-3)); left: 0; right: auto; color: var(--ink); }
+  /* a phone: the picker gets its own line at the left, so its list opens inside the screen */
+  @media (max-width: 639px) { .footer__start { flex-direction: column; align-items: flex-start; } }
+</style>
+</head>
+<body>
+<!-- type: software (site-kind software; a native WhatsApp client for Windows, open source)
+     deal: hero centred, nav nav-centre, close close-word, footer footer-statement, rhythm surface-pairs
+     (compare on the surface ground), buttons arrow, mark: the client's own icon (dealt dots, replaced),
+     ground sage (lit), CSS grounds calls bg-halo and tour bg-band, effect silk-folds in the hero frame,
+     card grounds fluted-glass (still), type gabarito (Gabarito / Figtree + DM Mono), radius round,
+     the client's own colours (theme.rs), no moments, no scene.
+     Pictures are real captures of Chigosapp's demo mode, made-up data only (docs/screenshots, cut in docs/img). -->
+
+<header class="nav nav--centre">
+  <div class="wrap nav__bar">
+    <a class="skip" href="#calls">[[Skip to content]]</a>
+    <a class="nav__logo" href="#top" aria-label="Chigosapp"><img src="img/icon-64.png" alt="" width="24" height="24"><span class="nav__name">Chigosapp</span></a>
+    <nav class="nav__links" aria-label="[[Main]]">
+      <div class="nav__item"><a class="nav__link" href="#calls">[[Calls]]</a></div>
+      <div class="nav__item">
+        <a class="nav__link" href="#features">[[Features]] <svg class="chev" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></a>
+        <div class="nav__menu">
+          <div class="wrap grid">
+            <div class="menu-col span-3">
+              <p class="t-label">[[Chats]]</p>
+              <a href="#transcripts">[[Transcripts]]<span>[[Voice notes written out]]</span></a>
+              <a href="#stickers">[[Stickers]]<span>[[Made from any picture]]</span></a>
+            </div>
+            <div class="menu-col span-3">
+              <p class="t-label">[[Groups and work]]</p>
+              <a href="#channels">[[Channels]]<span>[[Updates, reactions and polls]]</span></a>
+              <a href="#business">[[Business tools]]<span>[[Profile, catalog and orders]]</span></a>
+            </div>
+            <div class="menu-col span-3">
+              <p class="t-label">[[Everything else]]</p>
+              <a href="#tour">[[Statuses and media]]<span>[[Stars, communities, privacy]]</span></a>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="nav__item"><a class="nav__link" href="#compare">[[Compare]]</a></div>
+      <div class="nav__item"><a class="nav__link" href="#built">[[Code]]</a></div>
+      <div class="nav__item"><a class="nav__link" href="#faq">[[FAQ]]</a></div>
+{=picker_item}
+    </nav>
+    <div class="nav__actions">
+{=picker}
+      <a class="nav__link" href="https://github.com/Emanuel250YT/chigosapp">GitHub</a>
+      <a class="btn btn--primary" href="https://github.com/Emanuel250YT/chigosapp/releases/latest">[[Download for Windows]]<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
+    </div>
+    <button class="nav__toggle" type="button" aria-expanded="false" aria-label="[[Menu]]">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 13h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero hero--centred" aria-labelledby="hero-h">
+    <div class="wrap"><div class="hero-text">
+      <div class="hero__c">
+        <a class="pill" href="https://github.com/Emanuel250YT/chigosapp#features"><span>[[Version {=version}]]</span><span class="muted">[[Read what works]]</span></a>
+        <h1 id="hero-h">[[A native WhatsApp client for Windows]]</h1>
+        <p class="hero__lead">[[Written in Rust with no browser inside: chats, calls, statuses, channels and business tools in one {=disk_us} program.]]</p>
+        <div class="btn-row">
+          <a class="btn btn--primary" href="https://github.com/Emanuel250YT/chigosapp/releases/latest">[[Download for Windows]]<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
+          <a class="btn btn--secondary" href="https://github.com/Emanuel250YT/chigosapp">[[View the source]]</a>
+        </div>
+      </div>
+      <div class="hero__window" data-fx="silk-folds" data-fx-seed="29" role="img" aria-label="[[Chigosapp showing the chat list next to an open chat with a photo, a reply and a link]]">
+        <div class="ly-piece win" aria-hidden="true">
+          <div class="win__bar"><img src="img/icon-64.png" alt="" width="16" height="16"><span>Chigosapp</span><span class="sp"></span><i><svg viewBox="0 0 10 10"><path d="M0 5h10"/></svg></i><i><svg viewBox="0 0 10 10"><path d="M.5.5h9v9h-9z"/></svg></i><i><svg viewBox="0 0 10 10"><path d="M0 0l10 10M10 0 0 10"/></svg></i></div>
+          <picture class="win__pic"><source media="(max-width: 639px)" srcset="img/hero-chat-phone.webp" width="474" height="820"><img class="win__shot" src="img/hero-chat.webp" width="1280" height="820" alt="" fetchpriority="high"></picture>
+        </div>
+      </div>
+    </div></div>
+  </section>
+
+  <section class="section bg-halo" id="calls" style="--g-screen: 100svh" aria-labelledby="calls-h">
+    <div class="wrap">
+      <div class="grid fill">
+        <div class="span-6 stack-5">
+          <h2 id="calls-h">[[Voice and video calls, with screen sharing]]</h2>
+          <p class="t-lead">[[Call one person or a whole group from any chat. Turn on your webcam, share your screen and set a volume for each person.]]</p>
+          <ul class="rows call-facts">
+            <li><span class="rows__name">[[Your webcam, with a preview of yourself]]</span></li>
+            <li><span class="rows__name">[[Your call history, read from your phone]]</span></li>
+            <li><span class="rows__name">[[Call links and scheduled calls]]</span></li>
+          </ul>
+          <p><a class="link" href="https://github.com/Emanuel250YT/chigosapp#features">[[Read what works]]</a></p>
+        </div>
+        <div class="frame frame--split frame--fill frame--lit span-6 start-7">
+          <div class="stage stage--fade-b">
+            <div class="at-rise" style="--w: 444px; --ay: 56px; --ay-sm: 24px">
+              <img class="shot" src="img/call.webp" width="444" height="820" alt="[[A video call with Ana over an open chat: her camera, your own preview, her volume and the call's buttons]]" loading="lazy">
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section g2 g2m" id="features" aria-labelledby="features-h">
+    <div class="wrap">
+      <div class="group">
+        <div class="section-head">
+          <h2 id="features-h">[[The WhatsApp you know, without the browser.]] <span class="muted">[[Voice notes, stickers, channels and business tools.]]</span></h2>
+        </div>
+        <div class="grid">
+          <article class="card card--row span-6" id="transcripts">
+            <h3>[[Transcribes voice notes on your PC]]</h3>
+            <p>[[whisper.cpp writes out voice messages in their own language. The audio never leaves your computer.]]</p>
+            <div class="panel panel--flush" data-fx="fluted-glass" data-fx-seed="11">
+              <div class="stage stage--fade-b"><div class="at-rise" style="--ay: 32px">
+                <img class="shot" src="img/transcript.webp" width="572" height="380" alt="[[A voice message from Mum with its transcript under the player, and one of yours being transcribed]]" loading="lazy">
+              </div></div>
+            </div>
+          </article>
+          <article class="card card--row span-6" id="stickers">
+            <h3>[[Makes stickers from any picture]]</h3>
+            <p>[[Fit or fill a picture or a GIF, add a meme caption and up to 10 seconds of sound.]]</p>
+            <div class="panel panel--flush" data-fx="fluted-glass" data-fx-seed="23">
+              <div class="stage stage--fade-br"><div class="at-corner" style="--ax: 24px; --ay: 32px">
+                <img class="shot" src="img/sticker-maker.webp" width="636" height="462" alt="[[The sticker maker with a beach picture, the caption “when the build passes” and an applause sound]]" loading="lazy">
+              </div></div>
+            </div>
+          </article>
+        </div>
+      </div>
+      <div class="grid">
+        <article class="card card--row span-6" id="channels">
+          <h3>[[Follows channels and communities]]</h3>
+          <p>[[Channel updates come with reaction counts and poll tallies; a community's groups sit in one folder.]]</p>
+          <div class="panel panel--flush" data-fx="fluted-glass" data-fx-seed="37">
+            <div class="stage stage--fade-b"><div class="at-rise" style="--ay: 32px">
+              <img class="shot" src="img/channel.webp" width="572" height="480" alt="[[A news channel's updates with their reactions and a poll with its votes]]" loading="lazy">
+            </div></div>
+          </div>
+        </article>
+        <article class="card card--row span-6" id="business">
+          <h3>[[Runs your WhatsApp Business tools]]</h3>
+          <p>[[Edit your profile and hours, send products from your catalog and keep quick replies in step with your phone.]]</p>
+          <div class="panel panel--flush" data-fx="fluted-glass" data-fx-seed="53">
+            <div class="stage stage--fade-b"><div class="at-rise" style="--ay: 32px">
+              <img class="shot" src="img/catalog.webp" width="572" height="440" alt="[[A coffee shop's catalog with six products, their prices, a sale price and one out of stock]]" loading="lazy">
+            </div></div>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section ground-surface g2m" id="compare" style="--g-screen: 100svh" aria-labelledby="compare-h">
+    <div class="wrap">
+      <div class="grid grid--top">
+        <div class="span-6 stat-pair">
+          <div class="section-head">
+            <h2 id="compare-h">[[Chigosapp next to the WhatsApp app]]<sup>1</sup></h2>
+          </div>
+          <div><p class="t-stat t-stat--impact">{=ram_ratio}</p><p class="muted">[[less memory than the WhatsApp app]]</p></div>
+          <div><p class="t-stat t-stat--impact">{=disk_ratio}</p><p class="muted">[[less disk space than the WhatsApp app]]</p></div>
+          <div><p class="t-stat">[[{=procs_us} {#procs_us:process|processes}]]</p><p class="muted">[[against {=procs_them} for the WhatsApp app]]</p></div>
+          <div><p class="t-stat">[[{=threads_us} {#threads_us:thread|threads}]]</p><p class="muted">[[against {=threads_them} for the WhatsApp app]]</p></div>
+          <p class="note"><sup>1</sup> [[Measured on {=measured} on one Windows 11 PC, both apps open at the same time.]] [[Memory: private bytes summed over each app's processes; Chigosapp open {=hours_us} {#hours_us:hour|hours} with a real account and its full history, WhatsApp Desktop {=whatsapp_version} open {=hours_them} {#hours_them:hour|hours} (WhatsApp.Root and {=webview_procs} WebView2 {#webview_procs:process|processes}).]] [[Size: chigosapp.exe, speech-to-text engine included, against WhatsApp's package folder, without the shared WebView2 runtime it also needs.]]</p>
+        </div>
+        <div class="span-6 start-7 compare" role="table" aria-label="[[Memory, size, processes and threads of Chigosapp and the WhatsApp app]]">
+          <div class="compare__row" role="row">
+            <div class="compare__head"><p class="compare__name" role="rowheader">[[Memory with the window open]]</p><span class="gain">[[{=ram_ratio} less]]<small>{=ram_cut}</small></span></div>
+            <dl class="bar bar--us"><dt role="cell">Chigosapp</dt><dd role="cell"><i style="--v: {=ram_bar}"></i><b>{=ram_us}</b></dd></dl>
+            <dl class="bar"><dt role="cell">WhatsApp</dt><dd role="cell"><i style="--v: 80%"></i><b>{=ram_them}</b></dd></dl>
+          </div>
+          <div class="compare__row" role="row">
+            <div class="compare__head"><p class="compare__name" role="rowheader">[[Size on disk]]</p><span class="gain">[[{=disk_ratio} less]]<small>{=disk_cut}</small></span></div>
+            <dl class="bar bar--us"><dt role="cell">Chigosapp</dt><dd role="cell"><i style="--v: {=disk_bar}"></i><b>{=disk_us}</b></dd></dl>
+            <dl class="bar"><dt role="cell">WhatsApp</dt><dd role="cell"><i style="--v: 80%"></i><b>{=disk_them}</b></dd></dl>
+          </div>
+          <div class="compare__row" role="row">
+            <div class="compare__head"><p class="compare__name" role="rowheader">[[Processes]]</p><span class="gain">[[{=procs_ratio} fewer]]<small>{=procs_cut}</small></span></div>
+            <dl class="bar bar--us"><dt role="cell">Chigosapp</dt><dd role="cell"><i style="--v: {=procs_bar}"></i><b>{=procs_us}</b></dd></dl>
+            <dl class="bar"><dt role="cell">WhatsApp</dt><dd role="cell"><i style="--v: 80%"></i><b>{=procs_them}</b></dd></dl>
+          </div>
+          <div class="compare__row" role="row">
+            <div class="compare__head"><p class="compare__name" role="rowheader">[[Threads]]</p><span class="gain">[[{=threads_ratio} fewer]]<small>{=threads_cut}</small></span></div>
+            <dl class="bar bar--us"><dt role="cell">Chigosapp</dt><dd role="cell"><i style="--v: {=threads_bar}"></i><b>{=threads_us}</b></dd></dl>
+            <dl class="bar"><dt role="cell">WhatsApp</dt><dd role="cell"><i style="--v: 80%"></i><b>{=threads_them}</b></dd></dl>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section bg-band bg-bleed" id="tour" style="--g-screen: 100svh" aria-labelledby="tour-h">
+    <div class="wrap">
+      <div class="grid fill">
+        <div class="span-6 tour-col">
+          <div class="section-head">
+            <h2 id="tour-h">[[Statuses, media and settings in one window]]</h2>
+          </div>
+          <div class="tabs" role="tablist" aria-label="[[Parts of Chigosapp]]">
+            <button class="tab" type="button" role="tab" id="tab-status" aria-selected="true" aria-controls="panel-status screen-status">[[See statuses]]</button>
+            <button class="tab" type="button" role="tab" id="tab-media" aria-selected="false" aria-controls="panel-media screen-media">[[Browse media]]</button>
+            <button class="tab" type="button" role="tab" id="tab-starred" aria-selected="false" aria-controls="panel-starred screen-starred">[[Find starred]]</button>
+            <button class="tab" type="button" role="tab" id="tab-communities" aria-selected="false" aria-controls="panel-communities screen-communities">[[Open communities]]</button>
+            <button class="tab" type="button" role="tab" id="tab-privacy" aria-selected="false" aria-controls="panel-privacy screen-privacy">[[Set privacy]]</button>
+          </div>
+          <div role="tabpanel" id="panel-status" aria-labelledby="tab-status"><p>[[Rings show who posted. Photos, videos and texts play full window, with replies and reactions under each one.]]</p></div>
+          <div role="tabpanel" id="panel-media" aria-labelledby="tab-media" hidden><p>[[Photos, videos, documents and links of every chat in one place, searchable, newest or oldest first.]]</p></div>
+          <div role="tabpanel" id="panel-starred" aria-labelledby="tab-starred" hidden><p>[[Stars sync with your phone both ways, and a click shows the message in its chat.]]</p></div>
+          <div role="tabpanel" id="panel-communities" aria-labelledby="tab-communities" hidden><p>[[Each community shows its announcements and groups; join the ones you are not in yet.]]</p></div>
+          <div role="tabpanel" id="panel-privacy" aria-labelledby="tab-privacy" hidden><p>[[Last seen, read receipts and blocked contacts, plus an app lock with a password of your own.]]</p></div>
+        </div>
+        <div class="frame frame--split frame--fill span-6 start-7">
+          <div class="stage stage--fade-br">
+            <div class="at-corner to-edge" id="screen-status" role="tabpanel" aria-labelledby="tab-status" style="--ax: 56px; --ay: 56px; --ax-sm: 16px; --ay-sm: 24px"><img class="shot" src="img/tour-status.webp" width="900" height="820" alt="[[The Status pane: your status, recent updates with green rings and viewed ones]]" loading="lazy"></div>
+            <div class="at-corner to-edge" id="screen-media" role="tabpanel" aria-labelledby="tab-media" hidden style="--ax: 56px; --ay: 56px; --ax-sm: 16px; --ay-sm: 24px"><img class="shot" src="img/tour-media.webp" width="900" height="820" alt="[[The media of all chats, each tile naming who sent it]]" loading="lazy"></div>
+            <div class="at-corner to-edge" id="screen-starred" role="tabpanel" aria-labelledby="tab-starred" hidden style="--ax: 56px; --ay: 56px; --ax-sm: 16px; --ay-sm: 24px"><img class="shot" src="img/tour-starred.webp" width="900" height="820" alt="[[Starred messages from three chats, newest first]]" loading="lazy"></div>
+            <div class="at-corner to-edge" id="screen-communities" role="tabpanel" aria-labelledby="tab-communities" hidden style="--ax: 56px; --ay: 56px; --ax-sm: 16px; --ay-sm: 24px"><img class="shot" src="img/tour-communities.webp" width="900" height="820" alt="[[The Communities section with a community's announcements and two groups]]" loading="lazy"></div>
+            <div class="at-corner to-edge" id="screen-privacy" role="tabpanel" aria-labelledby="tab-privacy" hidden style="--ax: 56px; --ay: 56px; --ax-sm: 16px; --ay-sm: 24px"><img class="shot" src="img/tour-settings.webp" width="900" height="820" alt="[[The Settings list with Privacy open]]" loading="lazy"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="built" aria-labelledby="built-h">
+    <div class="wrap">
+      <div class="grid grid--top">
+        <h2 id="built-h" class="span-6">[[Written in Rust, in one process]]</h2>
+        <div class="span-6 start-7 stack-4">
+          <p class="t-lead">[[whatsapp-rust speaks WhatsApp's multi-device protocol, egui draws every frame on OpenGL, SQLite keeps your chats and whisper.cpp writes out voice notes.]]</p>
+          <p><a class="link" href="https://github.com/Emanuel250YT/chigosapp#build-from-source">[[Build from source]]</a></p>
+        </div>
+      </div>
+      <div class="frame">
+        <div class="dg" data-diagram><script type="application/json">{"layout": "lanes", "alt": "[[WhatsApp's servers feed one session, which runs the chats, the calls and the transcripts side by side inside one process.]]", "curve": "curve", "input": {"label": "WhatsApp", "icon": "ui:globe"}, "core": {"label": "[[Session]]", "icon": "rust"}, "lanes": [{"label": "[[Chats]]", "icon": "ui:message-circle", "meta": "SQLite"}, {"label": "[[Calls]]", "icon": "ui:video", "meta": "[[webcam, screen]]"}, {"label": "[[Transcripts]]", "icon": "ui:mic", "meta": "whisper.cpp"}], "output": {"label": "[[One process]]", "icon": "ui:check", "done": true}}</script></div>
+      </div>
+      <ul class="parts">
+        <li><span class="ic-tile ic-tile--40"><img class="ic ic-28 ic-ink" data-icon="rust" src="assets/icons/rust.svg" alt="Rust" width="28" height="28" loading="lazy"></span><span><strong>Rust</strong><span class="muted">[[The whole program]]</span></span></li>
+        <li><span class="ic-tile ic-tile--40 ic-tile--wide"><img class="ic ic-28 ic-wide" data-icon="opengl" src="assets/icons/opengl.svg" alt="OpenGL" width="28" height="12" loading="lazy"></span><span><strong>[[egui on OpenGL]]</strong><span class="muted">[[Draws every frame]]</span></span></li>
+        <li><span class="ic-tile ic-tile--40 ic-tile--wide"><img class="ic ic-28 ic-wide" data-icon="sqlite" src="assets/icons/sqlite.svg" alt="SQLite" width="28" height="12" loading="lazy"></span><span><strong>SQLite</strong><span class="muted">[[Keeps your chats on disk]]</span></span></li>
+        <li><span class="ic-tile ic-tile--40"><img class="ic ic-28" data-icon="windows" src="assets/icons/windows.svg" alt="Windows" width="28" height="28" loading="lazy"></span><span><strong>Windows</strong><span class="muted">[[Tray, toasts and taskbar badge]]</span></span></li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="section g2m" id="faq" aria-labelledby="faq-h">
+    <div class="wrap">
+      <div class="grid faq-grid">
+      <div class="faq-part">
+        <div class="span-6 stack-4 faq-lead">
+          <h2 id="faq-h">[[Questions]]</h2>
+          <p class="muted">[[Something else, or a bug to report? Ask on GitHub.]]</p>
+          <p><a class="link" href="https://github.com/Emanuel250YT/chigosapp/issues/new">[[Open an issue]]</a></p>
+        </div>
+        <div class="faq span-6 start-7">
+          <div class="faq__item"><h3>[[Can Chigosapp get my account suspended?]]</h3><p>[[It can. Chigosapp is unofficial and not affiliated with WhatsApp or Meta, and using it may break Meta's terms of service. Use it at your own risk.]]</p></div>
+          <div class="faq__item"><h3>[[Are my messages still end-to-end encrypted?]]</h3><p>[[Yes. Chigosapp links as a companion device, and its Signal keys stay on this computer only.]]</p></div>
+        </div>
+      </div>
+      <div class="faq-part faq-rest">
+        <div class="faq span-6 start-7">
+          <div class="faq__item"><h3>[[Does transcription send my voice notes anywhere?]]</h3><p>[[No. whisper.cpp runs on your processor. The 190 MB speech model downloads once, after you agree, and needs a CPU with AVX2.]]</p></div>
+          <div class="faq__item"><h3>[[Why does Windows warn me about Chigosapp?]]</h3><p>[[Its releases are not code-signed for Windows yet. Choose More info, then Run anyway. GitHub Actions builds every release from the public source.]]</p></div>
+        </div>
+          <a class="card repo-card span-6" href="https://github.com/Emanuel250YT/chigosapp"><span class="ic-tile ic-tile--40"><img class="ic ic-28 ic-ink" data-icon="github" src="assets/icons/github.svg" alt="" width="28" height="28" loading="lazy"></span><span><strong>Emanuel250YT/chigosapp</strong><span class="muted">[[Source, releases and issues on GitHub]]</span></span></a>
+      </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer closing footer--statement g2m" id="contact" aria-labelledby="close-h">
+  <div class="wrap">
+    <div class="closing__cta close--word">
+      <div class="section-head--split">
+        <div><h2 id="close-h">[[Download Chigosapp for Windows]]</h2><p class="t-lead">[[Version {=version} for 64-bit Windows 10 and 11. Free and open source under the MIT license.]]</p></div>
+        <a class="btn btn--primary" href="https://github.com/Emanuel250YT/chigosapp/releases/latest">[[Download for Windows]]<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
+      </div>
+      <p class="close__word" aria-hidden="true">Chigosapp</p>
+    </div>
+    <div class="closing__links">
+      <div class="grid">
+        <div class="span-4 stack-4">
+          <a class="nav__logo" href="#top"><img src="img/icon-64.png" alt="" width="24" height="24" loading="lazy">Chigosapp</a>
+          <p class="footer__lede">[[A native WhatsApp client, written in Rust.]]</p>
+        </div>
+        <div class="span-2 footer__col"><h4>[[Product]]</h4><ul><li><a href="#calls">[[Calls]]</a></li><li><a href="#features">[[Features]]</a></li><li><a href="#compare">[[Compare]]</a></li><li><a href="#faq">[[FAQ]]</a></li></ul></div>
+        <div class="span-2 footer__col"><h4>[[Project]]</h4><ul><li><a href="https://github.com/Emanuel250YT/chigosapp/tree/main/src">[[Source code]]</a></li><li><a href="https://github.com/Emanuel250YT/chigosapp/releases">[[Releases]]</a></li><li><a href="https://github.com/Emanuel250YT/chigosapp#build-from-source">[[Build from source]]</a></li></ul></div>
+        <div class="span-2 footer__col"><h4>[[Help]]</h4><ul><li><a href="https://github.com/Emanuel250YT/chigosapp/issues/new">[[Report a bug]]</a></li><li><a href="https://github.com/Emanuel250YT/chigosapp#flags">[[Command-line flags]]</a></li></ul></div>
+        <div class="span-2 footer__col"><h4>[[Built with]]</h4><ul><li><a href="https://github.com/emilk/egui">egui</a></li><li><a href="https://github.com/oxidezap/whatsapp-rust">whatsapp-rust</a></li><li><a href="https://github.com/ggml-org/whisper.cpp">whisper.cpp</a></li></ul></div>
+      </div>
+      <div class="footer__legal">
+        <div class="footer__start"><span>&copy; 2026 Emanuel250YT &nbsp; <a href="https://github.com/Emanuel250YT/chigosapp/blob/main/LICENSE">[[MIT license]]</a></span>
+{=footer_langs}</div>
+        <div class="socials"></div>
+        <span>[[Unofficial, not affiliated with WhatsApp or Meta. Icon artwork by @you_tonnn. Product names and logos are trademarks of their owners.]]</span>
+      </div>
+    </div>
+  </div>
+</footer>
+
+<script type="module" src="assets/system.js"></script>
+<script type="module" src="assets/motion/motion.js"></script>
+<script type="module" src="assets/layout/layout.js"></script>
+<script type="module" src="assets/diagrams/mount.js"></script>
+<script type="module" src="lang.js"></script>
+{=lang_strings}
+</body>
+</html>

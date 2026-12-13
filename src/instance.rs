@@ -298,26 +298,61 @@ mod unix {
         }
     }
 
-    /// The scope's files: in the data folder, or the temporary folder for the demo, which never
-    /// touches a real session's folder.
-    fn files(scope: &str) -> (PathBuf, PathBuf) {
-        let dir = if paths::demo_run() {
-            std::env::temp_dir().join("chigosapp-demo")
+    /// The scope's lock and socket, in [`folder`]. None when no private folder can be had.
+    fn files(scope: &str) -> Option<(PathBuf, PathBuf)> {
+        // Tests stay out of the session's real runtime folder.
+        let runtime = if cfg!(test) {
+            None
         } else {
-            paths::data_dir()
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
         };
-        let _ = std::fs::create_dir_all(&dir);
-        (
+        let dir = folder(runtime, paths::demo_run())?;
+        Some((
             dir.join(format!("{scope}.lock")),
             dir.join(format!("{scope}.sock")),
-        )
+        ))
     }
 
+    /// A folder of this user's alone ([`paths::make_private_dir`], checked at every use), so no
+    /// other user can take the lock first or answer on the socket: `chigosapp` in `runtime`
+    /// (`$XDG_RUNTIME_DIR`, Linux's per-session folder for locks and sockets), else the data
+    /// folder. The demo, which never touches a real session's folder, uses `chigosapp-demo` in
+    /// `runtime`, else `chigosapp-demo-<user id>` in the temporary folder.
+    fn folder(runtime: Option<PathBuf>, demo: bool) -> Option<PathBuf> {
+        let private = |dir: PathBuf| match paths::make_private_dir(&dir) {
+            Ok(()) => Some(dir),
+            Err(error) => {
+                paths::debug_log(&format!("instance: folder not used: {error:#}"));
+                None
+            }
+        };
+        let name = if demo { "chigosapp-demo" } else { "chigosapp" };
+        let runtime = runtime
+            // The specification says to ignore a relative one.
+            .filter(|dir| dir.is_absolute())
+            .and_then(|dir| private(dir.join(name)));
+        if runtime.is_some() {
+            return runtime;
+        }
+        if demo {
+            // SAFETY: getuid has no preconditions and cannot fail.
+            let me = unsafe { libc::getuid() };
+            private(std::env::temp_dir().join(format!("chigosapp-demo-{me}")))
+        } else {
+            private(paths::data_dir())
+        }
+    }
+
+    /// Opens (or makes) the lock file, never through a link someone put in its place.
     fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+
         std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)
     }
 
@@ -380,7 +415,14 @@ mod unix {
     }
 
     pub fn claim(scope: &str) -> Claim {
-        let (lock_path, socket) = files(scope);
+        let Some((lock_path, socket)) = files(scope) else {
+            // Without a private folder there is no safe way to tell; run rather than refuse to
+            // start.
+            return Claim::First(Guard {
+                lock: None,
+                socket: None,
+            });
+        };
         let lock = match open_lock(&lock_path) {
             Ok(lock) => lock,
             Err(error) => {
@@ -459,7 +501,9 @@ mod unix {
 
     /// Asks the running copy to quit and waits until it has. True when none runs any more.
     pub fn quit_running(scope: &str) -> bool {
-        let (lock_path, socket) = files(scope);
+        let Some((lock_path, socket)) = files(scope) else {
+            return false;
+        };
         let Ok(lock) = open_lock(&lock_path) else {
             return false;
         };
@@ -474,6 +518,52 @@ mod unix {
                 let _ = ask(&socket, "quit", SHOW_ANSWER);
                 true
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use crate::instance::unix::{folder, open_lock};
+
+        #[test]
+        fn locks_and_sockets_live_in_private_folders() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mode = |dir: &std::path::Path| {
+                std::fs::metadata(dir).unwrap().permissions().mode() & 0o777
+            };
+            let root =
+                std::env::temp_dir().join(format!("chigosapp-runtime-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            // The runtime folder's own subfolder, closed to others.
+            let dir = folder(Some(root.clone()), false).unwrap();
+            assert_eq!(dir, root.join("chigosapp"));
+            assert_eq!(mode(&dir), 0o700);
+            let demo = folder(Some(root.clone()), true).unwrap();
+            assert_eq!(demo, root.join("chigosapp-demo"));
+            // A link put in the subfolder's place is not followed: the demo goes to a folder of its
+            // own in the temporary folder instead.
+            std::fs::remove_dir(&demo).unwrap();
+            let elsewhere = root.join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &demo).unwrap();
+            let fallback = folder(Some(root.clone()), true).unwrap();
+            assert_ne!(fallback, demo);
+            assert!(fallback.starts_with(std::env::temp_dir()));
+            // SAFETY: getuid has no preconditions and cannot fail.
+            let me = unsafe { libc::getuid() };
+            assert!(fallback.ends_with(format!("chigosapp-demo-{me}")));
+            assert_eq!(mode(&fallback), 0o700);
+            // A relative runtime folder is ignored too.
+            assert_eq!(folder(Some("run".into()), true), Some(fallback));
+            // The lock file is never opened through a link.
+            let target = elsewhere.join("target");
+            std::fs::write(&target, "").unwrap();
+            let link = dir.join("Chigosapp-test.lock");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(open_lock(&link).is_err());
+            std::fs::remove_dir_all(&root).unwrap();
         }
     }
 }

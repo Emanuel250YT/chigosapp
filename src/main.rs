@@ -187,8 +187,24 @@ fn main() -> eframe::Result {
                 }
             } else if demo_login {
                 app.demo = true;
+                // `--demo-login splash` is the start-up screen, `waiting` the link screen before
+                // its code comes.
+                let stage = args
+                    .iter()
+                    .position(|a| a == "--demo-login")
+                    .and_then(|i| args.get(i + 1))
+                    .map(String::as_str);
+                match stage {
+                    Some("splash") => {}
+                    Some("waiting") => app.auth = app::Auth::LoggedOut,
+                    _ => {
+                        app.auth = app::Auth::LoggedOut;
+                        app.qr = Some(demo::QR.to_owned());
+                    }
+                }
+            } else if !session::session_path().exists() {
+                // Nothing linked: the link screen at once, its code comes within a second or two.
                 app.auth = app::Auth::LoggedOut;
-                app.qr = Some(demo::QR.to_owned());
             }
             app.screenshot = screenshot;
             app.no_focus = args.iter().any(|a| a == "--no-focus");

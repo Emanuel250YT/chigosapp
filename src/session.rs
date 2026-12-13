@@ -514,12 +514,13 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
         move || index_gifs(&db, &out)
     });
     tokio::spawn(status::keep_tidy(db.clone(), out.clone()));
+    let mut last_logout: Option<std::time::Instant> = None;
     loop {
         match connect_once(&db, &out, &mut commands).await {
             Ok(Ended::LoggedOut) => {
                 paths::debug_log("session: logged out, starting over");
                 let _ = db.wipe();
-                remove_session_files(&session_path());
+                forget_session(&session_path()).await;
                 let _ = std::fs::remove_dir_all(media_dir());
                 let _ = std::fs::remove_dir_all(avatar_dir());
                 let _ = std::fs::remove_dir_all(paths::stickers_dir());
@@ -527,6 +528,12 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
                 stickers::mark_synced();
                 lists::mark_synced();
                 out.send(Event::LoggedOut);
+                // Whatever goes wrong, a refused start never asks the server every few seconds.
+                if last_logout.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60)) {
+                    paths::debug_log("session: logged out again within a minute, waiting");
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                }
+                last_logout = Some(std::time::Instant::now());
             }
             Ok(Ended::Closed) => return,
             Ok(Ended::Stopped) => {
@@ -611,6 +618,39 @@ fn remove_session_files(path: &Path) {
         file.push(suffix);
         let _ = std::fs::remove_file(PathBuf::from(file));
     }
+}
+
+/// Forgets the linked device for good, so the next start links anew with a QR code.
+///
+/// whatsapp-rust's logout keeps the keys (it does not reset its store), and Windows refuses to
+/// delete the file while a handle of the client that just ended is still open. The old keys then
+/// stayed: every start was refused (401) and no new code ever came. Deleting is retried for a
+/// moment; a store that is still there is reset in place (fresh keys, nothing of the account).
+async fn forget_session(path: &Path) {
+    for _ in 0..10 {
+        remove_session_files(path);
+        if !path.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    match reset_session(path).await {
+        Ok(()) => paths::debug_log("session: store still open, reset in place"),
+        Err(error) => paths::debug_log(&format!("session: store not reset: {error:#}")),
+    }
+}
+
+async fn reset_session(path: &Path) -> Result<()> {
+    let store = SqliteStore::open(path.to_string_lossy().as_ref())
+        .await
+        .context("open session store")?;
+    // `SqliteStore::open` is account 1.
+    store
+        .database()
+        .reset_device(1)
+        .await
+        .context("reset session store")?;
+    Ok(())
 }
 
 enum Ended {
@@ -719,9 +759,14 @@ async fn connect_once(
         let report = handle.shutdown().await;
         paths::debug_log(&format!("session: shut down: {:?}", report.run));
     }
-    for worker in workers {
+    for worker in &workers {
         worker.abort();
     }
+    // Wait for them to let go of the client (and its store's open file: see `forget_session`).
+    for worker in workers {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), worker).await;
+    }
+    drop(client);
     Ok(ended)
 }
 

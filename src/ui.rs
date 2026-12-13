@@ -343,24 +343,32 @@ fn notice(app: &mut App, ui: &mut Ui) {
         });
 }
 
+/// While the session starts: the logo alone.
 fn splash(app: &App, ui: &mut Ui) {
     let _ = app;
     let rect = ui.max_rect();
     ui.painter().rect_filled(rect, 0.0, theme::BAR);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "Chigosapp",
-        theme::bold(28.0),
-        theme::ACCENT,
+    let logo = logo(ui.ctx());
+    egui::Image::new(&logo).paint_at(
+        ui,
+        Rect::from_center_size(rect.center(), vec2(120.0, 120.0)),
     );
-    ui.painter().text(
-        rect.center() + vec2(0.0, 30.0),
-        Align2::CENTER_CENTER,
-        t!("Connecting…"),
-        FontId::proportional(14.0),
-        theme::MUTED,
+}
+
+/// The app's icon (white lines on transparency) as a texture, made once.
+fn logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::unique("chigosapp-logo");
+    if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return texture;
+    }
+    let icon = crate::icon();
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
     );
+    let texture = ctx.load_texture("chigosapp-logo", image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+    texture
 }
 
 // ---- Linking -------------------------------------------------------------------------------
@@ -368,15 +376,14 @@ fn splash(app: &App, ui: &mut Ui) {
 fn login_view(app: &mut App, ui: &mut Ui) {
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, theme::BAR);
-    let card = Rect::from_center_size(
-        full.center(),
+    // No card around it: the steps and the code sit on the window itself.
+    let inner = Rect::from_center_size(
+        full.center() - vec2(0.0, 24.0),
         vec2(
-            860.0f32.min(full.width() - 40.0),
-            520.0f32.min(full.height() - 40.0),
+            780.0f32.min(full.width() - 80.0),
+            340.0f32.min(full.height() - 120.0),
         ),
     );
-    ui.painter().rect_filled(card, 16.0, theme::LIST);
-    let inner = card.shrink2(vec2(48.0, 44.0));
     let qr_side = 264.0;
     let text_rect = Rect::from_min_max(
         inner.min,
@@ -436,14 +443,17 @@ fn login_view(app: &mut App, ui: &mut Ui) {
         };
         app.pair_error = None;
     }
-    // Wrapped to the card, growing upwards, so a longer language stays inside it.
+    // At the foot of the window, centred, growing upwards when a longer language wraps it.
     let foot = ui.painter().layout(
         t!("Unofficial client, not affiliated with WhatsApp or Meta. Messages stay end-to-end encrypted.").to_owned(),
         FontId::proportional(12.0),
         theme::FAINT,
         inner.width(),
     );
-    let foot_pos = pos2(text_rect.left(), inner.bottom() - 8.0 - foot.size().y);
+    let foot_pos = pos2(
+        full.center().x - foot.size().x / 2.0,
+        full.bottom() - 28.0 - foot.size().y,
+    );
     ui.painter().galley(foot_pos, foot, theme::FAINT);
 
     match app.link_mode {
@@ -457,17 +467,23 @@ fn login_view(app: &mut App, ui: &mut Ui) {
 }
 
 fn qr_panel(app: &mut App, ui: &mut Ui, rect: Rect) {
-    ui.painter().rect_filled(rect, 12.0, Color32::WHITE);
     let Some(code) = app.qr.clone() else {
+        // No empty white square while it comes: a spinner on the window itself.
+        egui::Spinner::new()
+            .size(32.0)
+            .color(theme::MUTED)
+            .paint_at(ui, Rect::from_center_size(rect.center(), vec2(32.0, 32.0)));
         ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
+            rect.center() + vec2(0.0, 36.0),
+            Align2::CENTER_TOP,
             t!("Getting a code…"),
             FontId::proportional(14.0),
-            Color32::DARK_GRAY,
+            theme::MUTED,
         );
         return;
     };
+    // The code keeps its white ground: phones read it far better dark on light.
+    ui.painter().rect_filled(rect, 12.0, Color32::WHITE);
     let texture = match &app.qr_texture {
         Some((for_code, texture)) if *for_code == code => texture.clone(),
         _ => {

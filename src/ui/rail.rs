@@ -154,6 +154,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ),
     ];
     for (section, icon, label, badge) in middle {
+        // Business tools only for a business account (`crate::business`).
+        if section == Section::Business && !app.business.shown() {
+            continue;
+        }
         button(app, ui, pos2(x, y), section, icon, label, badge);
         y += step;
     }

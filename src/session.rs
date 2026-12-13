@@ -29,6 +29,7 @@ use crate::paths;
 use crate::share::{Card, Place};
 
 mod autodownload;
+mod business;
 mod chat_actions;
 mod lists;
 mod pins;
@@ -148,6 +149,8 @@ pub enum Command {
     },
     /// Voice messages: sending a recording, and "recording audio…" meanwhile.
     Voice(VoiceCommand),
+    /// The business tools: profile, catalog, orders, quick replies.
+    Business(crate::business::BusinessCommand),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -166,6 +169,7 @@ impl Command {
                 | Command::FetchSticker(_)
                 | Command::Status(_)
         ) || matches!(self, Command::Voice(voice) if voice.is_background())
+            || matches!(self, Command::Business(business) if business.is_background())
     }
 }
 
@@ -286,6 +290,8 @@ pub enum Event {
     Lists,
     /// A message was pinned or unpinned in this chat (`None`: in any chat).
     Pins(Option<ChatId>),
+    /// The business tools' answers and changes.
+    Business(crate::business::BusinessEvent),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,6 +511,10 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
     if !lists::synced() && db.chats().map(|c| c.is_empty()).unwrap_or(true) {
         lists::mark_synced();
     }
+    // And for quick replies.
+    if !business::synced() && db.chats().map(|c| c.is_empty()).unwrap_or(true) {
+        business::mark_synced();
+    }
     tokio::task::spawn_blocking({
         let (db, out) = (db.clone(), out.clone());
         move || pins::scan_stored(&db, &out)
@@ -527,6 +537,7 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
                 mark_contacts_repaired();
                 stickers::mark_synced();
                 lists::mark_synced();
+                business::mark_synced();
                 out.send(Event::LoggedOut);
                 // Whatever goes wrong, a refused start never asks the server every few seconds.
                 if last_logout.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60)) {
@@ -892,6 +903,7 @@ impl Ingest {
                         stickers::sync_favorites(&client).await;
                     }
                     ingest.sync_lists(&client).await;
+                    ingest.check_business(&client).await;
                 });
             }
             Event_::PairSuccess(_) => {
@@ -1087,6 +1099,7 @@ impl Ingest {
             Event_::LabelEditUpdate(_)
             | Event_::LabelAssociationUpdate(_)
             | Event_::FavoritesUpdate(_) => self.list_event(client, event).await,
+            Event_::QuickReplyUpdate(_) => self.business_event(event).await,
             Event_::RemoveRecentStickerUpdate(update) => {
                 let sent = update.action.last_sticker_sent_ts;
                 let _ = self
@@ -1727,6 +1740,7 @@ impl Ingest {
                 self.pin_command(client, &chat, &target, pin).await
             }
             Command::Voice(command) => self.voice_command(client, command).await,
+            Command::Business(command) => self.business_command(client, command).await,
             Command::StickerSound { chat, id } => {
                 let result = self
                     .sticker_sound(client, &chat, &id)

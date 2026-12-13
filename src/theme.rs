@@ -124,6 +124,14 @@ pub mod glyph {
     pub const BULB: &str = "\u{EA80}";
     pub const SYMBOLS: &str = "\u{ED58}";
     pub const FLAG: &str = "\u{E7C1}";
+    // The business tools (checked in Segoe Fluent Icons).
+    pub const STORE: &str = "\u{E719}";
+    pub const TAG: &str = "\u{E8EC}";
+    pub const ORDERS: &str = "\u{EADF}";
+    pub const LIST: &str = "\u{E8FD}";
+    pub const BROADCAST: &str = "\u{E95A}";
+    pub const LIGHTNING: &str = "\u{E945}";
+    pub const HELP: &str = "\u{E9CE}";
 }
 
 pub fn icon(size: f32) -> FontId {

@@ -1,5 +1,6 @@
 //! `--demo`: made-up chats in an in-memory store, for screenshots and UI work without an account.
 
+pub mod business;
 pub mod docs;
 mod lists;
 mod status;
@@ -841,6 +842,7 @@ pub fn fill(db: &Db) {
     });
     let _ = db.write(status::fill);
     lists::fill(db);
+    business::fill(db);
 }
 
 /// Puts the window in the state screenshots show: linked, a chat open, someone typing.
@@ -919,6 +921,9 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             crate::ui::chat_menu::demo(app, scene, chat);
         }
         Some(scene @ ("lists" | "list" | "list-editor")) => crate::ui::lists::demo(app, scene),
+        Some(scene) if scene.starts_with("business") || scene == "quick-reply-picker" => {
+            business::enter(app, ctx, scene)
+        }
         Some("status") => status::pane(app),
         Some("me") => app.open_my_profile(),
         Some("status-viewer") => status::viewer(app),

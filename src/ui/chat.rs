@@ -1603,6 +1603,8 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
         app.expressions.close();
         app.focus_composer = true;
     }
+    // "/" and a shortcut: the quick replies, which take Enter, the arrows and Esc first.
+    crate::ui::business::quick_reply_picker(app, ui, chat_id);
     let replying = app.reply_to.is_some();
     if let Some(reply) = app.reply_to.clone() {
         let mut close = false;

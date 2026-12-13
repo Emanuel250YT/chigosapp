@@ -24,6 +24,7 @@ pub mod chat_menu;
 mod chats_header;
 pub mod communities;
 mod docview;
+pub mod edits;
 pub mod expressions;
 mod formatting;
 mod gallery;
@@ -91,6 +92,7 @@ impl eframe::App for App {
         confirm_logout(self, &ui.ctx().clone());
         chat_menu::confirm(self, &ui.ctx().clone());
         select::confirm(self, &ui.ctx().clone());
+        edits::delete_dialog(self, &ui.ctx().clone());
         start::dialog(self, &ui.ctx().clone());
         lists::dialogs(self, &ui.ctx().clone());
         business::dialogs(self, &ui.ctx().clone());

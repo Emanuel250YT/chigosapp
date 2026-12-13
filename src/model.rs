@@ -331,6 +331,8 @@ pub struct Message {
     pub quote: Option<Quote>,
     pub reactions: Vec<Reaction>,
     pub edited: bool,
+    /// Marked forwarded by whoever sent it on (WhatsApp edits only what we wrote ourselves).
+    pub forwarded: bool,
     pub mentions: Vec<String>,
     /// The link preview the sender's phone attached to a text message (never fetched here).
     pub link: Option<Arc<LinkPreview>>,

@@ -16,6 +16,10 @@ The first public release.
 - Chats: WhatsApp formatting while you type, replies, reactions, edits and deletions, mentions,
   pinned messages, disappearing messages, starred messages, search inside a chat (Ctrl+F) and
   across Media, Docs and Links.
+- Editing your messages: "Edit" in a message's menu, or Up arrow in an empty message box, changes
+  a text or a photo's or video's caption for 15 minutes after sending, and it shows as edited for
+  everyone. "Delete" offers "Delete for me" and, for two days, "Delete for everyone", also on the
+  members' messages in groups you admin. A reply to an edited message quotes its new text.
 - Photos, videos, GIFs, voice notes, audio, documents (PDFs and text files open inside the app),
   stickers (favorites from the phone, a sticker maker, sound stickers), locations, contacts and
   polls. Photos and stickers download as they arrive; expired media is asked from the phone again.

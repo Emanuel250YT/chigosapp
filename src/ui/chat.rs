@@ -1041,7 +1041,15 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
     if response.hovered() && (row.is_some() || media_rect.is_some()) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    response.context_menu(|ui| message_menu(app, ui, m));
+    if app.edits.demo_menu.as_deref() == Some(m.id.as_str()) {
+        // The demo's open menu (`--demo-chat message-menu`), up and left of the bubble.
+        egui::Popup::menu(&response)
+            .open(true)
+            .at_position(pos2(rect.left() - 220.0, rect.top() - 230.0))
+            .show(|ui| message_menu(app, ui, m));
+    } else {
+        response.context_menu(|ui| message_menu(app, ui, m));
+    }
     if let Some(player) = player {
         player.context_menu(|ui| message_menu(app, ui, m));
     }
@@ -1468,14 +1476,15 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
             }
         });
         ui.separator();
-        if ui
-            .button(format!("{}  {}", glyph::REPLY, t!("Reply")))
-            .clicked()
-        {
+        let reply = crate::ui::icon_text(ui, glyph::REPLY, t!("Reply"), None, true);
+        if ui.button(reply).clicked() {
+            // A reply is not an edit: an edit going on ends, its draft back in the box.
+            app.end_edit();
             app.reply_to = Some(m.clone());
             app.focus_composer = true;
             ui.close();
         }
+        crate::ui::edits::edit_entry(app, ui, m);
     }
     let text = match &m.body {
         Body::Text(text) => Some(crate::i18n::shown(text).into_owned()),
@@ -1524,6 +1533,7 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
     }
     crate::ui::voice::menu_entry(app, ui, m);
     crate::ui::starred::menu_entry(app, ui, m);
+    crate::ui::edits::delete_entry(app, ui, m);
     ui.separator();
     let when = Local
         .timestamp_opt(m.ts, 0)
@@ -1570,8 +1580,8 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
     if crate::ui::channels::footer(app, ui, chat_id) {
         return;
     }
-    // Escape closes the expressions panel first, then the reply, and only then the pending
-    // files (the viewer, drawn over everything, takes it before all of them).
+    // Escape closes the expressions panel first, then the edit or the reply, and only then the
+    // pending files (the viewer, drawn over everything, takes it before all of them).
     if app.expressions.is_open_in(chat_id)
         && app.viewer.is_none()
         && app.photo.is_none()
@@ -1582,8 +1592,12 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
     }
     // "/" and a shortcut: the quick replies, which take Enter, the arrows and Esc first.
     crate::ui::business::quick_reply_picker(app, ui, chat_id);
+    let id = composer_id(chat_id);
+    // Up arrow in the empty box edits our last message; the bar above says what is edited.
+    crate::ui::edits::up_arrow(app, ui, chat_id, id);
+    let editing = crate::ui::edits::edit_bar(app, ui, chat_id);
     let replying = app.reply_to.is_some();
-    if let Some(reply) = app.reply_to.clone() {
+    if let Some(reply) = app.reply_to.clone().filter(|_| !editing) {
         let mut close = false;
         Frame::new()
             .fill(theme::INPUT)
@@ -1628,22 +1642,29 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
         }
         ui.add_space(6.0);
     }
-    attachments(app, ui, chat_id, replying);
+    // Files waiting to be sent stay aside while a message is edited.
+    if !editing {
+        attachments(app, ui, chat_id, replying);
+    }
     if crate::ui::voice::recording_bar(app, ui, chat_id) {
         return;
     }
-    let id = composer_id(chat_id);
     let mut send = false;
-    // Enter, or Ctrl+Enter (Settings > Chats > Enter is send).
-    if ui.memory(|m| m.has_focus(id)) && crate::settings::send_key(ui) {
+    // Enter, or Ctrl+Enter (Settings > Chats > Enter is send); not while a dialog is open.
+    if ui.memory(|m| m.has_focus(id))
+        && !crate::ui::edits::dialog_open(app)
+        && crate::settings::send_key(ui)
+    {
         send = true;
     }
     let mut draft = app.drafts.remove(chat_id).unwrap_or_default();
-    let has_files = app.pending.contains_key(chat_id);
+    let has_files = !editing && app.pending.contains_key(chat_id);
     let mut changed = crate::ui::formatting::shortcuts(ui, id, &mut draft);
     ui.horizontal(|ui| {
         crate::ui::expressions::button(app, ui, chat_id);
-        crate::ui::attach::button(app, ui);
+        if !editing {
+            crate::ui::attach::button(app, ui);
+        }
         let send_room = 46.0;
         Frame::new()
             .fill(theme::INPUT)
@@ -1679,27 +1700,39 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
                             response.request_focus();
                             app.focus_composer = false;
                         }
+                        crate::ui::edits::place_cursor(app, ui.ctx(), id, &draft);
                     });
             });
         let active = has_files || !draft.trim().is_empty();
-        if !active {
+        if !active && !editing {
             // Nothing to send: the microphone records a voice message instead.
             crate::ui::voice::mic_button(app, ui, chat_id);
             return;
         }
-        let (rect, response) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
+        let sense = if active {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let (rect, response) = ui.allocate_exact_size(vec2(40.0, 40.0), sense);
         ui.painter().circle_filled(
             rect.center(),
             20.0,
             if active { theme::ACCENT } else { theme::INPUT },
         );
+        // An edit is saved with a tick, as on the phone.
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
-            glyph::SEND,
+            if editing { glyph::CHECK } else { glyph::SEND },
             theme::icon(16.0),
             if active { theme::CHAT } else { theme::MUTED },
         );
+        let response = if editing {
+            response.on_hover_text(t!("Save"))
+        } else {
+            response
+        };
         if response.clicked() {
             send = true;
         }
@@ -1707,10 +1740,13 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
     if !draft.is_empty() {
         app.drafts.insert(chat_id.to_owned(), draft);
     }
-    if changed {
+    // An edit says nothing while it is typed.
+    if changed && !editing {
         app.typed();
     }
-    if send {
+    if send && editing {
+        app.save_edit();
+    } else if send {
         app.send_draft();
         app.focus_composer = true;
     }

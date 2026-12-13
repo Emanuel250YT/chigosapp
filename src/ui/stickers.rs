@@ -304,18 +304,15 @@ fn cell(app: &mut App, ui: &mut Ui, sticker: &Sticker, chat_id: &str, section: S
             send(app, chat_id, &sticker.hash);
             ui.close();
         }
-        if ui.button(favorite_label(sticker.favorite)).clicked() {
+        if ui.button(favorite_label(ui, sticker.favorite)).clicked() {
             set_favorite(app, &sticker.hash, !sticker.favorite);
             ui.close();
         }
         if sticker.origin == Origin::Created && section == Section::Created {
             ui.separator();
-            if ui
-                .button(
-                    RichText::new(format!("{}  {}", glyph::DELETE, t!("Delete"))).color(theme::RED),
-                )
-                .clicked()
-            {
+            let text =
+                crate::ui::icon_text(ui, glyph::DELETE, t!("Delete"), Some(theme::RED), true);
+            if ui.button(text).clicked() {
                 delete(app, sticker);
                 ui.close();
             }
@@ -523,7 +520,7 @@ pub fn menu_entry(app: &mut App, ui: &mut Ui, m: &Message) {
     };
     let stored = app.db.sticker(&found.hash).ok().flatten();
     let favorite = stored.as_ref().is_some_and(|s| s.favorite);
-    if ui.button(favorite_label(favorite)).clicked() {
+    if ui.button(favorite_label(ui, favorite)).clicked() {
         // The store files every sticker it stores a message of; one from before it did may
         // be missing.
         if stored.is_none() {
@@ -542,11 +539,17 @@ pub fn menu_entry(app: &mut App, ui: &mut Ui, m: &Message) {
 }
 
 /// The menu entry that adds a sticker to the favorites or takes it out, with its star.
-fn favorite_label(favorite: bool) -> String {
+fn favorite_label(ui: &Ui, favorite: bool) -> egui::text::LayoutJob {
     if favorite {
-        format!("{}  {}", glyph::STAR_FILLED, t!("Remove from favorites"))
+        crate::ui::icon_text(
+            ui,
+            glyph::STAR_FILLED,
+            t!("Remove from favorites"),
+            None,
+            true,
+        )
     } else {
-        format!("{}  {}", glyph::STAR, t!("Add to favorites"))
+        crate::ui::icon_text(ui, glyph::STAR, t!("Add to favorites"), None, true)
     }
 }
 
@@ -1193,11 +1196,17 @@ fn listen(ctx: &egui::Context, clip: &SoundClip) -> Option<Voice> {
 fn saved_view(ui: &mut Ui, saved: &Saved, chat_title: &str) -> MakerAction {
     let mut action = MakerAction::None;
     ui.add_space(30.0);
-    ui.label(
-        RichText::new(format!("{}  {}", glyph::CHECK, t!("Saved to Created")))
-            .font(theme::bold(16.0))
-            .color(theme::BRIGHT),
-    );
+    // The tick from the icon font: the text fonts lack it.
+    let mut heading = egui::text::LayoutJob::default();
+    let format = |font_id: egui::FontId| egui::TextFormat {
+        font_id,
+        color: theme::BRIGHT,
+        valign: egui::Align::Center,
+        ..Default::default()
+    };
+    heading.append(glyph::CHECK, 0.0, format(theme::icon(15.0)));
+    heading.append(t!("Saved to Created"), 10.0, format(theme::bold(16.0)));
+    ui.label(heading);
     let size = (saved.bytes as f32 / 1024.0).ceil();
     let detail = match (saved.animated, saved.sound) {
         (_, true) => t!("{size} KB · animated, with sound", size = size),

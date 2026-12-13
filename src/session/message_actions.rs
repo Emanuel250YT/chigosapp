@@ -1,13 +1,16 @@
-//! What the starred view and the media of every chat do to stored messages: starring and
-//! unstarring (app state, so the phone follows, and the phone's own stars and history sync's
-//! applied here), deleting for me (here and on the phone, both ways) and forwarding (each file
-//! uploaded again, never sent by its old media reference).
+//! What the window does to stored messages: starring and unstarring (app state, so the phone
+//! follows, and the phone's own stars and history sync's applied here), deleting for me (here and
+//! on the phone, both ways), editing ours and deleting for everyone (ours, or a member's in a
+//! group we admin), and forwarding (each file uploaded again, never sent by its old media
+//! reference).
 
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore::types::message::AddressingMode;
 use whatsapp_rust::waproto::whatsapp as wa;
+use whatsapp_rust::{GroupMetadata, GroupParticipant};
 
 use crate::model::{Body, ChatId, ChatKind, Message};
 use crate::paths;
@@ -29,6 +32,16 @@ pub enum MessageCommand {
         targets: Vec<ChatId>,
         items: Vec<(ChatId, String)>,
     },
+    /// Edits our message: a text's new text, or a photo's or video's new caption.
+    Edit {
+        chat: ChatId,
+        id: String,
+        text: String,
+    },
+    /// Deletes a message for everyone: ours, or a member's in a group we admin.
+    Revoke { chat: ChatId, id: String },
+    /// Whether we admin a group, for the delete dialog: answered with [`Event::GroupAdmin`].
+    CheckAdmin { chat: ChatId },
 }
 
 /// The error a command reports: the app's own words only. The library's errors may name people
@@ -65,7 +78,144 @@ impl Ingest {
                 self.forward(client, &targets, &items).await;
                 Ok(())
             }
+            MessageCommand::Edit { chat, id, text } => self.edit(client, &chat, &id, &text).await,
+            MessageCommand::Revoke { chat, id } => self.revoke(client, &chat, &id).await,
+            MessageCommand::CheckAdmin { chat } => {
+                let admin = match chat.parse::<Jid>() {
+                    Ok(jid) => match client.groups().fetch_metadata(&jid).await {
+                        Ok(group) => we_admin(client, &group),
+                        Err(_) => {
+                            paths::debug_log("edits: a group's admins could not be read");
+                            false
+                        }
+                    },
+                    Err(_) => false,
+                };
+                self.out.send(Event::GroupAdmin { chat, admin });
+                Ok(())
+            }
         }
+    }
+
+    /// Sends an edit of our message and keeps it, so the message reads "edited" with its new
+    /// text here, in the chat list and in searches.
+    async fn edit(&self, client: &Client, chat: &str, id: &str, text: &str) -> Result<()> {
+        let stored = self
+            .db
+            .message(chat, id)?
+            .context(said!("the message is not here"))?;
+        if !crate::edits::may_send_edit(&stored, crate::paths::now_secs()) {
+            return Err(plain(said!("This message can no longer be edited")));
+        }
+        let raw = self
+            .db
+            .raw(chat, id)?
+            .context(said!("the message is not here"))?;
+        let content = crate::edits::edit_content(&raw, text);
+        let jid: Jid = chat.parse().context("chat id")?;
+        let reference = MessageRef::new(&jid, MessageId::new(id)?, None, true)?;
+        let request = whatsapp_rust::EditRequest::new(reference, content.clone());
+        if client.edit_message(request).await.is_err() {
+            // The library's error may name the chat: the log gets a fixed line.
+            paths::debug_log("edits: an edit was not sent");
+            return Err(plain(said!("Could not edit the message")));
+        }
+        self.db.write(|b| b.set_edit(chat, id, &content))?;
+        paths::debug_log("edits: a message was edited");
+        self.out.send(Event::Changed {
+            chat: chat.to_owned(),
+            id: id.to_owned(),
+        });
+        self.out.send(Event::ChatChanged);
+        Ok(())
+    }
+
+    /// Deletes a message for everyone: ours with a sender revoke, a member's in a group we admin
+    /// with an admin revoke naming its author as the group addresses them. It then shows as
+    /// deleted here, as revokes that arrive do.
+    async fn revoke(&self, client: &Client, chat: &str, id: &str) -> Result<()> {
+        let stored = self
+            .db
+            .message(chat, id)?
+            .context(said!("the message is not here"))?;
+        let now = crate::paths::now_secs();
+        let jid: Jid = chat.parse().context("chat id")?;
+        let sent = if stored.from_me {
+            if !crate::edits::can_revoke(&stored, now, false) {
+                return Err(plain(said!(
+                    "This message can no longer be deleted for everyone"
+                )));
+            }
+            let reference = MessageRef::new(&jid, MessageId::new(id)?, None, true)?;
+            client.revoke_message(&reference).await.map(|_| ())
+        } else {
+            let mut group = client
+                .groups()
+                .fetch_metadata(&jid)
+                .await
+                .map_err(|_| plain(said!("Could not delete the message for everyone")))?;
+            if !we_admin(client, &group) {
+                return Err(plain(said!(
+                    "Only group admins can delete other people's messages"
+                )));
+            }
+            if !crate::edits::can_revoke(&stored, now, true) {
+                return Err(plain(said!(
+                    "This message can no longer be deleted for everyone"
+                )));
+            }
+            client
+                .groups()
+                .resolve_participant_addresses(&mut group)
+                .await;
+            let author = match author_in(&group, &stored.sender) {
+                Some(author) => author,
+                None => {
+                    self.author_by_lookup(client, &group, &stored.sender)
+                        .await?
+                }
+            };
+            client
+                .revoke_message_raw(
+                    jid.clone(),
+                    id.to_owned(),
+                    whatsapp_rust::RevokeType::Admin {
+                        original_sender: author,
+                    },
+                )
+                .await
+                .map(|_| ())
+        };
+        if sent.is_err() {
+            paths::debug_log("edits: a deletion for everyone was not sent");
+            return Err(plain(said!("Could not delete the message for everyone")));
+        }
+        self.db.write(|b| b.set_deleted(chat, id))?;
+        paths::debug_log("edits: a message was deleted for everyone");
+        self.out.send(Event::Changed {
+            chat: chat.to_owned(),
+            id: id.to_owned(),
+        });
+        self.out.send(Event::ChatChanged);
+        Ok(())
+    }
+
+    /// The author of a message whose sender left the group: their number, or in a group that
+    /// addresses people by LID their LID as the library knows it.
+    async fn author_by_lookup(
+        &self,
+        client: &Client,
+        group: &GroupMetadata,
+        sender: &str,
+    ) -> Result<Jid> {
+        let jid: Jid = sender.parse().context("sender id")?;
+        if group.addressing_mode == AddressingMode::Lid
+            && !jid.is_lid()
+            && let Ok(Some(entry)) = client.get_lid_pn_entry(&jid).await
+        {
+            return format!("{}@lid", entry.lid).parse().context("lid");
+        }
+        Ok(jid)
     }
 
     /// The reference app-state actions name a stored message by: the chat as the phone names
@@ -293,6 +443,60 @@ impl Ingest {
         message.set_context_info(context);
         Ok(message)
     }
+}
+
+/// Whether one of a group's members is us, by number or by LID.
+fn is_us(member: &GroupParticipant, ours: &[String]) -> bool {
+    [
+        Some(&member.jid),
+        member.phone_number.as_ref(),
+        member.lid.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|jid| ours.iter().any(|user| jid.user == user.as_str()))
+}
+
+/// Whether we admin the group (or created it).
+fn we_admin(client: &Client, group: &GroupMetadata) -> bool {
+    let ours: Vec<String> = [client.pn(), client.lid()]
+        .into_iter()
+        .flatten()
+        .map(|jid| jid.user.to_string())
+        .collect();
+    !ours.is_empty()
+        && group
+            .participants
+            .iter()
+            .any(|member| member.is_admin() && is_us(member, &ours))
+}
+
+/// A message's author as the group addresses its members (`addressing_mode`): an admin revoke
+/// names the author exactly as the deleted message's key did, its LID in a LID group, its number
+/// otherwise. `sender` is the author as stored (by number when known).
+fn author_in(group: &GroupMetadata, sender: &str) -> Option<Jid> {
+    let user = crate::model::jid_user(sender);
+    let member = group.participants.iter().find(|member| {
+        [
+            Some(&member.jid),
+            member.phone_number.as_ref(),
+            member.lid.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|jid| jid.user == user)
+    })?;
+    let author = match group.addressing_mode {
+        AddressingMode::Lid => member
+            .lid
+            .clone()
+            .or_else(|| member.jid.is_lid().then(|| member.jid.clone())),
+        AddressingMode::Pn => member
+            .phone_number
+            .clone()
+            .or_else(|| (!member.jid.is_lid()).then(|| member.jid.clone())),
+    }?;
+    Some(author.to_non_ad())
 }
 
 /// A star history sync names: the message is starred unless a change was synced already.

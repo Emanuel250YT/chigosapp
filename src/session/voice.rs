@@ -97,7 +97,7 @@ impl Ingest {
             .context(said!("upload the voice message"))?;
         let message = voice_message(&Uploaded::from(&upload), &encoded);
         let message = match quote {
-            Some(quote) => self.quoting(chat, &quote, message)?,
+            Some(quote) => self.quoting(client, chat, &quote, message).await?,
             None => message,
         };
         let id = client.generate_message_id();

@@ -60,6 +60,9 @@ pub struct List {
     pub busy: bool,
     /// Asked for at least once (for the current search and order).
     pub asked: bool,
+    /// How many items it held before the hidden window let them go: asked for again at once,
+    /// so the list comes back as far as it was scrolled.
+    kept: usize,
     cursor: Option<Cursor>,
     generation: u64,
 }
@@ -214,6 +217,23 @@ impl Gallery {
             .collect()
     }
 
+    /// The window hid: the lists' messages leave memory. Shown again, the gallery reads them
+    /// again (as many as there were). Not in select mode, where the picks point into them.
+    pub fn let_go(&mut self) {
+        if self.selecting || !self.saving.is_empty() {
+            return;
+        }
+        for list in &mut self.lists {
+            list.kept = list.kept.max(list.items.len());
+            list.items = Vec::new();
+            list.cursor = None;
+            list.more = false;
+            list.busy = false;
+            list.asked = false;
+            list.generation += 1;
+        }
+    }
+
     /// Takes messages deleted for me out of the lists and the picks.
     pub fn forget(&mut self, chat: &str, ids: &[String]) {
         for list in &mut self.lists {
@@ -296,6 +316,7 @@ impl App {
                             );
                         } else {
                             list.items = items;
+                            list.kept = 0;
                         }
                         list.cursor = cursor;
                         list.more = more;
@@ -328,7 +349,7 @@ impl App {
         let tab = gallery.tab;
         let list = &gallery.lists[tab.slot()];
         if !list.asked || (refresh && !list.busy) {
-            let limit = list.items.len().max(PAGE);
+            let limit = list.items.len().max(list.kept).max(PAGE);
             self.ask_page(&mut gallery, tab, None, limit);
         }
         self.save_downloaded(&mut gallery);
@@ -667,5 +688,33 @@ mod tests {
         std::fs::write(dir.join("notes"), b"x").unwrap();
         assert_eq!(free_name(&dir, "notes"), dir.join("notes (2)"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_hidden_window_lets_go_of_the_lists_and_reads_them_again() {
+        use crate::ui::tests::Window;
+        let mut window = Window::demo();
+        crate::ui::rail::go(&mut window.app, crate::app::Section::Media);
+        let loaded = |window: &Window| {
+            window
+                .app
+                .gallery
+                .as_ref()
+                .map_or(0, |g| g.lists[0].items.len())
+        };
+        let frames_until = |window: &mut Window, done: &dyn Fn(&Window) -> bool| {
+            let started = std::time::Instant::now();
+            while !done(window) {
+                assert!(started.elapsed().as_secs() < 10, "the list never came");
+                window.frame(Vec::new());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        frames_until(&mut window, &|w| loaded(w) > 0);
+        let shown = loaded(&window);
+        window.app.gallery.as_mut().unwrap().let_go();
+        assert_eq!(loaded(&window), 0);
+        // Shown again: as many as before, at once.
+        frames_until(&mut window, &|w| loaded(w) == shown);
     }
 }

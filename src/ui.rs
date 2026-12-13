@@ -49,10 +49,15 @@ mod voice;
 
 /// The widest and tallest texture (see Chigocord): keeps egui's font atlas from growing huge.
 pub const MAX_TEXTURE_SIDE: usize = 2048;
+/// The same while the hidden window lets go of its memory: the change makes egui start its font
+/// atlas over, so the glyphs drawn so far (every emoji the panel showed) leave memory, and
+/// showing the window starts it over once more, small.
+const HIDDEN_TEXTURE_SIDE: usize = 1024;
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.background(ctx);
+        crate::memory::MemoryLog::tick(self, ctx);
         crate::app_lock::tick(self, ctx);
         crate::notify::tick(self, ctx);
         crate::shortcuts::before(self, ctx);
@@ -66,14 +71,24 @@ impl eframe::App for App {
         crate::app_lock::saw_input(self, raw_input);
         status::take_keys(self, raw_input);
         crate::clipboard::translate(self, ctx, raw_input);
+        let most = if self.released {
+            HIDDEN_TEXTURE_SIDE
+        } else {
+            MAX_TEXTURE_SIDE
+        };
         raw_input.max_texture_side = Some(
             raw_input
                 .max_texture_side
-                .map_or(MAX_TEXTURE_SIDE, |side| side.min(MAX_TEXTURE_SIDE)),
+                .map_or(most, |side| side.min(most)),
         );
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // Hidden, with its memory let go: this pass only frees textures (see
+        // `App::let_go_hidden`), and drawing would load the pictures again.
+        if self.released {
+            return;
+        }
         self.screenshot_tick(&ui.ctx().clone());
         // Locked: the unlock screen alone (and the way out, logging out).
         if self.lock.locked {

@@ -118,10 +118,17 @@ pub fn paint_in(ui: &Ui, rect: Rect, wallpaper: Wallpaper, picture: Option<&std:
 /// The picture scaled to cover `rect`, darkened so the bubbles stay readable.
 fn picture_cover(ui: &Ui, painter: &egui::Painter, rect: Rect, path: &std::path::Path) {
     let uri = crate::paths::file_uri(path);
+    // Decoded as big as the area it covers, not at the photo's own size (a phone's photo is
+    // tens of megabytes of pixels).
+    let pixels = rect.size() * ui.ctx().pixels_per_point();
     let poll = ui.ctx().try_load_texture(
         &uri,
         egui::TextureOptions::LINEAR,
-        egui::SizeHint::default(),
+        egui::SizeHint::Size {
+            width: pixels.x.ceil().max(1.0) as u32,
+            height: pixels.y.ceil().max(1.0) as u32,
+            maintain_aspect_ratio: true,
+        },
     );
     let Ok(egui::load::TexturePoll::Ready { texture }) = poll else {
         return;

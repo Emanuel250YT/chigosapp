@@ -376,6 +376,14 @@ impl Db {
         self.lock()
     }
 
+    /// Lets go of the connection's cached pages (the hidden window reads nothing); they are
+    /// read again from the file when needed. Waits for nobody: a busy connection keeps them.
+    pub fn release_memory(&self) {
+        if let Ok(conn) = self.conn.try_lock() {
+            let _ = conn.execute_batch("PRAGMA shrink_memory");
+        }
+    }
+
     /// Whether another thread holds the connection right now (the hang watchdog asks).
     pub fn busy(&self) -> bool {
         matches!(

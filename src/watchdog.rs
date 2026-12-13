@@ -4,6 +4,7 @@
 //! the build's `.pdb`.
 
 use std::sync::Arc;
+#[cfg(windows)]
 use std::time::Duration;
 
 use crate::db::Db;

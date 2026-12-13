@@ -58,7 +58,9 @@ pub fn bold(size: f32) -> FontId {
 
 pub const ICONS: &str = "icons";
 
-/// Segoe Fluent Icons glyphs (Windows 11; Segoe MDL2 Assets on Windows 10).
+/// Segoe Fluent Icons glyphs (Windows 11; Segoe MDL2 Assets on Windows 10). Elsewhere the same
+/// code points draw from `assets/fonts/icons.ttf`, built by `assets/fonts/build_icons.py`: an
+/// icon added here needs its Fluent UI System Icons twin there too (a test checks).
 pub mod glyph {
     pub const SEARCH: &str = "\u{E721}";
     pub const BACK: &str = "\u{E72B}";
@@ -173,8 +175,21 @@ pub fn emoji(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(EMOJI.into()))
 }
 
-pub fn install(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
+/// Which of the system's fonts were found and put in the font definitions, under the names
+/// [`install`] builds the families from.
+struct Loaded {
+    regular: bool,
+    semibold: bool,
+    mono: bool,
+    emoji: bool,
+    symbols: bool,
+    icons: bool,
+}
+
+/// Windows' own fonts: Segoe UI, Consolas, Segoe UI Emoji and Symbol, and Segoe Fluent Icons for
+/// every [`glyph`].
+#[cfg(windows)]
+fn load_system_fonts(fonts: &mut FontDefinitions) -> Loaded {
     let windows_fonts = std::path::Path::new("C:\\Windows\\Fonts");
     let mut load = |name: &str, file: &str| -> bool {
         match map_font(&windows_fonts.join(file)) {
@@ -187,13 +202,95 @@ pub fn install(ctx: &egui::Context) {
             None => false,
         }
     };
-    let regular = load("segoe", "segoeui.ttf");
-    let semibold = load("segoe-bold", "seguisb.ttf") || load("segoe-bold", "segoeuib.ttf");
-    let mono = load("consolas", "consola.ttf");
+    let regular = load(TEXT_FONT, "segoeui.ttf");
+    let semibold = load(BOLD_FONT, "seguisb.ttf") || load(BOLD_FONT, "segoeuib.ttf");
+    let mono = load(MONO_FONT, "consola.ttf");
     // Fallbacks for characters Segoe UI lacks: color emoji, then symbols.
-    let emoji = load("emoji", "seguiemj.ttf");
-    let symbols = load("symbols", "seguisym.ttf");
-    let fallbacks: Vec<String> = [(emoji, "emoji"), (symbols, "symbols")]
+    let emoji = load(EMOJI_FONT, "seguiemj.ttf");
+    let symbols = load(SYMBOLS_FONT, "seguisym.ttf");
+    let icons = load(ICONS, "SegoeIcons.ttf") || load(ICONS, "segmdl2.ttf");
+    Loaded {
+        regular,
+        semibold,
+        mono,
+        emoji,
+        symbols,
+        icons,
+    }
+}
+
+/// Elsewhere: the system's text and emoji fonts (`crate::system_fonts`), and the icon font built
+/// into the program (`assets/fonts/icons.ttf`, Fluent UI System Icons at Segoe Fluent Icons' code
+/// points), since Segoe Fluent Icons comes only with Windows.
+#[cfg(not(windows))]
+fn load_system_fonts(fonts: &mut FontDefinitions) -> Loaded {
+    use crate::system_fonts::{Face, REGULAR, SEMIBOLD};
+
+    let found = crate::system_fonts::interface();
+    let mut load = |name: &str, face: Option<&Face>, weight: Option<f32>| -> bool {
+        let Some(face) = face else {
+            return false;
+        };
+        let Some(bytes) = map_font(&face.path) else {
+            return false;
+        };
+        let mut data = FontData::from_static(bytes);
+        data.index = face.index;
+        // A variable font is drawn at the weight asked for; a static one as it is.
+        if let Some(weight) = weight
+            && let Some(axis) = data
+                .variation_axes()
+                .into_iter()
+                .find(|axis| axis.tag.to_be_bytes() == *b"wght")
+        {
+            data.tweak.coords = egui::epaint::text::VariationCoords::new([(
+                b"wght",
+                weight.clamp(axis.range.min, axis.range.max),
+            )]);
+        }
+        fonts.font_data.insert(name.to_owned(), Arc::new(data));
+        true
+    };
+    let regular = load(TEXT_FONT, found.regular.as_ref(), Some(REGULAR));
+    let semibold = load(BOLD_FONT, found.bold.as_ref(), Some(SEMIBOLD));
+    let mono = load(MONO_FONT, found.mono.as_ref(), Some(REGULAR));
+    let emoji = load(EMOJI_FONT, found.emoji.as_ref(), None);
+    let symbols = load(SYMBOLS_FONT, found.symbols.as_ref(), None);
+    fonts.font_data.insert(
+        ICONS.to_owned(),
+        Arc::new(FontData::from_static(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/fonts/icons.ttf"
+        )))),
+    );
+    Loaded {
+        regular,
+        semibold,
+        mono,
+        emoji,
+        symbols,
+        icons: true,
+    }
+}
+
+/// The names the fonts are kept under in egui's font definitions.
+const TEXT_FONT: &str = "text";
+const BOLD_FONT: &str = "text-bold";
+const MONO_FONT: &str = "mono";
+const EMOJI_FONT: &str = "emoji";
+const SYMBOLS_FONT: &str = "symbols";
+
+pub fn install(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let Loaded {
+        regular,
+        semibold,
+        mono,
+        emoji,
+        symbols,
+        icons,
+    } = load_system_fonts(&mut fonts);
+    let fallbacks: Vec<String> = [(emoji, EMOJI_FONT), (symbols, SYMBOLS_FONT)]
         .iter()
         .filter(|(ok, _)| *ok)
         .map(|(_, name)| (*name).to_owned())
@@ -215,13 +312,13 @@ pub fn install(ctx: &egui::Context) {
             .families
             .entry(FontFamily::Proportional)
             .or_default()
-            .insert(0, "segoe".to_owned());
+            .insert(0, TEXT_FONT.to_owned());
     }
     let mut bold_family = proportional.clone();
     if semibold {
-        bold_family.insert(0, "segoe-bold".to_owned());
+        bold_family.insert(0, BOLD_FONT.to_owned());
     } else if regular {
-        bold_family.insert(0, "segoe".to_owned());
+        bold_family.insert(0, TEXT_FONT.to_owned());
     }
     fonts
         .families
@@ -231,14 +328,7 @@ pub fn install(ctx: &egui::Context) {
             .families
             .entry(FontFamily::Monospace)
             .or_default()
-            .insert(0, "consolas".to_owned());
-    }
-    let icons = map_font(&windows_fonts.join("SegoeIcons.ttf"))
-        .or_else(|| map_font(&windows_fonts.join("segmdl2.ttf")));
-    if let Some(bytes) = icons {
-        fonts
-            .font_data
-            .insert(ICONS.to_owned(), Arc::new(FontData::from_static(bytes)));
+            .insert(0, MONO_FONT.to_owned());
     }
     let mut emoji_family = fallbacks.clone();
     emoji_family.extend(
@@ -248,12 +338,12 @@ pub fn install(ctx: &egui::Context) {
             .cloned(),
     );
     if regular {
-        emoji_family.insert(fallbacks.len(), "segoe".to_owned());
+        emoji_family.insert(fallbacks.len(), TEXT_FONT.to_owned());
     }
     fonts
         .families
         .insert(FontFamily::Name(EMOJI.into()), emoji_family);
-    let mut icon_family: Vec<String> = icons.map(|_| ICONS.to_owned()).into_iter().collect();
+    let mut icon_family: Vec<String> = icons.then(|| ICONS.to_owned()).into_iter().collect();
     icon_family.extend(proportional);
     fonts
         .families
@@ -302,12 +392,66 @@ pub fn install(ctx: &egui::Context) {
     });
 }
 
-/// Maps a system font instead of copying it: the pages stay shared with Windows' file cache and
-/// only the glyphs actually drawn are read (the emoji font alone is about 13 MB).
+/// Maps a system font instead of copying it: the pages stay shared with the system's file cache
+/// and only the glyphs actually drawn are read (the emoji font alone is about 13 MB).
 fn map_font(path: &std::path::Path) -> Option<&'static [u8]> {
     let file = std::fs::File::open(path).ok()?;
     // SAFETY: system fonts are not modified while the app runs; the map lives until exit.
     let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
     let map: &'static memmap2::Mmap = Box::leak(Box::new(map));
     Some(&map[..])
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every icon the code draws (a string of one private-use code point, `"\u{E721}"`) is in
+    /// the icon font built in for Linux and macOS, so none shows as a box there.
+    #[test]
+    fn the_built_in_icon_font_has_every_icon() {
+        use ab_glyph::Font as _;
+
+        let font = ab_glyph::FontRef::try_from_slice(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/assets/fonts/icons.ttf"
+        )))
+        .expect("the icon font parses");
+        let mut used = std::collections::BTreeSet::new();
+        let mut stack = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        while let Some(path) = stack.pop() {
+            if path.is_dir() {
+                stack.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let code = std::fs::read_to_string(&path).unwrap();
+            for piece in code.split("\"\\u{").skip(1) {
+                let Some((hex, rest)) = piece.split_once('}') else {
+                    continue;
+                };
+                if !rest.starts_with('"') {
+                    continue;
+                }
+                if let Some(c) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                    && ('\u{E000}'..='\u{F8FF}').contains(&c)
+                {
+                    used.insert(c);
+                }
+            }
+        }
+        assert!(used.len() > 80, "found only {} icons", used.len());
+        let missing: Vec<String> = used
+            .iter()
+            .filter(|c| font.glyph_id(**c).0 == 0)
+            .map(|c| format!("U+{:04X}", u32::from(*c)))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "not in assets/fonts/icons.ttf (add them to assets/fonts/build_icons.py): {missing:?}"
+        );
+    }
 }

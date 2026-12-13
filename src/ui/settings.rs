@@ -87,7 +87,7 @@ impl Page {
     fn words(self) -> Vec<&'static str> {
         match self {
             Page::General => vec![
-                t!("Start Chigosapp when Windows starts"),
+                crate::ui::settings::general::autostart_label(),
                 t!("When you close the window"),
                 t!("Language"),
                 t!("Text size"),

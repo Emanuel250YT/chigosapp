@@ -6,16 +6,75 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// `%LOCALAPPDATA%\Chigosapp`: the linked-device session, the message store and settings.
-/// Tests get a folder of their own: they never write to a real session's log or files.
+/// The linked-device session, the message store and settings: `%LOCALAPPDATA%\Chigosapp` on
+/// Windows, `$XDG_DATA_HOME/chigosapp` (`~/.local/share/chigosapp`) on Linux and
+/// `~/Library/Application Support/Chigosapp` on macOS. Tests get a folder of their own: they
+/// never write to a real session's log or files.
 pub fn data_dir() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join("chigosapp-test");
     }
+    system_data_dir()
+}
+
+#[cfg(windows)]
+fn system_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("Chigosapp")
+}
+
+#[cfg(target_os = "macos")]
+fn system_data_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map_or_else(std::env::temp_dir, |home| {
+            home.join("Library/Application Support")
+        })
+        .join("Chigosapp")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn system_data_dir() -> PathBuf {
+    xdg_data_home(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("chigosapp")
+}
+
+/// The XDG base directory for user data: `$XDG_DATA_HOME` when it is an absolute path (the
+/// specification says to ignore a relative one), else `~/.local/share`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn xdg_data_home(
+    xdg_data_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    xdg_data_home
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| {
+            home.map(PathBuf::from)
+                .filter(|home| home.is_absolute())
+                .map(|home| home.join(".local/share"))
+        })
+}
+
+/// Makes the data folder readable by this user only: it holds the linked device's keys, and a
+/// new folder in a Unix home is readable by everyone by default (Windows' per-user folder already
+/// keeps others out).
+#[cfg(unix)]
+pub fn make_data_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = data_dir();
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        debug_log(&format!("data folder: not made: {error}"));
+        return;
+    }
+    if let Err(error) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
+        debug_log(&format!("data folder: permissions not set: {error}"));
+    }
 }
 
 /// A `file://` URI that egui's file loader reads back as `path`. On Windows it must be
@@ -182,6 +241,26 @@ mod tests {
     #[test]
     fn unix_paths_make_file_uris() {
         assert_eq!(file_uri(Path::new("/home/a/x.png")), "file:///home/a/x.png");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn linux_keeps_data_where_xdg_says() {
+        let home = || Some(std::ffi::OsString::from("/home/a"));
+        assert_eq!(
+            xdg_data_home(Some("/data".into()), home()),
+            Some(PathBuf::from("/data"))
+        );
+        // A relative XDG_DATA_HOME is ignored, as the specification says.
+        assert_eq!(
+            xdg_data_home(Some("data".into()), home()),
+            Some(PathBuf::from("/home/a/.local/share"))
+        );
+        assert_eq!(
+            xdg_data_home(None, home()),
+            Some(PathBuf::from("/home/a/.local/share"))
+        );
+        assert_eq!(xdg_data_home(None, None), None);
     }
 
     #[test]

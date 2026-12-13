@@ -81,8 +81,12 @@ pub mod transcode {
         pub height: u32,
     }
 
-    pub fn is_animated(_: &Path) -> anyhow::Result<bool> {
-        anyhow::bail!("GIF conversion needs Windows")
+    /// Whether a GIF moves (more than one frame), as on Windows.
+    pub fn is_animated(path: &Path) -> anyhow::Result<bool> {
+        use image::AnimationDecoder as _;
+        let file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let decoder = image::codecs::gif::GifDecoder::new(file)?;
+        Ok(decoder.into_frames().take(2).filter(Result::is_ok).count() > 1)
     }
 
     pub fn gif_to_mp4(_: &Path, _: &Path) -> anyhow::Result<Converted> {

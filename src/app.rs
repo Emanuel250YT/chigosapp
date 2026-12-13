@@ -1752,10 +1752,18 @@ const SAFE_TO_OPEN: &[&str] = &[
 ];
 
 /// Opens a downloaded file with its usual program when its kind is harmless; otherwise selects it
-/// in Explorer and leaves the decision to the person.
+/// in the file manager and leaves the decision to the person.
 pub fn open_file(path: &std::path::Path) {
     if safe_to_open(path) {
-        let _ = std::process::Command::new("explorer").arg(path).spawn();
+        #[cfg(windows)]
+        let program = "explorer";
+        #[cfg(target_os = "macos")]
+        let program = "open";
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let program = "xdg-open";
+        let mut command = std::process::Command::new(program);
+        command.arg(path);
+        spawn_detached(command);
     } else {
         reveal_file(path);
     }
@@ -1767,18 +1775,46 @@ pub fn safe_to_open(path: &std::path::Path) -> bool {
         .is_some_and(|e| SAFE_TO_OPEN.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Opens the file's folder in Explorer with the file selected.
+/// Opens the file's folder in the file manager, with the file selected where the system can.
 pub fn reveal_file(path: &std::path::Path) {
-    let mut command = std::process::Command::new("explorer");
     #[cfg(windows)]
-    {
+    let command = {
         use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("explorer");
         // Explorer wants `/select,"path"` as one argument; Windows paths cannot contain quotes.
         command.raw_arg(format!("/select,\"{}\"", path.display()));
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let command = {
+        let mut command = std::process::Command::new("open");
+        command.arg("-R").arg(path);
+        command
+    };
+    // The folder itself: file managers differ in how they would be asked to select a file.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path.parent().unwrap_or(path));
+        command
+    };
+    spawn_detached(command);
+}
+
+/// Starts a helper program (the file manager, the system's opener) without waiting for it. On
+/// Linux and macOS a thread waits for it instead, so it leaves no zombie process behind.
+pub fn spawn_detached(mut command: std::process::Command) {
+    match command.spawn() {
+        #[cfg(unix)]
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new()
+                .name("opener".into())
+                .spawn(move || child.wait());
+        }
+        #[cfg(not(unix))]
+        Ok(_) => {}
+        Err(error) => paths::debug_log(&format!("could not start a helper program: {error}")),
     }
-    #[cfg(not(windows))]
-    command.arg(path.parent().unwrap_or(path));
-    let _ = command.spawn();
 }
 
 #[cfg(test)]

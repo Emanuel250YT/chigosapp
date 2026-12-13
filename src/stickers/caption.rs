@@ -1,5 +1,5 @@
 //! Meme captions: white text with a dark outline, at the top or the bottom of a sticker, in
-//! Impact (or another bold Windows font when it is missing).
+//! Impact (or another bold system font when it is missing).
 
 use std::sync::OnceLock;
 
@@ -16,6 +16,7 @@ pub enum Place {
 
 /// Fonts tried for each character, in order: the meme font, then fallbacks for letters and
 /// emoji it lacks.
+#[cfg(windows)]
 const FONT_FILES: &[&str] = &["impact.ttf", "arialbd.ttf", "segoeuib.ttf", "seguiemj.ttf"];
 const MAX_LINES: usize = 3;
 const LARGEST: f32 = 76.0;
@@ -24,15 +25,25 @@ const SMALLEST: f32 = 26.0;
 fn fonts() -> &'static [FontVec] {
     static FONTS: OnceLock<Vec<FontVec>> = OnceLock::new();
     FONTS.get_or_init(|| {
-        let windows = std::env::var_os("WINDIR").map_or_else(
-            || std::path::PathBuf::from(r"C:\Windows"),
-            std::path::PathBuf::from,
-        );
-        FONT_FILES
-            .iter()
-            .filter_map(|name| std::fs::read(windows.join("Fonts").join(name)).ok())
-            .filter_map(|bytes| FontVec::try_from_vec(bytes).ok())
-            .collect()
+        #[cfg(windows)]
+        {
+            let windows = std::env::var_os("WINDIR").map_or_else(
+                || std::path::PathBuf::from(r"C:\Windows"),
+                std::path::PathBuf::from,
+            );
+            FONT_FILES
+                .iter()
+                .filter_map(|name| std::fs::read(windows.join("Fonts").join(name)).ok())
+                .filter_map(|bytes| FontVec::try_from_vec(bytes).ok())
+                .collect()
+        }
+        #[cfg(not(windows))]
+        {
+            crate::system_fonts::caption()
+                .iter()
+                .filter_map(crate::system_fonts::caption_font)
+                .collect()
+        }
     })
 }
 

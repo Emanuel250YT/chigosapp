@@ -35,6 +35,8 @@ impl Said {
     }
 
     /// An error kept as text for later, in both its words.
+    // Used by Windows-only paths (Media Foundation).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn of(error: &anyhow::Error) -> Self {
         Self {
             english: format!("{error:#}"),

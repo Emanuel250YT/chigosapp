@@ -49,6 +49,8 @@ pub fn contain(size: Vec2, area: Vec2, max_scale: f32) -> Vec2 {
 
 /// Where the decoded picture is inside its buffer and how to turn it for display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Media Foundation's pictures only (Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Layout {
     /// The visible part of the buffer: x, y, width, height in pixels.
     pub crop: [usize; 4],
@@ -58,6 +60,8 @@ pub struct Layout {
     pub step: usize,
 }
 
+// Media Foundation's pictures only (Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Layout {
     /// The size of the picture as shown.
     pub fn shown(&self) -> [usize; 2] {
@@ -72,6 +76,8 @@ impl Layout {
 }
 
 /// The smallest whole step that makes a `width`×`height` picture fit in `max_side`.
+// Media Foundation's pictures only (Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn step_for(width: usize, height: usize, max_side: usize) -> usize {
     width.max(height).div_ceil(max_side.max(1)).max(1)
 }
@@ -79,6 +85,8 @@ pub fn step_for(width: usize, height: usize, max_side: usize) -> usize {
 /// Converts 32-bit BGRX rows (Media Foundation's RGB32) into an opaque egui image, cropped,
 /// thinned out by `layout.step` and turned. `row(y)` gives buffer row `y` (at least
 /// `(crop x + width) * 4` bytes).
+// Media Foundation's pictures only (Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn bgrx_image<'a>(layout: &Layout, row: impl Fn(usize) -> &'a [u8]) -> ColorImage {
     let [cx, cy, _, _] = layout.crop;
     let step = layout.step.max(1);

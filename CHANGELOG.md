@@ -43,5 +43,12 @@ The first public release.
 - Light on memory: pictures are decoded at the size they are drawn and leave memory when they
   have not been drawn for a while, the window hidden in the notification area lets go of what it
   cannot show, and `debug.log` notes the memory in use every ten minutes.
+- Linux (x86_64, Wayland and X11) and macOS (Apple Silicon and Intel), built from source: chats,
+  media, voice messages and other audio (MP3, AAC, WAV), transcripts and voice calls work there;
+  notifications, the notification-area icon (the Dock's unread badge on macOS), starting at
+  sign-in and the interface's language use each system's own. Camera, screen sharing, video in
+  calls, finding your position and the in-app video and PDF players need Windows: videos and PDFs
+  open in another app, and videos and moving GIFs are sent as files. Icons come from Fluent UI
+  System Icons (MIT) built into the program. CI checks both systems next to Windows.
 
 [Unreleased]: https://github.com/Emanuel250YT/chigosapp/commits/main

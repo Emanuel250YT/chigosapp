@@ -2,8 +2,8 @@
 //! `crate::session::settings`): `settings.json` in the data folder, read once at start and
 //! written again on every change. Demo runs and tests start from the defaults and never write it.
 //!
-//! Starting with Windows is not kept here: the Run key in the registry is the setting itself
-//! ([`autostart`]).
+//! Starting at sign-in is not kept here: the Run key in the registry (an autostart entry or a
+//! launch agent elsewhere) is the setting itself ([`autostart`]).
 
 use std::path::PathBuf;
 use std::sync::{OnceLock, RwLock};
@@ -238,6 +238,7 @@ pub fn output_device(host: &cpal::Host) -> Option<cpal::Device> {
 
 /// The picked camera's place among [`crate::video::camera::cameras`], `None` for the first (or
 /// when the picked one is not plugged in). Lists the cameras: call it off the UI thread.
+#[cfg(windows)]
 pub fn camera_index() -> Option<usize> {
     let picked = with(|s| s.camera.clone())?;
     crate::video::camera::cameras()
@@ -246,54 +247,196 @@ pub fn camera_index() -> Option<usize> {
         .position(|camera| camera.name == picked)
 }
 
-// ---- Starting with Windows ---------------------------------------------------------------------
+// ---- Starting at sign-in -----------------------------------------------------------------------
 
 /// Starting with Windows: a value under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-/// that starts this executable hidden in the notification area. Written and removed only when
+/// that starts this executable hidden in the notification area. On Linux an XDG autostart entry,
+/// `~/.config/autostart/chigosapp.desktop`, and on macOS a launch agent,
+/// `~/Library/LaunchAgents/ar.dev.chigosapp.plist`, do the same. Written and removed only when
 /// the person turns the switch.
 pub mod autostart {
+
     #[cfg(windows)]
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     #[cfg(windows)]
     const VALUE: &str = "Chigosapp";
 
     /// The command the Run key holds for `exe`.
+    #[cfg(any(windows, test))]
     pub fn command(exe: &std::path::Path) -> String {
         format!("\"{}\" --hidden", exe.display())
     }
 
-    /// Whether Windows starts this very executable when the person signs in.
+    /// The executable to start: an AppImage's own file rather than the copy it runs from, which
+    /// is gone once it quits.
+    #[cfg(not(windows))]
+    fn exe() -> std::io::Result<std::path::PathBuf> {
+        match std::env::var_os("APPIMAGE") {
+            Some(image) if std::path::Path::new(&image).is_absolute() => Ok(image.into()),
+            _ => std::env::current_exe(),
+        }
+    }
+
+    /// Whether the system starts this very executable when the person signs in.
     pub fn enabled() -> bool {
         #[cfg(windows)]
         {
             let Ok(exe) = std::env::current_exe() else {
                 return false;
             };
-            super::registry::read_string(RUN, VALUE)
+            crate::settings::registry::read_string(RUN, VALUE)
                 .is_some_and(|value| value.eq_ignore_ascii_case(&command(&exe)))
         }
         #[cfg(not(windows))]
-        false
+        {
+            let (Some(file), Ok(exe)) = (entry_file(), exe()) else {
+                return false;
+            };
+            std::fs::read_to_string(file).is_ok_and(|text| text == entry(&exe))
+        }
     }
 
-    /// Turns starting with Windows on or off. Nothing is written in demo runs and tests.
+    /// Turns starting at sign-in on or off. Nothing is written in demo runs and tests.
     pub fn set(on: bool) -> std::io::Result<()> {
-        if !super::kept() {
+        if !crate::settings::kept() {
             return Ok(());
         }
         #[cfg(windows)]
         {
             if on {
                 let exe = std::env::current_exe()?;
-                super::registry::write_string(RUN, VALUE, &command(&exe))
+                crate::settings::registry::write_string(RUN, VALUE, &command(&exe))
             } else {
-                super::registry::delete_value(RUN, VALUE)
+                crate::settings::registry::delete_value(RUN, VALUE)
             }
         }
         #[cfg(not(windows))]
         {
-            let _ = on;
-            Err(std::io::Error::other("only on Windows"))
+            let file = entry_file().ok_or_else(|| std::io::Error::other("no home folder"))?;
+            if on {
+                if let Some(dir) = file.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(file, entry(&exe()?))
+            } else {
+                match std::fs::remove_file(file) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                    _ => Ok(()),
+                }
+            }
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn entry_file() -> Option<std::path::PathBuf> {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".config"))
+            })?;
+        Some(config.join("autostart").join("chigosapp.desktop"))
+    }
+
+    /// The autostart entry for `exe`.
+    #[cfg(any(all(unix, not(target_os = "macos")), test))]
+    fn desktop_entry(exe: &std::path::Path) -> String {
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Chigosapp\nExec={} --hidden\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            desktop_exec_quote(&exe.to_string_lossy())
+        )
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn entry(exe: &std::path::Path) -> String {
+        desktop_entry(exe)
+    }
+
+    /// A program path as the Desktop Entry spec wants it in `Exec`: in double quotes, with `"`,
+    /// `` ` ``, `$` and `\` escaped, then the backslashes doubled again for the file's own string
+    /// escapes, and `%` (a field code) doubled.
+    #[cfg(any(all(unix, not(target_os = "macos")), test))]
+    fn desktop_exec_quote(path: &str) -> String {
+        let mut quoted = String::from("\"");
+        for c in path.chars() {
+            match c {
+                '"' | '`' | '$' => {
+                    quoted.push_str("\\\\");
+                    quoted.push(c);
+                }
+                '\\' => quoted.push_str("\\\\\\\\"),
+                '%' => quoted.push_str("%%"),
+                _ => quoted.push(c),
+            }
+        }
+        quoted.push('"');
+        quoted
+    }
+
+    #[cfg(target_os = "macos")]
+    fn entry_file() -> Option<std::path::PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            std::path::Path::new(&home)
+                .join("Library/LaunchAgents")
+                .join("ar.dev.chigosapp.plist"),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn entry(exe: &std::path::Path) -> String {
+        launch_agent(exe)
+    }
+
+    /// The launch agent for `exe`: run once at sign-in, not kept alive.
+    #[cfg(any(target_os = "macos", test))]
+    fn launch_agent(exe: &std::path::Path) -> String {
+        let exe = exe
+            .to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ar.dev.chigosapp</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe}</string>
+    <string>--hidden</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+"#
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use crate::settings::autostart::{desktop_entry, launch_agent};
+
+        #[test]
+        fn the_linux_entry_quotes_the_program() {
+            let entry = desktop_entry(std::path::Path::new("/opt/My Apps/chigo$app 100%"));
+            assert!(entry.starts_with("[Desktop Entry]\n"));
+            assert!(
+                entry.contains("\nExec=\"/opt/My Apps/chigo\\\\$app 100%%\" --hidden\n"),
+                "{entry}"
+            );
+        }
+
+        #[test]
+        fn the_mac_agent_escapes_the_program() {
+            let agent = launch_agent(std::path::Path::new("/Applications/A&B.app/chigosapp"));
+            assert!(agent.contains("<string>/Applications/A&amp;B.app/chigosapp</string>"));
+            assert!(agent.contains("<string>--hidden</string>"));
         }
     }
 }

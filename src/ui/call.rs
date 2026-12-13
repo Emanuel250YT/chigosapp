@@ -449,8 +449,12 @@ fn share_button(ui: &mut Ui, sharing: bool, action: &mut Option<CallCommand>) {
     });
 }
 
+/// Screen sharing captures with Desktop Duplication and encodes with Media Foundation, which
+/// only Windows has: the button shows, faint, and says so.
 #[cfg(not(windows))]
-fn share_button(_: &mut Ui, _: bool, _: &mut Option<CallCommand>) {}
+fn share_button(ui: &mut Ui, _: bool, _: &mut Option<CallCommand>) {
+    unavailable_button(ui, glyph::SCREEN, t!("Screen sharing needs Windows."));
+}
 
 #[cfg(windows)]
 fn camera_button(ui: &mut Ui, on: bool, action: &mut Option<CallCommand>) {
@@ -464,8 +468,27 @@ fn camera_button(ui: &mut Ui, on: bool, action: &mut Option<CallCommand>) {
     }
 }
 
+/// The camera is read and encoded with Media Foundation, which only Windows has.
 #[cfg(not(windows))]
-fn camera_button(_: &mut Ui, _: bool, _: &mut Option<CallCommand>) {}
+fn camera_button(ui: &mut Ui, _: bool, _: &mut Option<CallCommand>) {
+    unavailable_button(ui, glyph::VIDEO, t!("The camera needs Windows."));
+}
+
+/// A call button that cannot work on this system: faint, not clickable, the reason on hover.
+#[cfg(not(windows))]
+fn unavailable_button(ui: &mut Ui, glyph: &str, why: &str) {
+    let (rect, response) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), 26.0, theme::INPUT.gamma_multiply(0.6));
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        theme::icon(20.0),
+        theme::FAINT,
+    );
+    response.on_hover_text(why);
+}
 
 /// Our camera as we see it: mirrored, like a mirror.
 fn mirrored(texture: &egui::TextureHandle, corner: f32) -> egui::Image<'_> {

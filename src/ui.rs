@@ -577,10 +577,7 @@ fn language_corner(app: &mut App, ui: &mut Ui, full: Rect) {
         ui.set_min_width(rect.width().max(220.0));
         ui.spacing_mut().button_padding = vec2(12.0, 7.0);
         ui.spacing_mut().item_spacing.y = 2.0;
-        let automatic = t!(
-            "Same as Windows ({language})",
-            language = Language::of_windows().name()
-        );
+        let automatic = Language::automatic_label();
         if ui.selectable_label(chosen.is_none(), automatic).clicked() {
             chosen = None;
         }

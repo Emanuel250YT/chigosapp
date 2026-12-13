@@ -1,6 +1,7 @@
 //! Voice notes and audio files, played inside their bubble. The file is decoded whole in the
 //! background (WhatsApp's voice notes are Ogg Opus, decoded with libopus; other audio goes
-//! through Media Foundation), then played through the speakers.
+//! through Media Foundation on Windows, symphonia's decoders elsewhere), then played through the
+//! speakers.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -204,7 +205,7 @@ fn speakers(ctx: egui::Context, shared: Arc<Mutex<State>>) -> Result<cpal::Strea
     Ok(stream)
 }
 
-/// Any audio file as [`RATE`] mono samples: Ogg Opus here, the rest through Media Foundation.
+/// Any audio file as [`RATE`] mono samples: Ogg Opus here, the rest in [`other_audio`].
 pub(crate) fn decode(path: &Path) -> Result<Vec<i16>> {
     let size = std::fs::metadata(path).context("audio file")?.len();
     if size > MAX_FILE {
@@ -219,7 +220,19 @@ pub(crate) fn decode(path: &Path) -> Result<Vec<i16>> {
     if &magic == b"OggS" {
         ogg_opus(&std::fs::read(path).context("read audio")?)
     } else {
+        other_audio(path)
+    }
+}
+
+/// Any other audio (MP3, AAC/M4A, WAV...): Windows' own decoders there, symphonia's elsewhere.
+fn other_audio(path: &Path) -> Result<Vec<i16>> {
+    #[cfg(windows)]
+    {
         media_foundation(path)
+    }
+    #[cfg(not(windows))]
+    {
+        symphonia(path)
     }
 }
 
@@ -373,9 +386,98 @@ fn media_foundation(path: &Path) -> Result<Vec<i16>> {
         .collect())
 }
 
+/// MP3, AAC (also in M4A and MP4 files) and WAV with symphonia's pure-Rust decoders, mixed to
+/// mono and brought to [`RATE`].
 #[cfg(not(windows))]
-fn media_foundation(_: &Path) -> Result<Vec<i16>> {
-    bail!("only Ogg Opus audio plays inside the app here")
+fn symphonia(path: &Path) -> Result<Vec<i16>> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+    use symphonia::core::errors::Error;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let file = std::fs::File::open(path).context("open audio")?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(extension);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .context("unknown audio format")?;
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
+        .context("no sound in this file")?;
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .context("no decoder for this audio")?;
+    let mut rate = track.codec_params.sample_rate.unwrap_or(RATE).max(1);
+    let mut mono: Vec<f32> = Vec::new();
+    let mut buffer: Option<SampleBuffer<f32>> = None;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            // The end of the file.
+            Err(Error::IoError(error)) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(Error::ResetRequired) => break,
+            Err(error) => return Err(error).context("read audio"),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            // A damaged packet is skipped, as players do.
+            Err(Error::DecodeError(_)) => continue,
+            Err(error) => return Err(error).context("decode audio"),
+        };
+        let spec = *decoded.spec();
+        rate = spec.rate.max(1);
+        let channels = spec.channels.count().max(1);
+        let needed = decoded.capacity() * channels;
+        let samples = match &mut buffer {
+            Some(samples) if samples.capacity() >= needed => samples,
+            _ => buffer.insert(SampleBuffer::new(decoded.capacity() as u64, spec)),
+        };
+        samples.copy_interleaved_ref(decoded);
+        for frame in samples.samples().chunks(channels) {
+            mono.push(frame.iter().sum::<f32>() / frame.len() as f32);
+        }
+        // As long as MAX_SAMPLES at RATE.
+        let most = (MAX_SAMPLES as u64 * u64::from(rate) / u64::from(RATE)) as usize;
+        if mono.len() >= most {
+            mono.truncate(most);
+            break;
+        }
+    }
+    if mono.is_empty() {
+        bail!("no sound in this file");
+    }
+    // To RATE, between neighbouring samples.
+    let step = f64::from(rate) / f64::from(RATE);
+    let count = ((mono.len() as f64 / step) as usize).min(MAX_SAMPLES);
+    Ok((0..count)
+        .map(|i| {
+            let at = i as f64 * step;
+            let index = at as usize;
+            let next = mono[(index + 1).min(mono.len() - 1)];
+            let value = mono[index] + (next - mono[index]) * (at - index as f64) as f32;
+            (value.clamp(-1.0, 1.0) * 32_767.0) as i16
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -435,7 +537,7 @@ mod tests {
         assert!((215..=225).contains(&rising), "{rising}");
     }
 
-    #[cfg(windows)]
+    /// AAC in an MP4 file: Media Foundation on Windows, symphonia elsewhere.
     #[test]
     fn other_audio_goes_through_media_foundation() {
         let pcm = decode(&fixture("tone.mp4")).unwrap();

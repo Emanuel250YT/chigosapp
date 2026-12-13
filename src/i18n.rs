@@ -182,8 +182,9 @@ impl Language {
         }
     }
 
-    /// The language Windows shows its own interface in, if Chigosapp has it; else English.
-    pub fn of_windows() -> Language {
+    /// The language the system shows its own interface in (Windows' display language; elsewhere
+    /// the first of the preferred languages Chigosapp has), else English.
+    pub fn of_system() -> Language {
         #[cfg(windows)]
         {
             // SAFETY: no arguments; it reads the user's setting.
@@ -192,14 +193,25 @@ impl Language {
         }
         #[cfg(not(windows))]
         {
-            std::env::var("LANG")
-                .ok()
-                .and_then(|lang| Language::of_code(lang.split('.').next().unwrap_or_default()))
+            // "es-AR", or "es_AR.UTF-8" from Linux's locale variables: the part before the dot.
+            sys_locale::get_locales()
+                .find_map(|code| Language::of_code(code.split('.').next().unwrap_or_default()))
                 .unwrap_or_default()
         }
     }
 
+    /// The language menu's first choice: the system's language, named.
+    pub fn automatic_label() -> String {
+        let language = Language::of_system().name();
+        #[cfg(windows)]
+        let label = t!("Same as Windows ({language})", language = language);
+        #[cfg(not(windows))]
+        let label = t!("Same as the system ({language})", language = language);
+        label
+    }
+
     /// From a Windows primary language id.
+    #[cfg(windows)]
     fn of_primary(primary: u16) -> Language {
         match primary {
             0x0A => Language::Spanish,
@@ -370,7 +382,7 @@ pub fn start() {
         if crate::paths::demo_run() {
             Language::English
         } else {
-            chosen().unwrap_or_else(Language::of_windows)
+            chosen().unwrap_or_else(Language::of_system)
         }
     });
     set(language);
@@ -379,7 +391,7 @@ pub fn start() {
 /// Picks the interface's language (`None`: Windows') and keeps the choice for the next launch,
 /// except in the demo, which saves nothing.
 pub fn choose(language: Option<Language>) {
-    set(language.unwrap_or_else(Language::of_windows));
+    set(language.unwrap_or_else(Language::of_system));
     if crate::paths::demo_run() {
         return;
     }
@@ -534,9 +546,12 @@ mod tests {
 
     #[test]
     fn windows_languages_map_to_ours() {
-        assert_eq!(Language::of_primary(0x0A), Language::Spanish);
-        assert_eq!(Language::of_primary(0x16), Language::Portuguese);
-        assert_eq!(Language::of_primary(0x11), Language::English);
+        #[cfg(windows)]
+        {
+            assert_eq!(Language::of_primary(0x0A), Language::Spanish);
+            assert_eq!(Language::of_primary(0x16), Language::Portuguese);
+            assert_eq!(Language::of_primary(0x11), Language::English);
+        }
         assert_eq!(Language::of_code("pt"), Some(Language::Portuguese));
         assert_eq!(Language::of_code("PT-br"), Some(Language::Portuguese));
         assert_eq!(Language::of_code("es_AR"), Some(Language::Spanish));

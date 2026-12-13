@@ -22,6 +22,15 @@ impl GeneralPage {
     }
 }
 
+/// The start-at-sign-in switch, named after what the person sees.
+pub fn autostart_label() -> &'static str {
+    #[cfg(windows)]
+    let label = t!("Start Chigosapp when Windows starts");
+    #[cfg(not(windows))]
+    let label = t!("Start Chigosapp when you sign in");
+    label
+}
+
 pub fn show(app: &mut App, ui: &mut Ui) {
     widgets::page(ui, "general", t!("General"), |ui| {
         widgets::heading(ui, t!("Login"));
@@ -31,16 +40,16 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             .general
             .autostart
             .get_or_insert_with(|| !demo && crate::settings::autostart::enabled());
-        if let Some(on) = widgets::toggle(
-            ui,
-            "autostart",
-            t!("Start Chigosapp when Windows starts"),
-            Some(t!(
-                "It opens in the notification area, without a window, and receives messages."
-            )),
-            on,
-            true,
-        ) {
+        // Started hidden it waits in the notification area; without that icon (as on Wayland) a
+        // hidden start opens the window instead (main.rs).
+        let subtitle = if cfg!(windows) || app.tray.is_some() || demo {
+            t!("It opens in the notification area, without a window, and receives messages.")
+        } else {
+            t!("It opens its window and receives messages.")
+        };
+        if let Some(on) =
+            widgets::toggle(ui, "autostart", autostart_label(), Some(subtitle), on, true)
+        {
             match crate::settings::autostart::set(on) {
                 Ok(()) => {
                     app.settings_view.general.autostart = Some(on);

@@ -7,6 +7,8 @@ use std::path::Path;
 use anyhow::Result;
 
 /// The longest side of the picture sent with a video, shown until it downloads.
+// Video thumbnails are made with Media Foundation (Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
 const THUMBNAIL_SIDE: u32 = 160;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

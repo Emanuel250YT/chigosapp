@@ -4,6 +4,7 @@ use egui::Ui;
 
 use crate::app::App;
 use crate::settings::Notifications;
+#[cfg(windows)]
 use crate::theme::glyph;
 use crate::ui::settings::widgets;
 
@@ -91,23 +92,33 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         );
         widgets::separator(ui);
 
+        #[cfg(windows)]
+        {
+            widgets::note(
+                ui,
+                t!(
+                    "Muted and archived chats never notify, and nothing shows while you are using Chigosapp. Windows' Do not disturb and focus settings apply too: while you play or present full screen, notifications wait in the notification center."
+                ),
+            );
+            ui.add_space(8.0);
+            if widgets::link(
+                ui,
+                glyph::SETTINGS,
+                t!("Windows notification settings"),
+                None,
+                widgets::OUTSIDE,
+            )
+            .clicked()
+            {
+                crate::notify::open_windows_settings();
+            }
+        }
+        #[cfg(not(windows))]
         widgets::note(
             ui,
             t!(
-                "Muted and archived chats never notify, and nothing shows while you are using Chigosapp. Windows' Do not disturb and focus settings apply too: while you play or present full screen, notifications wait in the notification center."
+                "Muted and archived chats never notify, and nothing shows while you are using Chigosapp. The system's Do not disturb setting applies too."
             ),
         );
-        ui.add_space(8.0);
-        if widgets::link(
-            ui,
-            glyph::SETTINGS,
-            t!("Windows notification settings"),
-            None,
-            widgets::OUTSIDE,
-        )
-        .clicked()
-        {
-            crate::notify::open_windows_settings();
-        }
     });
 }

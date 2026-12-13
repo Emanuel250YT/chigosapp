@@ -322,14 +322,11 @@ fn note(ui: &mut Ui, text: &str) {
     });
 }
 
-/// The interface's language: Windows' first, then each language in its own name. A pick
+/// The interface's language: the system's first, then each language in its own name. A pick
 /// shows at once and is kept for the next launch (crate::i18n).
 pub(crate) fn language_choice(app: &mut App, ui: &mut Ui) {
     use crate::i18n::Language;
-    let automatic = t!(
-        "Same as Windows ({language})",
-        language = Language::of_windows().name()
-    );
+    let automatic = Language::automatic_label();
     let mut chosen = app.language;
     let selected = chosen.map_or_else(|| automatic.clone(), |language| language.name().to_owned());
     egui::ComboBox::from_id_salt("interface-language")

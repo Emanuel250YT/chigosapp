@@ -17,6 +17,8 @@ const TILE: u32 = crate::ui::MAX_TEXTURE_SIDE as u32;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PdfError {
     /// It is locked with a password.
+    // PDF pages are drawn by Windows; elsewhere nothing reports this.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Password,
     /// It is damaged, or not a PDF after all.
     Broken(String),

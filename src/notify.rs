@@ -10,6 +10,8 @@
 //! Muted and archived chats, our own messages, notices and the chat open in a focused window never
 //! notify. Windows' Do not disturb and focus rules apply on top (it holds the banners back); while
 //! a game or presentation runs full screen the toasts go straight to the notification center.
+//!
+//! Linux and macOS show the same notifications through their own services (`desktop`).
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender};
@@ -20,7 +22,17 @@ use crate::model::{Body, ChatKind, Message};
 use crate::paths;
 use crate::settings::Notifications;
 
+#[cfg(not(windows))]
+mod desktop;
+
+#[cfg(not(windows))]
+use crate::notify::desktop::Notifier;
+#[cfg(windows)]
+use crate::notify::imp::Notifier;
+
 /// The AppUserModelID the toasts are shown under.
+// Windows toasts only.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const AUMID: &str = "Chigosapp.Desktop";
 /// Where Windows reads the toasts' name and icon.
 #[cfg(windows)]
@@ -66,6 +78,8 @@ pub struct Toast {
 }
 
 /// Puts text into XML: `&`, `<`, `>` and quotes escaped, control characters left out.
+// Windows toasts only.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -84,6 +98,8 @@ pub fn escape(text: &str) -> String {
 }
 
 /// The toast's XML, in Windows' `ToastGeneric` schema.
+// Windows toasts only.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn xml(toast: &Toast) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -154,8 +170,7 @@ pub fn notifies(settings: &Notifications, message: &Message, at: Situation) -> b
 /// The toasts' state while the app runs.
 #[derive(Default)]
 pub struct Toasts {
-    #[cfg(windows)]
-    notifier: Option<imp::Notifier>,
+    notifier: Option<Notifier>,
     /// The registration or the notifier failed: no more tries this run.
     broken: bool,
     /// Clicks on toasts, from Windows' threads.
@@ -185,47 +200,46 @@ impl Toasts {
     }
 
     fn show(&mut self, ctx: &egui::Context, toast: &Toast) {
-        #[cfg(windows)]
-        {
-            if self.broken {
-                return;
-            }
-            if self.notifier.is_none() {
-                let sender = match &self.sender {
-                    Some(sender) => sender.clone(),
-                    None => {
-                        let (sender, clicks) = std::sync::mpsc::channel();
-                        self.clicks = Some(clicks);
-                        self.sender = Some(sender.clone());
-                        sender
-                    }
-                };
-                match imp::Notifier::new(ctx.clone(), sender) {
-                    Ok(notifier) => self.notifier = Some(notifier),
-                    Err(error) => {
-                        paths::debug_log(&format!("notifications: unavailable: {error}"));
-                        self.broken = true;
-                        return;
-                    }
+        if self.broken {
+            return;
+        }
+        if self.notifier.is_none() {
+            let sender = match &self.sender {
+                Some(sender) => sender.clone(),
+                None => {
+                    let (sender, clicks) = std::sync::mpsc::channel();
+                    self.clicks = Some(clicks);
+                    self.sender = Some(sender.clone());
+                    sender
+                }
+            };
+            match Notifier::new(ctx.clone(), sender) {
+                Ok(notifier) => self.notifier = Some(notifier),
+                Err(error) => {
+                    paths::debug_log(&format!("notifications: unavailable: {error}"));
+                    self.broken = true;
+                    return;
                 }
             }
-            if let Some(notifier) = &mut self.notifier
-                && let Err(error) = notifier.show(toast)
-            {
-                paths::debug_log(&format!("notifications: not shown: {error}"));
-            }
         }
-        #[cfg(not(windows))]
-        let _ = (ctx, toast);
+        if let Some(notifier) = &mut self.notifier
+            && let Err(error) = notifier.show(toast)
+        {
+            paths::debug_log(&format!("notifications: not shown: {error}"));
+        }
     }
 
     fn remove(&mut self, tag: &str, group: &str) {
-        #[cfg(windows)]
         if let Some(notifier) = &self.notifier {
+            #[cfg(windows)]
             notifier.remove(tag, group);
+            // Elsewhere a chat has one notification, whatever its group.
+            #[cfg(not(windows))]
+            {
+                let _ = group;
+                notifier.remove(tag);
+            }
         }
-        #[cfg(not(windows))]
-        let _ = (tag, group);
     }
 }
 
@@ -437,6 +451,7 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
 }
 
 /// Opens Windows' notification settings (Settings > System > Notifications).
+#[cfg(windows)]
 pub fn open_windows_settings() {
     #[cfg(windows)]
     {
@@ -460,15 +475,17 @@ pub fn open_windows_settings() {
 /// The account logged out: its toasts and the registration go.
 pub fn forget(app: &mut App) {
     app.toasts.ringing = None;
+    if let Some(notifier) = &app.toasts.notifier {
+        notifier.clear();
+    }
+    app.toasts.notifier = None;
     #[cfg(windows)]
-    {
-        if let Some(notifier) = &app.toasts.notifier {
-            notifier.clear();
-        }
-        app.toasts.notifier = None;
-        if live(app) {
-            imp::unregister();
-        }
+    if live(app) {
+        imp::unregister();
+    }
+    #[cfg(not(windows))]
+    if live(app) {
+        let _ = std::fs::remove_file(paths::data_dir().join("notification-icon.png"));
     }
 }
 
@@ -672,6 +689,8 @@ mod tests {
         assert!(!xml.contains("duration"));
     }
 
+    // A Windows path in a Windows toast.
+    #[cfg(windows)]
     #[test]
     fn calls_ring_and_stay() {
         let toast = Toast {

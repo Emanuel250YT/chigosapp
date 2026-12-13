@@ -19,6 +19,7 @@ use whatsapp_rust::{CallError, Client, Jid};
 
 use crate::call::devices::Devices;
 use crate::call::mixer::Mixer;
+#[cfg(windows)]
 use crate::i18n::on_screen;
 use crate::model::{ChatId, bare_jid};
 use crate::paths;
@@ -55,8 +56,11 @@ pub enum CallCommand {
     },
     /// Share this screen (an index into `video::capture::monitors()`), or stop with `None`.
     /// Turns the camera off: one picture goes out at a time.
+    // Screen sharing and the camera need Windows; elsewhere nothing sends these.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Share(Option<usize>),
     /// Turn our camera on or off. Turning it on stops a screen share.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Camera(bool),
 }
 
@@ -97,6 +101,8 @@ pub enum CallUpdate {
     /// Pictures from the other side (their camera or screen).
     #[cfg(windows)]
     Video(crate::video::call::PeerFrames),
+    // Screen sharing needs Windows.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Sharing(bool),
     /// Our camera went on (with its pictures, for the self-preview) or off.
     #[cfg(windows)]
@@ -134,6 +140,8 @@ pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 pub struct Calls {
     notify: Notify,
+    // Wakes the window for video pictures, which need Windows.
+    #[cfg_attr(not(windows), allow(dead_code))]
     repaint: Repaint,
     state: Mutex<State>,
     /// Volumes people were given, kept for their next call while the app runs.
@@ -160,6 +168,8 @@ struct Active {
     muted: Arc<AtomicBool>,
     _devices: Devices,
     /// Our video is attached to the call (to watch the other side's, or to send ours).
+    // Video in calls needs Windows.
+    #[cfg_attr(not(windows), allow(dead_code))]
     video_on: bool,
     /// Keeps an idle picture source open while we only watch.
     _idle_video: Option<async_channel::Sender<Vec<u8>>>,

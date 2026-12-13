@@ -95,6 +95,34 @@ Chigosapp updates itself: it checks the GitHub releases, downloads a newer versi
 only if it carries a valid ed25519 signature by the release key built into Chigosapp. The folder
 has to be writable, so keep it out of `Program Files`.
 
+## Linux and macOS
+
+Chigosapp also builds and runs on Linux (x86_64, Wayland and X11) and macOS (Apple Silicon and
+Intel). There are no releases for them: [build it from source](#build-from-source), and it does
+not update itself there. Windows stays the main platform; what needs Windows' own media, PDF or
+location services falls back as this table says.
+
+| | Linux | macOS |
+| --- | --- | --- |
+| Linking, chats, messages, photos, files, stickers, statuses, channels | Yes | Yes |
+| Voice messages (recording and playing), transcripts with whisper.cpp | Yes | Yes |
+| Audio files (MP3, AAC/M4A, WAV) played in the chat | Yes (symphonia) | Yes (symphonia) |
+| Voice calls, one to one and in groups | Yes | Yes |
+| Camera, screen sharing and the other side's video in calls | No: voice only, the buttons say why | No: voice only, the buttons say why |
+| Videos, GIFs and PDFs inside the app | "Open in another app" (`xdg-open`) | "Open in another app" (`open`) |
+| Sending a video or a moving GIF | Sent as a file | Sent as a file |
+| Notifications | The desktop's notifications (D-Bus); a click opens the chat | Notification Center; a click does nothing |
+| Icon that keeps it running when the window closes | On X11, where the panel shows StatusNotifierItem icons (KDE Plasma, or GNOME with the AppIndicator extension, among others). On Wayland, or without such a panel, closing the window quits | Menu bar icon |
+| Unread count on the app's icon | No | Dock badge |
+| Start at sign-in | XDG autostart entry (`~/.config/autostart/chigosapp.desktop`) | Launch agent (`~/Library/LaunchAgents/ar.dev.chigosapp.plist`) |
+| Sending your location | A pasted map link or coordinates; the position is not looked up | A pasted map link or coordinates; the position is not looked up |
+| Interface language | The system's locale | The system's preferred languages |
+| Fonts | The system's sans-serif, monospace and color emoji fonts found through fontconfig (Noto Color Emoji draws in color) | San Francisco, Menlo and Apple Color Emoji |
+
+Icons are [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) built into
+the program (`assets/fonts/icons.ttf`), at the code points of Windows' Segoe Fluent Icons. CI runs clippy and the
+tests on macOS; the app itself has not been tried on a Mac yet.
+
 ## Features
 
 
@@ -393,14 +421,29 @@ has to be writable, so keep it out of `Program Files`.
 
 ## Build from source
 
-You need Rust 1.95 or newer, Visual Studio 2022 with the C++ tools, and CMake (calls build
-Opus with it, transcripts build whisper.cpp).
+You need Rust 1.95 or newer and CMake (calls build Opus with it, transcripts build whisper.cpp),
+plus each system's C and C++ compiler:
 
-```powershell
+- **Windows:** Visual Studio 2022 with the C++ tools.
+- **Linux:** a C/C++ compiler, CMake, pkg-config and the ALSA headers. On Debian and Ubuntu:
+
+  ```sh
+  sudo apt install build-essential cmake pkg-config libasound2-dev
+  ```
+
+  Fedora: `sudo dnf install gcc-c++ cmake pkgconf-pkg-config alsa-lib-devel`; Arch:
+  `sudo pacman -S base-devel cmake alsa-lib`. For color emoji install Noto Color Emoji
+  (`fonts-noto-color-emoji` on Debian and Ubuntu).
+- **macOS:** the Xcode Command Line Tools (`xcode-select --install`) and CMake
+  (`brew install cmake`).
+
+```sh
 cargo run --release
 ```
 
-Data lives in `%LOCALAPPDATA%\Chigosapp`: `session.db` holds the linked-device keys, `messages.db`
+Data lives in `%LOCALAPPDATA%\Chigosapp` on Windows, `$XDG_DATA_HOME/chigosapp` (usually
+`~/.local/share/chigosapp`, readable only by you) on Linux and `~/Library/Application
+Support/Chigosapp` on macOS: `session.db` holds the linked-device keys, `messages.db`
 the chats, `media\` the downloads, `stickers\` the stickers made here and the ones the stickers tab
 downloaded, `update\` a verified new version waiting to be installed, `models\` the speech model
 for transcripts (once you agree to download it), `zoom.txt` and `language.txt` the interface's size
@@ -426,7 +469,7 @@ Logging out (the ⋮ menu next to "Chats") unlinks the device and deletes everyt
 | `--demo-login [splash\|waiting\|phone\|language]` | The link screen with a fake QR code; `splash` the start-up screen (the logo alone), `waiting` the link screen before its code comes, `phone` linking by phone number with a code shown, `language` the language menu at the top right open. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
 | `--no-focus` | Opens the window without taking focus (also when it comes back from the notification area). |
-| `--hidden` | Starts in the notification area without showing the window (what the "Start Chigosapp when Windows starts" switch runs); without the icon, the window shows anyway. |
+| `--hidden` | Starts in the notification area without showing the window (what the "Start Chigosapp when Windows starts" switch, or "when you sign in" elsewhere, runs); without the icon, the window shows anyway. |
 | `--quit` | Asks the running copy to quit and waits until it has (exit code 1 if it did not within 45 s). With `--demo`, the demo's copy. |
 | `--sign-release <zip>` | The release workflow's step: signs the `chigosapp.exe` inside the zip (it must be this very build) with the seed in `CHIGOSAPP_SIGNING_KEY`, refusing any key but the one built in, and writes `<zip>.sig`. |
 | `--apply-update <exe> <pid> [--start]` | Internal: the update helper, run from the update folder. Waits for process `<pid>` to exit, puts itself in place of `<exe>`, and starts it with `--after-update` when asked. Every earlier version starts the next version's helper this way, so these arguments must not change. |
@@ -475,10 +518,10 @@ another language, without saving it.
 | `src/session/message_actions.rs` | Starring (and the phone's stars), deleting for me (both ways), editing, deleting for everyone (as a group admin too) and forwarding on the wire. |
 | `src/edits.rs`, `src/ui/edits.rs` | Editing and deleting: how long WhatsApp allows each, what an edit sends, the message box while it edits, Up arrow, and the delete dialog. |
 | `src/session/status_actions.rs` | Replying to a status (quoting it in the poster's chat), reacting to one, and muting a person's status updates (both ways). |
-| `src/badge.rs` | The unread count on the taskbar button (a Windows overlay icon). |
+| `src/badge.rs` | The unread count on the taskbar button (a Windows overlay icon), or on the Dock icon on macOS. |
 | `src/status.rs`, `src/ui/status.rs` | Status updates: what one shows, the pane's sections and order, the viewer's place and timing, their downloads; the header button, the Status pane and the full-window viewer. |
 | `src/db/status.rs`, `src/session/status.rs` | The statuses store (apart from the chats; expiry after 24 hours, deletions, LID posters filed under their number) and statuses on the wire: live and history sync, downloads and their recovery, view receipts. |
-| `src/instance.rs`, `src/tray.rs` | One copy at a time (a named mutex, and events for "show" and "quit"), and the notification-area icon. |
+| `src/instance.rs`, `src/tray.rs` | One copy at a time (a named mutex and events for "show" and "quit" on Windows; a locked file and a Unix socket in the data folder elsewhere), and the notification-area icon. |
 | `src/clipboard.rs` | Clipboard keys; Ctrl+V reads files, pictures and text from the latest copy. |
 | `src/markup.rs` | WhatsApp text formatting and links. |
 | `src/ui/formatting.rs` | The composer's formatting shortcuts, menu and live formatting. |
@@ -500,9 +543,10 @@ another language, without saving it.
 | `src/ui/settings.rs`, `src/ui/settings/` | The Settings section: the list and its search, each page, the switches and dropdowns they share, the wallpapers drawn behind the chat, and the app lock's form and unlock screen. |
 | `src/session/settings.rs` | Settings on the wire: privacy values, the status audience, the default timer (asked through usync), blocked contacts, link previews, marking a chat unread, security code notices and reactions for notifications. |
 | `src/app_lock.rs` | The app lock: the salted PBKDF2 hash, checking a password on its own thread, waiting after wrong ones, locking after time without use. |
-| `src/notify.rs` | Windows notifications: the toast XML, the AppUserModelID registration, which messages, reactions and calls notify, and clicks that open the chat. |
+| `src/notify.rs`, `src/notify/desktop.rs` | Windows notifications: the toast XML, the AppUserModelID registration, which messages, reactions and calls notify, and clicks that open the chat; the same notifications over D-Bus on Linux and through Notification Center on macOS. |
 | `src/shortcuts.rs` | The window's keyboard shortcuts and their list. |
 | `src/locate.rs` | Where this computer is, from Windows location services. |
+| `src/system_fonts.rs`, `assets/fonts/` | The system's text and emoji fonts on Linux (fontconfig) and macOS, and the built-in icon font with the script that makes it from Fluent UI System Icons (`build_icons.py`). |
 | `src/voice_note.rs`, `src/voice_note/`, `src/ui/voice.rs` | Voice messages: recording from the microphone (through the calls' capture), waveforms from messages or files, the speech model's download and check, the transcription worker, and the composer's microphone, recording bar, player card and model question. |
 | `src/voice_note/whisper.rs`, `src/voice_note/whisper_shim.cpp`, `build/whisper.rs`, `third_party/whisper.cpp/` | Local speech recognition: whisper.cpp 1.8.3 (MIT, CPU only, trimmed to what the build uses) built with CMake as static libraries, and a small C shim so no bindings need generating. |
 | `src/db/audio.rs`, `src/session/voice.rs` | What the store keeps of audio messages (waveforms worked out here, transcripts) and voice messages on the wire: encoding, upload, sending, "recording audio…". |
@@ -533,7 +577,7 @@ and the version it names, so a new key means a version people install by hand on
 0.1.0 have no updater and must be replaced by hand once too.
 
 `.github/workflows/ci.yml` checks formatting, runs clippy and the tests, and builds, on every
-push to `main` and every pull request.
+push to `main` and every pull request; clippy and the tests run on Linux and macOS too.
 
 ## Checks
 
@@ -571,5 +615,8 @@ and is not covered by the MIT license.
 
 `third_party/whisper.cpp/` is whisper.cpp and ggml by the ggml authors, under their own MIT license
 (`third_party/whisper.cpp/LICENSE`).
+
+`assets/fonts/icons.ttf` is a subset of Fluent UI System Icons, Copyright (c) 2020 Microsoft
+Corporation, under the MIT license (`assets/fonts/LICENSE-fluentui-system-icons.txt`).
 
 WhatsApp is a trademark of WhatsApp LLC; this project is not affiliated with it or with Meta.

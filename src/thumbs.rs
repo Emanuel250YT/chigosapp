@@ -189,9 +189,12 @@ fn make(job: &Job) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    #[cfg(windows)]
     use std::time::{Duration, Instant};
 
-    use crate::thumbs::{Kind, Thumb, Thumbs, file_name};
+    use crate::thumbs::{Kind, file_name};
+    #[cfg(windows)]
+    use crate::thumbs::{Thumb, Thumbs};
 
     #[test]
     fn cache_names_are_stable_and_distinct() {

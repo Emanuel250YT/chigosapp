@@ -36,7 +36,7 @@ linked device through the multi-device protocol of
 
 |  |  |
 |---|---|
-| **Native and light** | egui on OpenGL, no browser engine: one process with about a seventh of the WhatsApp app's memory. |
+| **Native and light** | egui on OpenGL, no browser engine: one process with about an eleventh of the WhatsApp app's memory. |
 | **Your chats right away** | History syncs into a local store, so the next start opens on your chats before it connects. |
 | **Calls and screen sharing** | Voice and video calls, one to one and in groups, with per-person volume and screen sharing. |
 | **Voice notes with transcripts** | Record with a live waveform; transcripts are made on your computer by whisper.cpp, nothing is uploaded. |
@@ -44,13 +44,13 @@ linked device through the multi-device protocol of
 
 ## Next to the WhatsApp app
 
-Measured on one Windows 11 PC on 2026-12-13, with both apps open at the same time:
+Measured on one Windows 11 PC on 2026-12-13:
 
-**7× less memory and 4.5× less disk space than the WhatsApp app.**
+**11× less memory and 4.5× less disk space than the WhatsApp app.**
 
 |  | Chigosapp | WhatsApp app | Chigosapp uses |
 |---|---:|---:|---:|
-| Memory | **235 MB** | 1,646 MB | **7× less** (−86%) |
+| Memory | **146 MB** | 1,646 MB | **11× less** (−91%) |
 | Size on disk | **49 MB** | 219 MB | **4.5× less** (−78%) |
 | Processes | **1** | 9 | **9× fewer** (−89%) |
 | Threads | **20** | 346 | **17× fewer** (−94%) |

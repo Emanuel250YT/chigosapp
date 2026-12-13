@@ -58,7 +58,7 @@
  "against {=procs_them} for the WhatsApp app": "gegenüber {=procs_them} bei der WhatsApp-App",
  "{=threads_us} {#threads_us:thread|threads}": "{=threads_us} {#threads_us:Thread|Threads}",
  "against {=threads_them} for the WhatsApp app": "gegenüber {=threads_them} bei der WhatsApp-App",
- "Measured on {=measured} on one Windows 11 PC, both apps open at the same time.": "Gemessen am {=measured} auf einem PC mit Windows 11, beide Apps gleichzeitig geöffnet.",
+ "Measured on {=measured} on one Windows 11 PC.": "Gemessen am {=measured} auf einem PC mit Windows 11.",
  "Memory: private bytes summed over each app's processes; Chigosapp open {=hours_us} {#hours_us:hour|hours} with a real account and its full history, WhatsApp Desktop {=whatsapp_version} open {=hours_them} {#hours_them:hour|hours} (WhatsApp.Root and {=webview_procs} WebView2 {#webview_procs:process|processes}).": "RAM: private Bytes, summiert über die Prozesse jeder App; Chigosapp war {=hours_us} {#hours_us:Stunde|Stunden} mit einem echten Konto und dessen vollständigem Verlauf geöffnet, WhatsApp Desktop {=whatsapp_version} war {=hours_them} {#hours_them:Stunde|Stunden} geöffnet (WhatsApp.Root und {=webview_procs} WebView2-{#webview_procs:Prozess|Prozesse}).",
  "Size: chigosapp.exe, speech-to-text engine included, against WhatsApp's package folder, without the shared WebView2 runtime it also needs.": "Größe: chigosapp.exe samt Spracherkennung gegenüber dem Paketordner von WhatsApp, ohne die gemeinsam genutzte WebView2-Runtime, die WhatsApp zusätzlich braucht.",
  "Memory, size, processes and threads of Chigosapp and the WhatsApp app": "RAM, Größe, Prozesse und Threads von Chigosapp und der WhatsApp-App",

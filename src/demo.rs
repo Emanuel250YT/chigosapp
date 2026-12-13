@@ -3,6 +3,7 @@
 pub mod docs;
 mod status;
 pub mod stickers;
+mod voice_notes;
 
 use whatsapp_rust::prelude::{MessageBuilderExt, MessageField};
 use whatsapp_rust::waproto::whatsapp as wa;
@@ -134,14 +135,7 @@ fn sticker(animated: bool) -> wa::Message {
 }
 
 fn voice(seconds: u32) -> wa::Message {
-    let mut message = wa::Message::default();
-    message.audio_message = MessageField::some({
-        let mut audio = wa::message::AudioMessage::default();
-        audio.seconds = Some(seconds);
-        audio.ptt = Some(true);
-        audio
-    });
-    message
+    voice_notes::voice(seconds, seconds)
 }
 
 fn document(name: &str, size: u64) -> wa::Message {
@@ -857,7 +851,9 @@ pub fn fill(db: &Db) {
 /// `search` searches Ana's chat for "cancion" and shows the newest result.
 /// `emoji` opens the expressions panel on its emoji (searching "heart", or what
 /// `CHIGOSAPP_DEMO_SEARCH` says) and `gifs` on its GIFs, playing. `status` shows the Status
-/// pane and `status-viewer` the status viewer on a photo.
+/// pane and `status-viewer` the status viewer on a photo. `voice-record` records a voice message
+/// for Mamá, `voice-group` shows voice messages and an audio file in the football group,
+/// `voice-transcript` a transcript and one being made, `voice-model` the speech model question.
 pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.demo = true;
     // Screenshots at the normal size, unless CHIGOSAPP_DEMO_ZOOM asks for another.
@@ -879,7 +875,8 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         Some(
             "docs" | "pdf" | "pdf-broken" | "textfile" | "file" | "formatting" | "shared-docs",
         ) => TRABAJO,
-        Some("voice") => MAMA,
+        Some("voice" | "voice-record" | "voice-transcript" | "voice-model") => MAMA,
+        Some("voice-group") => FUTBOL,
         Some("media") => CAMI,
         Some("view-once" | "attach-view-once") => SOFI,
         Some("call" | "chat-exit") => FUTBOL,
@@ -890,6 +887,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         Some("attach") => attach(app),
         Some("attach-view-once") => attach_view_once(app),
         Some("voice") => voice_note(app, ctx),
+        Some(scene) if scene.starts_with("voice-") => voice_notes::enter(app, scene),
         Some("call") => group_call(app),
         Some("ring") => {
             let mut call =
@@ -1155,13 +1153,13 @@ fn attach_view_once(app: &mut App) {
         .insert(SOFI.to_owned(), "Mirá esta 👀".to_owned());
 }
 
-/// `--demo-chat voice`: Mamá's voice note downloaded (a one-second tone) and paused part way.
+/// `--demo-chat voice`: Mamá's voice note downloaded (47 seconds that sound a bit like speech)
+/// and paused part way.
 fn voice_note(app: &mut App, ctx: &egui::Context) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = std::env::temp_dir().join("chigosapp-demo");
-    let path = dir.join("voice.ogg");
-    let copied = std::fs::create_dir_all(&dir)
-        .and_then(|_| std::fs::copy(root.join("tests/fixtures/voice.ogg"), &path));
+    let path = std::env::temp_dir()
+        .join("chigosapp-demo")
+        .join("voice.ogg");
+    let made = voice_notes::speech_file(&path, 47);
     let Some(message) = app
         .messages
         .iter()
@@ -1169,7 +1167,7 @@ fn voice_note(app: &mut App, ctx: &egui::Context) {
     else {
         return;
     };
-    if copied.is_err() {
+    if made.is_none() {
         return;
     }
     let key = (message.chat.clone(), message.id.clone());

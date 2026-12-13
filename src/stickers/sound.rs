@@ -13,6 +13,8 @@ pub const MAX_SECONDS: f32 = 10.0;
 pub const MIN_SECONDS: f32 = 0.5;
 /// Opus bitrate: speech and short music bits stay clear, and 10 seconds weigh about 40 KB.
 const BITRATE: i32 = 32_000;
+/// Voice messages: tuned for speech, about 180 KB a minute (WhatsApp's own are smaller still).
+const VOICE_BITRATE: i32 = 24_000;
 /// 20 ms packets at [`RATE`].
 const FRAME: usize = RATE as usize / 50;
 /// Opus counts granule positions and the pre-skip at 48 kHz, whatever the input rate.
@@ -70,11 +72,20 @@ pub struct Encoded {
 
 /// Encodes [`RATE`] mono samples as an Ogg Opus file.
 pub fn encode(samples: &[i16]) -> Result<Encoded> {
+    encode_as(samples, opus::Application::Audio, BITRATE)
+}
+
+/// Encodes a recorded voice message ([`RATE`] mono samples) as Ogg Opus, tuned for speech.
+pub fn encode_voice(samples: &[i16]) -> Result<Encoded> {
+    encode_as(samples, opus::Application::Voip, VOICE_BITRATE)
+}
+
+fn encode_as(samples: &[i16], application: opus::Application, bitrate: i32) -> Result<Encoded> {
     ensure!(!samples.is_empty(), "the sound is empty");
-    let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Audio)
-        .context("opus encoder")?;
+    let mut encoder =
+        opus::Encoder::new(RATE, opus::Channels::Mono, application).context("opus encoder")?;
     encoder
-        .set_bitrate(opus::Bitrate::Bits(BITRATE))
+        .set_bitrate(opus::Bitrate::Bits(bitrate))
         .context("opus bitrate")?;
     let lookahead = encoder.get_lookahead().unwrap_or(0).max(0) as usize;
     let pre_skip = lookahead as u64 * OPUS_RATE / u64::from(RATE);

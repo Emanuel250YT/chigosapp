@@ -54,6 +54,8 @@ webp = { version = "0.3", default-features = false }
 unicode-normalization = "0.1"
 # Grapheme clusters: messages of only one to three emojis are drawn big.
 unicode-segmentation = "1"
+# The speech model's one-time download, over the same TLS setup whatsapp-rust's own HTTP uses.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 # The 0.8.0 release fails group sends since WhatsApp's 2026-12-07 server change (upstream #2233,
 # #2256); main carries the fixes until 0.9 is published.
 # `voip` brings calls: the media engine, the relay transport and Opus (libopus, built with CMake).
@@ -98,6 +100,9 @@ windows = { version = "0.62", features = [
 windows = { version = "0.62", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [build-dependencies]
+# whisper.cpp (third_party/whisper.cpp) is built with CMake; its C++ shim with cc.
+cc = "1"
+cmake = "0.1"
 embed-resource = "3"
 
 [profile.release]

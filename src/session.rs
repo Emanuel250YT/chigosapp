@@ -32,9 +32,11 @@ mod chat_actions;
 mod reupload;
 mod status;
 mod stickers;
+mod voice;
 pub use chat_actions::{ChatAction, EIGHT_HOURS, ONE_WEEK};
 pub use status::{StatusCommand, StatusEvent};
 pub use stickers::delete_files as delete_sticker_files;
+pub use voice::{Samples, VoiceCommand};
 
 #[derive(Debug)]
 pub enum Command {
@@ -133,6 +135,8 @@ pub enum Command {
     EditProfile(ProfileEdit),
     /// Statuses: a download, or one seen.
     Status(StatusCommand),
+    /// Voice messages: sending a recording, and "recording audio…" meanwhile.
+    Voice(VoiceCommand),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -150,7 +154,7 @@ impl Command {
                 | Command::MyProfile
                 | Command::FetchSticker(_)
                 | Command::Status(_)
-        )
+        ) || matches!(self, Command::Voice(voice) if voice.is_background())
     }
 }
 
@@ -1534,6 +1538,7 @@ impl Ingest {
             Command::FetchSticker(hash) => self.fetch_sticker(client, &hash).await,
             Command::DeleteSticker(hash) => self.delete_sticker(client, &hash).await,
             Command::Status(command) => self.status_command(client, command).await,
+            Command::Voice(command) => self.voice_command(client, command).await,
             Command::StickerSound { chat, id } => {
                 let result = self
                     .sticker_sound(client, &chat, &id)

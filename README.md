@@ -498,6 +498,7 @@ another language, without saving it.
 | `src/calls.rs`, `src/ui/calls.rs`, `src/ui/calls/panels.rs` | The Calls section: what a call in the history is and how runs of them fold into rows, the numbers, usernames and times typed, the window's state and its commands; the pane (favorites, history, search) and the panels on the right (start, link, dial pad, schedule, call info). |
 | `src/db/calls.rs`, `src/session/calls.rs` | The call history store (the phone's record wins, deletions stay, seen marks) and calls on the wire: the call log from app-state and history sync, calls made and taken here filed when they end, call links, number checks, username lookups and scheduled calls. |
 | `src/docview.rs`, `src/docview/`, `src/ui/docview.rs` | The document viewer: what kind a file is, PDF pages rendered by `Windows.Data.Pdf` on their own thread in tiles, text decoding, and the viewer over the chat. |
+| `site/`, `docs/` | The website (GitHub Pages, `docs/` on `main`) in the app's nine languages: `site/page.html` (the English page), `site/locales/*.json` (one dictionary per language) and the measured numbers in `site/build.py`; `python site/build.py` writes `docs/index.html` and `docs/<language>/index.html`. |
 
 ## Releases
 

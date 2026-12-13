@@ -8,6 +8,7 @@
 #[macro_use]
 mod i18n;
 mod app;
+mod app_lock;
 mod badge;
 mod business;
 mod call;
@@ -24,13 +25,16 @@ mod lists;
 mod locate;
 mod markup;
 mod model;
+mod notify;
 mod paths;
 mod pins;
 mod playback;
 mod profile;
 mod search;
 mod session;
+mod settings;
 mod share;
+mod shortcuts;
 mod status;
 mod stickers;
 mod theme;
@@ -84,6 +88,8 @@ fn main() -> eframe::Result {
     }
     let screenshot_run = args.iter().any(|a| a == "--screenshot");
     let background = !screenshot_run && !args.iter().any(|a| a == "--probe-qr");
+    // Started with Windows (Settings > General): straight to the notification area.
+    let hidden = background && args.iter().any(|a| a == "--hidden");
     let _instance = if background {
         match instance::claim(scope) {
             instance::Claim::First(guard) => Some(guard),
@@ -163,7 +169,8 @@ fn main() -> eframe::Result {
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([860.0, 540.0])
             .with_icon(icon())
-            .with_active(screenshot.is_none() && !args.iter().any(|a| a == "--no-focus")),
+            .with_active(screenshot.is_none() && !args.iter().any(|a| a == "--no-focus"))
+            .with_visible(!hidden),
         centered: true,
         // Ctrl+V pastes files and pictures too: crate::clipboard reads the keys itself.
         clipboard_shortcuts: false,
@@ -236,6 +243,11 @@ fn main() -> eframe::Result {
                 }
                 instance::listen(scope, cc.egui_ctx.clone(), signals);
                 app.signals = Some(receiver);
+            }
+            // Without the notification area's icon a hidden window could never come back.
+            if hidden && app.tray.is_none() {
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
             Ok(Box::new(app))
         }),

@@ -1045,9 +1045,12 @@ impl Calls {
             fps: MAX_FPS,
             ..ShareSettings::default()
         };
-        tokio::task::spawn_blocking(move || StreamSource::camera(None, settings, move || repaint()))
-            .await
-            .context("camera")?
+        tokio::task::spawn_blocking(move || {
+            // The camera picked in Settings > Video and voice, else Windows' first.
+            StreamSource::camera(crate::settings::camera_index(), settings, move || repaint())
+        })
+        .await
+        .context("camera")?
     }
 
     /// The camera for a call being placed or answered; when it cannot start, the call goes on

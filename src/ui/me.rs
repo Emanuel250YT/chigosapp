@@ -324,7 +324,7 @@ fn note(ui: &mut Ui, text: &str) {
 
 /// The interface's language: Windows' first, then each language in its own name. A pick
 /// shows at once and is kept for the next launch (crate::i18n).
-fn language_choice(app: &mut App, ui: &mut Ui) {
+pub(crate) fn language_choice(app: &mut App, ui: &mut Ui) {
     use crate::i18n::Language;
     let automatic = t!(
         "Same as Windows ({language})",

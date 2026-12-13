@@ -211,6 +211,12 @@ pub struct App {
     /// The chat list's panels (new chat, group, community, contact), select mode and the
     /// communities section (`crate::ui::new_chat`).
     pub tools: crate::ui::new_chat::ChatTools,
+    /// The Settings section's pages (`crate::ui::settings`).
+    pub settings_view: crate::ui::settings::SettingsView,
+    /// The app lock (`crate::app_lock`).
+    pub lock: crate::app_lock::LockState,
+    /// Windows notifications (`crate::notify`).
+    pub toasts: crate::notify::Toasts,
 }
 
 /// The interface can shrink to half and grow to double.
@@ -428,6 +434,9 @@ impl App {
             language: crate::i18n::chosen(),
             business: Default::default(),
             tools: Default::default(),
+            settings_view: Default::default(),
+            lock: Default::default(),
+            toasts: Default::default(),
         };
         app.reload();
         app.business.load(&app.db);
@@ -589,6 +598,9 @@ impl App {
             Event::Disconnected(reason) => self.connection = Connection::Reconnecting(reason),
             Event::LoggedOut => {
                 self.auth = Auth::LoggedOut;
+                crate::app_lock::forget(self);
+                crate::notify::forget(self);
+                self.settings_view = Default::default();
                 self.chats.clear();
                 self.messages.clear();
                 self.open = None;
@@ -746,10 +758,12 @@ impl App {
             Event::Business(event) => self.business_event(event),
             Event::Channels(event) => self.channel_event(ctx, event),
             Event::Groups(event) => crate::ui::new_chat::event(self, ctx, event),
+            Event::Settings(event) => crate::ui::settings::event(self, ctx, event),
         }
     }
 
     fn message_arrived(&mut self, ctx: &egui::Context, message: Message) {
+        crate::notify::message(self, ctx, &message);
         let open = self.open.as_deref() == Some(message.chat.as_str());
         if matches!(message.body, Body::Video { gif: true, .. }) {
             self.expressions.gifs_changed();
@@ -798,6 +812,13 @@ impl App {
         self.reload_soon();
     }
 
+    /// Draws the interface at `zoom` (Settings > General), kept like Ctrl + wheel keeps it.
+    pub fn set_zoom(&mut self, ctx: &egui::Context, zoom: f32) {
+        self.zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+        ctx.set_zoom_factor(self.zoom);
+        self.zoom_save_due = Some(Instant::now() + Duration::from_millis(600));
+    }
+
     /// Ctrl + wheel (or a touchpad pinch), Ctrl + plus/minus and Ctrl + 0 make the whole
     /// interface bigger or smaller; the size is kept for the next launch.
     pub fn zoom_input(&mut self, ctx: &egui::Context) {
@@ -840,6 +861,12 @@ impl App {
         {
             voice.player.pause();
         }
+        if matches!(
+            update,
+            CallUpdate::Started { .. } | CallUpdate::Connected | CallUpdate::Ended { .. }
+        ) {
+            crate::notify::call_stopped(self);
+        }
         match update {
             CallUpdate::Ringing {
                 id,
@@ -849,6 +876,7 @@ impl App {
                 video,
             } => {
                 if self.call.is_none() {
+                    crate::notify::call_ringing(self, ctx, &chat, &caller, video);
                     let mut call = CallView::new(id, chat, group, CallPhase::Ringing);
                     call.caller = Some(caller);
                     call.video = video;
@@ -999,9 +1027,6 @@ impl App {
 
     /// Opens the starred messages (the chat list's menu): filled by the starred messages view.
     pub fn open_starred(&mut self) {}
-
-    /// Locks the app at once (the chat list's menu): filled by the settings agent.
-    pub fn lock_now(&mut self) {}
 
     pub fn open_chat(&mut self, ctx: &egui::Context, chat: ChatId) {
         if self.open.as_deref() == Some(chat.as_str()) {
@@ -1525,7 +1550,11 @@ impl App {
                 crate::instance::Signal::Quit => self.quit(ctx),
             }
         }
-        if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+        if self.tray.is_some()
+            && !self.quitting
+            && crate::settings::with(|s| s.close_to_tray)
+            && ctx.input(|i| i.viewport().close_requested())
+        {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             // Nothing is drawn while hidden: the pictures leave memory and come back from

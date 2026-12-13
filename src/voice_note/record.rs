@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
-use cpal::traits::HostTrait;
 
 use crate::call::devices::{DeviceError, Linear, input_stream};
 use crate::paths;
@@ -178,8 +177,8 @@ type Ready = std::sync::mpsc::Sender<Result<(), String>>;
 
 fn run(shared: Arc<Mutex<Capture>>, stop: Arc<AtomicBool>, ready: Ready) {
     let captured: Arc<Mutex<Vec<f32>>> = Arc::default();
-    let opened = cpal::default_host()
-        .default_input_device()
+    // The microphone picked in Settings > Video and voice, else Windows' default.
+    let opened = crate::settings::input_device(&cpal::default_host())
         .ok_or_else(DeviceError::no_microphone)
         .and_then(|device| {
             let captured = captured.clone();

@@ -38,7 +38,7 @@ mod profile;
 pub mod rail;
 mod search;
 pub mod select;
-mod settings;
+pub mod settings;
 pub mod start;
 mod status;
 pub mod stickers;
@@ -51,6 +51,9 @@ pub const MAX_TEXTURE_SIDE: usize = 2048;
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.background(ctx);
+        crate::app_lock::tick(self, ctx);
+        crate::notify::tick(self, ctx);
+        crate::shortcuts::before(self, ctx);
         self.zoom_input(ctx);
         self.pump(ctx);
         self.poll_profile(ctx);
@@ -58,6 +61,7 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        crate::app_lock::saw_input(self, raw_input);
         status::take_keys(self, raw_input);
         crate::clipboard::translate(self, ctx, raw_input);
         raw_input.max_texture_side = Some(
@@ -69,6 +73,15 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.screenshot_tick(&ui.ctx().clone());
+        // Locked: the unlock screen alone (and the way out, logging out).
+        if self.lock.locked {
+            settings::lock::screen(self, ui);
+            confirm_logout(self, &ui.ctx().clone());
+            notice(self, ui);
+            self.playback.end_frame();
+            self.documents.end_frame();
+            return;
+        }
         match self.auth {
             Auth::LoggedIn => main_view(self, ui),
             Auth::LoggedOut => login_view(self, ui),
@@ -109,7 +122,7 @@ fn fill(color: Color32) -> Frame {
 }
 
 /// Text cut with an ellipsis to fit `max_width`, painted at `pos` (left, vertically centered).
-fn paint_text(
+pub(crate) fn paint_text(
     ui: &Ui,
     pos: Pos2,
     text: &str,
@@ -274,7 +287,7 @@ pub fn ticks(ui: &Ui, right: f32, y: f32, status: Status, size: f32) -> f32 {
 }
 
 /// A rounded search field with a magnifier, `width` wide.
-fn search_field(
+pub(crate) fn search_field(
     ui: &mut Ui,
     text: &mut String,
     id: egui::Id,
@@ -311,7 +324,7 @@ fn search_field(
         .inner
 }
 
-fn icon_button(ui: &mut Ui, glyph: &str, tooltip: &str, size: f32) -> egui::Response {
+pub(crate) fn icon_button(ui: &mut Ui, glyph: &str, tooltip: &str, size: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let color = if response.hovered() {
         theme::BRIGHT

@@ -86,6 +86,17 @@ pub mod glyph {
     pub const FIT_WIDTH: &str = "\u{E9A6}";
     pub const FOLDER: &str = "\u{E8B7}";
     pub const LOCK: &str = "\u{E72E}";
+    /// Log out (the Settings list).
+    pub const SIGN_OUT: &str = "\u{F3B1}";
+    pub const KEYBOARD: &str = "\u{E765}";
+    pub const HELP: &str = "\u{E9CE}";
+    pub const KEY: &str = "\u{E8D7}";
+    pub const LAPTOP: &str = "\u{E7F8}";
+    pub const BELL: &str = "\u{EA8F}";
+    pub const SHIELD: &str = "\u{E705}";
+    pub const INFO: &str = "\u{E946}";
+    pub const SYNC: &str = "\u{E895}";
+    pub const MAIL: &str = "\u{E715}";
     pub const PLAY: &str = "\u{E768}";
     pub const PAUSE: &str = "\u{E769}";
     pub const REPLAY: &str = "\u{E72C}";
@@ -148,7 +159,6 @@ pub mod glyph {
     pub const LIST: &str = "\u{E8FD}";
     pub const BROADCAST: &str = "\u{E95A}";
     pub const LIGHTNING: &str = "\u{E945}";
-    pub const HELP: &str = "\u{E9CE}";
 }
 
 pub fn icon(size: f32) -> FontId {

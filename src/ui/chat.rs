@@ -283,6 +283,7 @@ fn day_of(ts: i64) -> Option<chrono::NaiveDate> {
 }
 
 fn messages(app: &mut App, ui: &mut Ui, chat: &Chat) {
+    crate::ui::settings::wallpaper::paint(ui);
     let group = chat.kind == ChatKind::Group;
     // Showing an older part of the chat (after a jump to a search result): no sticking to the
     // bottom, which is not the newest message.
@@ -1631,9 +1632,8 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
     }
     let id = composer_id(chat_id);
     let mut send = false;
-    if ui.memory(|m| m.has_focus(id))
-        && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
-    {
+    // Enter, or Ctrl+Enter (Settings > Chats > Enter is send).
+    if ui.memory(|m| m.has_focus(id)) && crate::settings::send_key(ui) {
         send = true;
     }
     let mut draft = app.drafts.remove(chat_id).unwrap_or_default();

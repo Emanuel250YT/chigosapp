@@ -37,6 +37,7 @@ mod groups_create;
 mod lists;
 mod pins;
 mod reupload;
+pub mod settings;
 mod status;
 mod stickers;
 mod voice;
@@ -164,6 +165,8 @@ pub enum Command {
     Channels(crate::channels::ChannelCommand),
     /// New chats, groups, communities and contacts (`groups_create`).
     Groups(GroupsCommand),
+    /// Settings: privacy, blocked contacts, the default timer, link previews, mark unread.
+    Settings(settings::SettingsCommand),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -318,6 +321,8 @@ pub enum Event {
     Channels(crate::channels::ChannelEvent),
     /// Answers about new chats, groups, communities and contacts.
     Groups(GroupsEvent),
+    /// Answers to [`Command::Settings`], settings synced from the phone, reactions.
+    Settings(settings::SettingsEvent),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1161,6 +1166,10 @@ impl Ingest {
                 let _ = std::fs::remove_file(avatar_dir().join(avatar_file(&jid)));
                 self.out.send(Event::Avatar { jid, bytes: None });
             }
+            Event_::IdentityChange(change) => self.identity_changed(client, change).await,
+            Event_::DisableLinkPreviewsUpdate(update) => {
+                self.link_previews_synced(update.previews_disabled)
+            }
             _ => {}
         }
     }
@@ -1403,6 +1412,9 @@ impl Ingest {
             Parsed::Reaction { target, emoji } => {
                 self.db
                     .write(|b| b.set_reaction(&chat, &target, &sender, &emoji))?;
+                if !source.is_from_me {
+                    self.reacted(&chat, &target, &sender, &emoji);
+                }
                 Some(target)
             }
             Parsed::Edit { target, .. } => {
@@ -1792,6 +1804,10 @@ impl Ingest {
             Command::Channels(command) => self.channel_command(client, command).await,
             Command::Groups(command) => {
                 self.groups_command(client, command).await;
+                Ok(())
+            }
+            Command::Settings(command) => {
+                self.settings_command(client, command).await;
                 Ok(())
             }
             Command::StickerSound { chat, id } => {

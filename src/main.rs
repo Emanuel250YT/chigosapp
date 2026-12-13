@@ -42,6 +42,7 @@ mod shortcuts;
 mod starred;
 mod status;
 mod stickers;
+mod system_fonts;
 mod theme;
 mod thumbs;
 mod tray;

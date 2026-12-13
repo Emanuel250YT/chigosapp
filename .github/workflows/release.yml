@@ -25,7 +25,8 @@ jobs:
           rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
           rustup default $env:RUST_TOOLCHAIN
 
-      - uses: Swatinem/rust-cache@v2
+      # No build cache here: the signed build starts clean, and no third-party action runs in
+      # the job that holds the signing key.
 
       # Calls build libopus with CMake. CMake may not know the generator the `cmake` crate picks
       # for the newest Visual Studio, so name the one installed on the runner.

@@ -29,7 +29,8 @@ jobs:
           rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal --component clippy,rustfmt
           rustup default $env:RUST_TOOLCHAIN
 
-      - uses: Swatinem/rust-cache@v2
+      # Pinned to a commit: a moved tag cannot change what runs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Calls build libopus with CMake. CMake may not know the generator the `cmake` crate picks
       # for the newest Visual Studio, so name the one installed on the runner.

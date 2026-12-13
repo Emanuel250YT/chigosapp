@@ -18,6 +18,7 @@ use crate::convert::{Parsed, body_of, for_sender, link_of, parse};
 use crate::i18n::Composed;
 
 mod audio;
+mod calls;
 mod chats;
 mod lists;
 mod pins;
@@ -123,6 +124,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(lists::SCHEMA)?;
     conn.execute_batch(pins::SCHEMA)?;
     conn.execute_batch(audio::SCHEMA)?;
+    conn.execute_batch(calls::SCHEMA)?;
     if new_stickers {
         stickers::backfill(conn)?;
     }
@@ -1144,6 +1146,7 @@ impl Db {
         )?;
         self.lock()
             .execute_batch(&format!("{}{}", lists::WIPE, pins::WIPE))?;
+        self.lock().execute_batch(calls::WIPE)?;
         Ok(())
     }
 

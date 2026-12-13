@@ -1,5 +1,6 @@
 //! `--demo`: made-up chats in an in-memory store, for screenshots and UI work without an account.
 
+mod calls;
 pub mod docs;
 mod lists;
 mod status;
@@ -841,6 +842,7 @@ pub fn fill(db: &Db) {
     });
     let _ = db.write(status::fill);
     lists::fill(db);
+    calls::fill(db);
 }
 
 /// Puts the window in the state screenshots show: linked, a chat open, someone typing.
@@ -931,6 +933,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             }
             crate::ui::expressions::demo(app, scene);
         }
+        Some(scene) if scene.starts_with("calls") => calls::enter(app, ctx, scene),
         _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));

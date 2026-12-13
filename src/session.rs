@@ -29,6 +29,7 @@ use crate::paths;
 use crate::share::{Card, Place};
 
 mod autodownload;
+mod calls;
 mod chat_actions;
 mod lists;
 mod pins;
@@ -148,6 +149,8 @@ pub enum Command {
     },
     /// Voice messages: sending a recording, and "recording audio…" meanwhile.
     Voice(VoiceCommand),
+    /// The Calls section: call links, numbers and usernames, scheduled calls.
+    Calls(crate::calls::CallsCommand),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -286,6 +289,8 @@ pub enum Event {
     Lists,
     /// A message was pinned or unpinned in this chat (`None`: in any chat).
     Pins(Option<ChatId>),
+    /// The call history changed, or an answer for the Calls section.
+    Calls(crate::calls::CallsEvent),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -673,10 +678,14 @@ async fn connect_once(
     let store = SqliteStore::open(path.to_string_lossy().as_ref())
         .await
         .context("open session store")?;
+    let call_log = calls::Recorder::new(db.clone(), out.clone());
     let calls = {
-        let (notify, repaint) = (out.clone(), out.repaint.clone());
+        let (notify, repaint, log) = (out.clone(), out.repaint.clone(), call_log.clone());
         crate::call::Calls::new(
-            Arc::new(move |update| notify.send(Event::Call(update))),
+            Arc::new(move |update| {
+                log.update(&update);
+                notify.send(Event::Call(update))
+            }),
             Arc::new(move || {
                 if let Some(ctx) = repaint.get() {
                     ctx.request_repaint();
@@ -689,6 +698,7 @@ async fn connect_once(
         db: db.clone(),
         out: out.clone(),
         calls,
+        call_log,
         reuploads: tokio::sync::Semaphore::new(reupload::AT_ONCE),
         tally: Default::default(),
         receipts: Default::default(),
@@ -823,6 +833,8 @@ struct Ingest {
     db: Arc<Db>,
     out: Out,
     calls: Arc<crate::call::Calls>,
+    /// Files the calls placed and received here in the history.
+    call_log: Arc<calls::Recorder>,
     /// Turns for asking the phone to upload expired media again (see [`reupload::AT_ONCE`]).
     reuploads: tokio::sync::Semaphore,
     /// Media recovery outcomes waiting for their summary line in the debug log.
@@ -856,6 +868,7 @@ impl Ingest {
                     _ => call.from.clone(),
                 };
                 let chat = self.chat_key(client, &who).await;
+                self.call_log.stanza(&call.action);
                 self.calls.incoming(client, call, chat).await;
             }
             Event_::PairingCode(code) => self.out.send(Event::PairCode(code.code.clone())),
@@ -1106,6 +1119,8 @@ impl Ingest {
                 }
                 self.group_notice(client, update).await;
             }
+            Event_::CallLogSync(sync) => self.call_log_synced(client, sync).await,
+            Event_::CallLogHistory(history) => self.call_log_history(client, history).await,
             Event_::PictureUpdate(update) => {
                 let jid = self.chat_key(client, &update.jid).await;
                 let _ = std::fs::remove_file(avatar_dir().join(avatar_file(&jid)));
@@ -1488,7 +1503,14 @@ impl Ingest {
                 }
                 self.send(client, &chat, message).await
             }
-            Command::Call(call) => self.calls.command(client, call).await,
+            Command::Call(call) => {
+                self.call_log.command(&call);
+                self.calls.command(client, call).await
+            }
+            Command::Calls(command) => {
+                self.calls_command(client, command).await;
+                Ok(())
+            }
             Command::Profile(chat) => {
                 let info = self.profile(client, &chat).await;
                 self.out.send(Event::Profile(Box::new(info)));

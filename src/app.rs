@@ -202,6 +202,12 @@ pub struct App {
     pub pins: crate::pins::PinBar,
     /// The language picked on the profile page; `None` follows Windows' (`crate::i18n`).
     pub language: Option<crate::i18n::Language>,
+    /// The Settings section's pages (`crate::ui::settings`).
+    pub settings_view: crate::ui::settings::SettingsView,
+    /// The app lock (`crate::app_lock`).
+    pub lock: crate::app_lock::LockState,
+    /// Windows notifications (`crate::notify`).
+    pub toasts: crate::notify::Toasts,
 }
 
 /// The interface can shrink to half and grow to double.
@@ -415,6 +421,9 @@ impl App {
             lists: Default::default(),
             pins: Default::default(),
             language: crate::i18n::chosen(),
+            settings_view: Default::default(),
+            lock: Default::default(),
+            toasts: Default::default(),
         };
         app.reload();
         app.me = app.db.my_jid();
@@ -575,6 +584,9 @@ impl App {
             Event::Disconnected(reason) => self.connection = Connection::Reconnecting(reason),
             Event::LoggedOut => {
                 self.auth = Auth::LoggedOut;
+                crate::app_lock::forget(self);
+                crate::notify::forget(self);
+                self.settings_view = Default::default();
                 self.chats.clear();
                 self.messages.clear();
                 self.open = None;
@@ -725,10 +737,12 @@ impl App {
             Event::Status(event) => self.status_event(event),
             Event::Lists => self.reload_soon(),
             Event::Pins(chat) => self.pins.changed(chat.as_deref()),
+            Event::Settings(event) => crate::ui::settings::event(self, ctx, event),
         }
     }
 
     fn message_arrived(&mut self, ctx: &egui::Context, message: Message) {
+        crate::notify::message(self, ctx, &message);
         let open = self.open.as_deref() == Some(message.chat.as_str());
         if matches!(message.body, Body::Video { gif: true, .. }) {
             self.expressions.gifs_changed();
@@ -775,6 +789,13 @@ impl App {
         self.reload_soon();
     }
 
+    /// Draws the interface at `zoom` (Settings > General), kept like Ctrl + wheel keeps it.
+    pub fn set_zoom(&mut self, ctx: &egui::Context, zoom: f32) {
+        self.zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+        ctx.set_zoom_factor(self.zoom);
+        self.zoom_save_due = Some(Instant::now() + Duration::from_millis(600));
+    }
+
     /// Ctrl + wheel (or a touchpad pinch), Ctrl + plus/minus and Ctrl + 0 make the whole
     /// interface bigger or smaller; the size is kept for the next launch.
     pub fn zoom_input(&mut self, ctx: &egui::Context) {
@@ -817,6 +838,12 @@ impl App {
         {
             voice.player.pause();
         }
+        if matches!(
+            update,
+            CallUpdate::Started { .. } | CallUpdate::Connected | CallUpdate::Ended { .. }
+        ) {
+            crate::notify::call_stopped(self);
+        }
         match update {
             CallUpdate::Ringing {
                 id,
@@ -826,6 +853,7 @@ impl App {
                 video,
             } => {
                 if self.call.is_none() {
+                    crate::notify::call_ringing(self, ctx, &chat, &caller, video);
                     let mut call = CallView::new(id, chat, group, CallPhase::Ringing);
                     call.caller = Some(caller);
                     call.video = video;
@@ -1493,7 +1521,11 @@ impl App {
                 crate::instance::Signal::Quit => self.quit(ctx),
             }
         }
-        if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+        if self.tray.is_some()
+            && !self.quitting
+            && crate::settings::with(|s| s.close_to_tray)
+            && ctx.input(|i| i.viewport().close_requested())
+        {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             // Nothing is drawn while hidden: the pictures leave memory and come back from

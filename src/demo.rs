@@ -931,6 +931,12 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             }
             crate::ui::expressions::demo(app, scene);
         }
+        Some(scene)
+            if scene.starts_with("settings")
+                || matches!(scene, "lock" | "lock-wrong" | "wallpaper") =>
+        {
+            crate::ui::settings::demo(app, scene)
+        }
         _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));

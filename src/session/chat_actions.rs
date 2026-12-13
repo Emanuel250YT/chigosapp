@@ -180,7 +180,7 @@ impl Ingest {
 
     /// The messages a chat action covers, named by the chat's newest one: the phone applies
     /// it to exactly those, not to anything newer it has that this computer has not seen.
-    fn range(&self, chat: &str, jid: &Jid) -> Option<SyncActionMessageRange> {
+    pub(super) fn range(&self, chat: &str, jid: &Jid) -> Option<SyncActionMessageRange> {
         let newest = self.db.newest_message(chat).ok()??;
         let sender: Option<Jid> = if newest.from_me || ChatKind::of(chat) != ChatKind::Group {
             None

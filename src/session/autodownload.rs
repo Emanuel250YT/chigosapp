@@ -243,6 +243,14 @@ pub(super) async fn work(ingest: Arc<Ingest>, client: Arc<Client>, jobs: Jobs) {
 impl Ingest {
     /// Downloads one queued photo or sticker, never asking the phone (see [`RECOVERY`]).
     async fn keep(&self, client: &Client, job: &Job) -> Outcome {
+        // Settings > Chats > Media auto-download; what the window asks for still downloads.
+        let wanted = crate::settings::with(|s| match job.kind {
+            Kind::Photo => s.download_photos,
+            Kind::Sticker => s.download_stickers,
+        });
+        if job.done.is_none() && !wanted {
+            return Outcome::Skipped;
+        }
         if crate::session::stored_picture(&job.chat, &job.id, job.kind == Kind::Sticker).is_some() {
             return Outcome::OnDisk;
         }

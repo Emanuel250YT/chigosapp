@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, StreamTrait};
 
 use crate::call::mixer::{Mixer, RATE};
 use crate::paths;
@@ -122,8 +122,8 @@ fn run(
     ready: Ready,
 ) {
     let host = cpal::default_host();
-    let speakers = match host
-        .default_output_device()
+    // The speakers and microphone picked in Settings > Video and voice, else Windows' defaults.
+    let speakers = match crate::settings::output_device(&host)
         .ok_or_else(DeviceError::no_speakers)
         .and_then(|device| output_stream(&device, mixer))
     {
@@ -135,8 +135,7 @@ fn run(
     };
     let captured: Arc<Mutex<Vec<f32>>> = Arc::default();
     let mut capture_rate = RATE;
-    let microphone = host
-        .default_input_device()
+    let microphone = crate::settings::input_device(&host)
         .ok_or_else(DeviceError::no_microphone)
         .and_then(|device| {
             let captured = captured.clone();

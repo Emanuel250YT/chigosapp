@@ -4,3 +4,6 @@
 !/docs/**/*.png
 /.claude/
 /dist
+
+# design checker state and crops (local only)
+docs/.taste-skill/

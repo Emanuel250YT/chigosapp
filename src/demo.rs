@@ -1132,10 +1132,10 @@ fn attach(app: &mut App) {
     let dir = std::env::temp_dir().join("chigosapp-demo");
     let photo = dir.join("balcony.jpg");
     let copied = std::fs::create_dir_all(&dir)
-        .and_then(|_| std::fs::copy(root.join("docs/screenshot.png"), &photo))
+        .and_then(|_| std::fs::copy(root.join("docs/screenshots/chat.png"), &photo))
         .and_then(|_| {
             std::fs::copy(
-                root.join("docs/screenshot.png"),
+                root.join("docs/screenshots/chat.png"),
                 crate::session::preview_path(&photo),
             )
         });
@@ -1152,7 +1152,7 @@ fn attach(app: &mut App) {
         ANA.to_owned(),
         vec![
             root.join("assets/icon.png"),
-            root.join("docs/screenshot.png"),
+            root.join("docs/screenshots/chat.png"),
             root.join("README.md"),
         ],
     );

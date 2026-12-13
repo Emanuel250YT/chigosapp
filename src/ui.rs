@@ -1000,9 +1000,26 @@ fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, insi
     }
     let rect = Rect::from_min_max(pos2(full.left() + indent, full.top()), full.max);
     let side = if inside { 42.0 } else { 48.0 };
-    let picture =
-        Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), vec2(side, side));
+    let center = pos2(rect.left() + 38.0, rect.center().y);
+    // A contact with statuses up gets the ring of the Status pane around their picture; a click
+    // on it opens them, as on the phone.
+    let statuses = if chat.kind == ChatKind::Direct {
+        crate::status::ring_of(&app.statuses.updates, &chat.id, now)
+    } else {
+        Vec::new()
+    };
+    let picture = if statuses.is_empty() {
+        Rect::from_center_size(center, vec2(side, side))
+    } else {
+        status::ring(ui.painter(), center, side / 2.0 + 1.0, &statuses);
+        Rect::from_center_size(center, vec2(side - 8.0, side - 8.0))
+    };
     avatar(app, ui, picture, &chat.id, title);
+    let picture_clicked = !statuses.is_empty()
+        && response.clicked()
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|p| picture.expand(4.0).contains(p));
 
     // Right-click: pin, archive, mute, clear, delete or exit, as on the phone.
     if app.demo_chat_menu.as_deref() == Some(chat.id.as_str()) {
@@ -1119,7 +1136,9 @@ fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, insi
         Stroke::new(1.0, theme::LINE.gamma_multiply(0.6)),
     );
 
-    if response.clicked() {
+    if picture_clicked {
+        app.open_status(&chat.id);
+    } else if response.clicked() {
         let ctx = ui.ctx().clone();
         app.open_chat(&ctx, chat.id.clone());
     }

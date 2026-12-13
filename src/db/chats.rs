@@ -113,6 +113,8 @@ impl Batch<'_> {
                  WHERE id = ?1",
                 [chat],
             )?;
+        } else {
+            self.refresh_preview(chat)?;
         }
         Ok(ids)
     }
@@ -135,6 +137,21 @@ impl Batch<'_> {
                 .execute("DELETE FROM chats WHERE id = ?1", [chat])?;
         }
         Ok(ids)
+    }
+
+    /// Redoes the previews earlier versions could not show. Returns how many.
+    pub fn repair_previews(&self) -> Result<usize> {
+        let chats: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM chats WHERE preview LIKE 'Message not supported%'")?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for chat in &chats {
+            self.refresh_preview(chat)?;
+        }
+        Ok(chats.len())
     }
 
     /// Marks the groups the account is no longer in, given the ones it is in (the server's
@@ -229,6 +246,42 @@ mod tests {
         db.write(|b| b.set_left_groups(&participating)).unwrap();
         assert!(!db.chat(kept).unwrap().unwrap().left);
         assert!(db.chat(gone).unwrap().unwrap().left);
+    }
+
+    #[test]
+    fn previews_skip_what_does_not_show() {
+        use whatsapp_rust::prelude::MessageField;
+        use whatsapp_rust::waproto::whatsapp as wa;
+        let db = Db::memory().unwrap();
+        let chat = "5@g.us";
+        store(&db, chat, "A", 100, "hola");
+        let mut album = wa::Message::default();
+        album.album_message = MessageField::some(Default::default());
+        db.write(|b| {
+            b.insert_message(&crate::db::Stored {
+                chat,
+                id: "B",
+                sender: "1@s.whatsapp.net",
+                push_name: None,
+                from_me: false,
+                ts: 200,
+                status: crate::model::Status::None,
+                raw: Some(&album),
+                notice: None,
+            })
+        })
+        .unwrap();
+        db.write(|b| {
+            b.conn.execute(
+                "UPDATE chats SET preview = 'Message not supported yet: open it on your phone'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.write(|b| b.repair_previews()).unwrap(), 1);
+        assert_eq!(db.chat(chat).unwrap().unwrap().preview, "hola");
+        assert_eq!(db.write(|b| b.repair_previews()).unwrap(), 0);
     }
 
     #[test]

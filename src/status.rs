@@ -265,6 +265,18 @@ pub fn sections(updates: &[Update], now: i64) -> Sections {
     sections
 }
 
+/// One person's live updates for the ring around their picture, oldest first: `true` for each
+/// one not seen yet. Empty when they have none (or for our own).
+pub fn ring_of(updates: &[Update], sender: &str, now: i64) -> Vec<bool> {
+    let mut theirs: Vec<(i64, bool)> = updates
+        .iter()
+        .filter(|u| !u.from_me && u.sender == sender && u.live(now))
+        .map(|u| (u.ts, u.unviewed()))
+        .collect();
+    theirs.sort_by_key(|(ts, _)| *ts);
+    theirs.into_iter().map(|(_, unseen)| unseen).collect()
+}
+
 /// Whether anyone's update waits to be seen: the dot on the Status button.
 pub fn has_unviewed(updates: &[Update], now: i64) -> bool {
     updates.iter().any(|u| u.unviewed() && u.live(now))
@@ -618,6 +630,26 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn rings_count_live_updates_oldest_first() {
+        let mut gone = update("0", ANA, NOW - LIFETIME - 10, false);
+        gone.viewed = false;
+        let updates = vec![
+            update("2", ANA, NOW - 100, false),
+            update("1", ANA, NOW - 200, true),
+            gone,
+            update("3", LEO, NOW - 50, false),
+            mine("4", NOW - 10),
+        ];
+        assert_eq!(ring_of(&updates, ANA, NOW), vec![false, true]);
+        assert_eq!(ring_of(&updates, LEO, NOW), vec![true]);
+        assert!(ring_of(&updates, NICO, NOW).is_empty());
+        assert!(
+            ring_of(&updates, ME, NOW).is_empty(),
+            "our own get no ring in the list"
+        );
     }
 
     const NOW: i64 = 1_800_000_000;

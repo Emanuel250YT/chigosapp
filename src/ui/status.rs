@@ -68,22 +68,19 @@ fn arc(painter: &egui::Painter, center: Pos2, radius: f32, from: f32, to: f32, s
     painter.add(egui::Shape::line(points, stroke));
 }
 
-/// The ring around a person's picture: one arc per status, green while unseen, grey once seen.
-fn ring(painter: &egui::Painter, center: Pos2, radius: f32, group: &Group) {
-    let count = group.updates.len().max(1);
+/// The ring around a person's picture: one arc per status (oldest first, clockwise from the
+/// top), green while unseen, grey once seen.
+pub fn ring(painter: &egui::Painter, center: Pos2, radius: f32, unseen: &[bool]) {
+    let count = unseen.len().max(1);
     let gap = if count > 1 {
         (0.22f32).min(TAU / count as f32 / 3.0)
     } else {
         0.0
     };
     let each = TAU / count as f32;
-    for (i, update) in group.updates.iter().enumerate() {
+    for (i, unseen) in unseen.iter().enumerate() {
         let from = -PI / 2.0 + i as f32 * each + gap / 2.0;
-        let color = if update.unviewed() {
-            theme::ACCENT
-        } else {
-            theme::FAINT
-        };
+        let color = if *unseen { theme::ACCENT } else { theme::FAINT };
         arc(
             painter,
             center,
@@ -178,7 +175,8 @@ fn row(app: &mut App, ui: &mut Ui, group: &Group, name: &str, now: i64) -> bool 
         ui.painter().rect_filled(rect, 0.0, theme::HOVER);
     }
     let center = pos2(rect.left() + 38.0, rect.center().y);
-    ring(ui.painter(), center, 26.0, group);
+    let unseen: Vec<bool> = group.updates.iter().map(Update::unviewed).collect();
+    ring(ui.painter(), center, 26.0, &unseen);
     avatar(
         app,
         ui,

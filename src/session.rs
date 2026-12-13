@@ -440,6 +440,12 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
         )),
         Err(error) => paths::debug_log(&format!("store: repair failed: {error:#}")),
     }
+    // Chat previews of kinds earlier versions could not show ("Message not supported yet").
+    match db.write(|b| b.repair_previews()) {
+        Ok(0) => {}
+        Ok(fixed) => paths::debug_log(&format!("store: {fixed} chat previews redone")),
+        Err(error) => paths::debug_log(&format!("store: previews not redone: {error:#}")),
+    }
     forget_community_no_pictures(&db);
     // Versions before the lossless event queue lost most contact names during the first sync;
     // such a store asks the server for its contacts again once. A new link needs no repair.
@@ -991,6 +997,7 @@ impl Ingest {
                     let _ = self.db.write(|b| b.set_chat_name(&chat, subject));
                     self.out.send(Event::ChatChanged);
                 }
+                self.group_notice(client, update).await;
             }
             Event_::PictureUpdate(update) => {
                 let jid = self.chat_key(client, &update.jid).await;
@@ -1047,6 +1054,74 @@ impl Ingest {
                 self.out.send(Event::Reload { progress: None });
             }
             Err(error) => paths::debug_log(&format!("groups: {error}")),
+        }
+    }
+
+    /// A live group change (someone joined, left, was made admin, a setting changed) as a notice
+    /// in the group's chat, like the phone shows it.
+    async fn group_notice(
+        &self,
+        client: &Client,
+        update: &whatsapp_rust::wacore::types::events::GroupUpdate,
+    ) {
+        use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction as A;
+        let chat = update.group_jid.to_non_ad_string();
+        let actor = match update
+            .participant_pn
+            .as_ref()
+            .or(update.participant.as_ref())
+        {
+            Some(jid) => self.chat_key(client, jid).await,
+            None => String::new(),
+        };
+        let named = match &*update.action {
+            A::Add { participants, .. }
+            | A::Remove { participants, .. }
+            | A::Promote { participants, .. }
+            | A::Demote { participants, .. } => participants.as_slice(),
+            _ => &[],
+        };
+        let mut people = Vec::with_capacity(named.len());
+        for member in named {
+            let jid = member.phone_number.as_ref().unwrap_or(&member.jid);
+            people.push(self.chat_key(client, jid).await);
+        }
+        let Some(text) = convert::group_notice(&update.action, &actor, &people) else {
+            return;
+        };
+        let ts = update.timestamp.as_secs();
+        // The same notification delivered again (after a reconnect) is stored once.
+        let id = format!(
+            "notice-{}-{}",
+            update
+                .notification_id
+                .clone()
+                .unwrap_or_else(|| ts.to_string()),
+            update.action_index
+        );
+        let sender = if actor.is_empty() { &chat } else { &actor };
+        let inserted = self.db.write(|b| {
+            b.insert_message(&Stored {
+                chat: &chat,
+                id: &id,
+                sender,
+                push_name: None,
+                from_me: false,
+                ts,
+                status: Status::None,
+                raw: None,
+                notice: Some(&text),
+            })
+        });
+        match inserted {
+            Ok(true) => {
+                paths::debug_log("groups: live change shown");
+                if let Ok(Some(stored)) = self.db.message(&chat, &id) {
+                    self.out.send(Event::Message(Box::new(stored)));
+                }
+            }
+            Ok(false) => {}
+            Err(error) => paths::debug_log(&format!("groups: notice not stored: {error:#}")),
         }
     }
 
@@ -1115,7 +1190,9 @@ impl Ingest {
         let ts = info.timestamp.as_secs();
         let push_name = Some(info.push_name.as_str()).filter(|n| !n.is_empty());
         let changed = match convert::parse(message) {
-            Parsed::Content { .. } => {
+            Parsed::Content { body, .. } => {
+                // A notice ("Ana pinned a message") is not a message to read.
+                let counts = !matches!(body, crate::model::Body::Notice(_));
                 // Its innermost message, or what is kept of a view-once one.
                 let raw = crate::view_once::storable(message);
                 let inserted = self.db.write(|b| {
@@ -1134,7 +1211,7 @@ impl Ingest {
                         raw: Some(&*raw),
                         notice: None,
                     })?;
-                    if inserted && !source.is_from_me {
+                    if inserted && !source.is_from_me && counts {
                         b.bump_unread(&chat)?;
                     }
                     if let Some(name) = push_name
@@ -1901,7 +1978,7 @@ impl Ingest {
         let base = raw.get_base_message();
         let (file, preview_side) = if base.image_message.as_option().is_some() {
             (MediaFile::Named("jpg"), Some(PHOTO_PREVIEW))
-        } else if base.video_message.as_option().is_some() {
+        } else if base.video_message.is_set() || base.ptv_message.is_set() {
             (MediaFile::Named("mp4"), None)
         } else if base.audio_message.as_option().is_some() {
             (MediaFile::Named("ogg"), None)

@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use whatsapp_rust::prelude::{MessageExt, ProtoMessage};
 use whatsapp_rust::waproto::whatsapp as wa;
 
-use crate::convert::{Parsed, body_of, link_of, parse};
+use crate::convert::{Parsed, body_of, for_sender, link_of, parse};
 
 mod chats;
 mod status;
@@ -336,6 +336,7 @@ impl Db {
             .collect();
         messages.reverse();
         add_reactions(&conn, chat, &mut messages)?;
+        fill_quotes(&conn, chat, &mut messages)?;
         Ok(messages)
     }
 
@@ -352,6 +353,7 @@ impl Db {
             .filter_map(|row| row.into_message(chat))
             .collect();
         add_reactions(&conn, chat, &mut messages)?;
+        fill_quotes(&conn, chat, &mut messages)?;
         Ok(messages)
     }
 
@@ -1104,7 +1106,7 @@ impl Row {
                 } => {
                     quote = q;
                     mentions = m;
-                    body
+                    for_sender(body, &self.sender)
                 }
                 _ => return None,
             }
@@ -1138,6 +1140,38 @@ impl Row {
             link: link.map(std::sync::Arc::new),
         })
     }
+}
+
+/// Fills in what a quote shows when the message did not carry it (a comment names only the
+/// message it is on): the quoted message's summary, from the store.
+fn fill_quotes(conn: &Connection, chat: &str, messages: &mut [Message]) -> Result<()> {
+    let mut stmt = conn
+        .prepare_cached("SELECT sender, notice, raw FROM messages WHERE chat = ?1 AND id = ?2")?;
+    for message in messages.iter_mut() {
+        let Some(quote) = message.quote.as_mut().filter(|q| q.summary.is_empty()) else {
+            continue;
+        };
+        let found: Option<(String, Option<String>, Option<Vec<u8>>)> = stmt
+            .query_row(params![chat, quote.id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?;
+        let summary = found.and_then(|(sender, notice, raw)| {
+            if quote.sender.is_none() {
+                quote.sender = Some(sender.clone());
+            }
+            match (notice, raw) {
+                (Some(notice), _) => Some(notice),
+                (None, Some(raw)) => match parse(&wa::Message::decode_from_slice(&raw).ok()?) {
+                    Parsed::Content { body, .. } => Some(for_sender(body, &sender).summary()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        });
+        quote.summary = summary.unwrap_or_else(|| "💬 Comment".to_owned());
+    }
+    Ok(())
 }
 
 /// Attaches their reactions to `messages` (one chat's, oldest first).
@@ -1324,7 +1358,7 @@ impl Batch<'_> {
             )?;
             let preview = match (m.notice, &body) {
                 (Some(notice), _) => notice.to_owned(),
-                (None, Some(body)) => body.summary(),
+                (None, Some(body)) => for_sender(body.clone(), m.sender).summary(),
                 _ => String::new(),
             };
             self.touch_chat(m.chat, m.ts, &preview, m.from_me, m.id)?;
@@ -1760,18 +1794,37 @@ impl Batch<'_> {
         Ok(())
     }
 
-    /// Points the chat's preview at its newest message.
-    fn refresh_preview(&self, chat: &str) -> Result<()> {
-        type Newest = (String, i64, i64, i64, Option<String>, Option<Vec<u8>>);
-        let newest: Option<Newest> = self
-            .conn
-            .query_row(
-                "SELECT id, ts, from_me, deleted, notice, raw FROM messages WHERE chat = ?1 ORDER BY ts DESC LIMIT 1",
-                [chat],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
-            )
-            .optional()?;
-        let Some((id, ts, from_me, deleted, notice, raw)) = newest else {
+    /// Points the chat's preview at its newest message that shows (hidden kinds, like an
+    /// album's header or a vote, are passed over).
+    pub(crate) fn refresh_preview(&self, chat: &str) -> Result<()> {
+        type Newest = (
+            String,
+            i64,
+            i64,
+            i64,
+            String,
+            Option<String>,
+            Option<Vec<u8>>,
+        );
+        let rows: Vec<Newest> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, ts, from_me, deleted, sender, notice, raw FROM messages WHERE chat = ?1
+                 ORDER BY ts DESC, rowid DESC LIMIT 30",
+            )?;
+            let rows = stmt.query_map([chat], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let Some(newest_ts) = rows.first().map(|r| r.1) else {
             // Nothing left to show: a person's chat leaves the list (groups stay, like WhatsApp).
             self.conn.execute(
                 "UPDATE chats SET last_ts = 0, preview = '', preview_id = NULL WHERE id = ?1 AND kind <> ?2",
@@ -1779,23 +1832,27 @@ impl Batch<'_> {
             )?;
             return Ok(());
         };
-        let preview = if deleted != 0 {
-            Body::Deleted.summary()
-        } else if let Some(notice) = notice {
-            notice
-        } else {
-            match raw
-                .as_deref()
-                .and_then(|r| wa::Message::decode_from_slice(r).ok())
-                .map(|m| parse(&m))
-            {
-                Some(Parsed::Content { body, .. }) => body.summary(),
-                _ => String::new(),
-            }
-        };
+        let shown = rows
+            .iter()
+            .find_map(|(id, _, from_me, deleted, sender, notice, raw)| {
+                let preview = if *deleted != 0 {
+                    Body::Deleted.summary()
+                } else if let Some(notice) = notice {
+                    notice.clone()
+                } else {
+                    let message = wa::Message::decode_from_slice(raw.as_deref()?).ok()?;
+                    match parse(&message) {
+                        Parsed::Content { body, .. } => for_sender(body, sender).summary(),
+                        _ => return None,
+                    }
+                };
+                Some((id.clone(), *from_me, preview))
+            });
+        let (id, from_me, preview) =
+            shown.unwrap_or_else(|| (rows[0].0.clone(), rows[0].2, String::new()));
         self.conn.execute(
             "UPDATE chats SET last_ts = ?2, preview_id = ?3, preview_from_me = ?4, preview = ?5 WHERE id = ?1",
-            params![chat, ts, id, from_me, preview],
+            params![chat, newest_ts, id, from_me, preview],
         )?;
         Ok(())
     }

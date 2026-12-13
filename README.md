@@ -21,8 +21,13 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
 - Communities without a picture of their own show their busiest group's picture (right-click the folder to pick
   another group).
 - Replies (quotes), reactions, edits and deletions, in both directions.
-- Photos (downloaded automatically, viewer with "Save as"), videos, voice notes, audio, documents,
-  stickers, locations, contacts and polls.
+- Photos (downloaded automatically, viewer with "Save as"), videos (round video notes too), voice
+  notes, audio, documents, stickers, locations, contacts and polls (every poll version). Comments on
+  a community announcement show as replies to it; events, group invitations, sticker packs and what
+  businesses and AI chats send show as text; an album's photos show one by one.
+- Group notices, in history and live: who joined, left, was added, removed or made admin, name,
+  description and setting changes, pinned messages, and recent messages an admin shared with new
+  members.
 - Photos and stickers stay downloaded like on the phone: each one is fetched in the background as it
   arrives, in every chat (yours sent from the phone too), and a pass two minutes after connecting
   fetches those of the last 30 days that are not on disk yet, newest first. Two downloads run at a
@@ -85,6 +90,8 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   ("cancion" finds "Canción"); a result shows its message in the chat. Esc closes it.
 - Links come with the preview the sender's phone attached: picture, title and site.
 - Your profile (click your picture above the chats): change your photo, name and About.
+- A contact with status updates up has a ring around their picture in the chat list, one segment
+  per update, green while unseen and grey once seen; clicking the picture opens them.
 - Status: the ring button above the chats (a green dot while updates wait) opens your contacts'
   status updates and the ones you posted from your phone, as "My status", "Recent updates" and
   "Viewed updates". Click one to watch it full window: photos for 5 seconds, videos to their end,

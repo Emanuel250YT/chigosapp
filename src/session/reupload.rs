@@ -141,7 +141,11 @@ pub fn media_of(message: &wa::Message) -> Option<(&dyn Downloadable, &'static st
     if let Some(image) = base.image_message.as_option() {
         return Some((image, "photo"));
     }
-    if let Some(video) = base.video_message.as_option() {
+    if let Some(video) = base
+        .video_message
+        .as_option()
+        .or_else(|| base.ptv_message.as_option())
+    {
         let kind = if video.gif_playback == Some(true) {
             "GIF"
         } else {

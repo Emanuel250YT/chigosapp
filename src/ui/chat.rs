@@ -562,15 +562,6 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
                 detail,
             })
         }
-        Body::Audio { seconds, voice } => Some(Row {
-            glyph: if *voice { glyph::MIC } else { glyph::PLAY },
-            title: if *voice {
-                "Voice message".to_owned()
-            } else {
-                "Audio".to_owned()
-            },
-            detail: clock(*seconds),
-        }),
         Body::Location {
             name,
             latitude,
@@ -602,6 +593,11 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             true,
         ),
         Body::Unsupported(what) => (Some(what.clone()), theme::MUTED, true),
+        // An audio message's transcript, or how making it goes.
+        Body::Audio { .. } => match crate::ui::voice::transcript_text(app, m) {
+            Some((text, color, italic)) => (Some(text), color, italic),
+            None => (None, theme::TEXT, false),
+        },
         Body::Poll { question, options } => {
             let mut text = format!("📊 *{question}*");
             for option in options {
@@ -637,9 +633,15 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         _ => None,
     };
     let highlight = app.search_highlight().map(str::to_owned);
+    let audio = matches!(m.body, Body::Audio { .. });
+    let text_max = if audio {
+        inner_max.min(crate::ui::voice::WIDTH)
+    } else {
+        inner_max
+    };
     let rich = text.as_deref().map(|t| {
         let (t, names) = app.mention_marks(t, &m.mentions);
-        let mut rich = markup::layout(&t, 14.5, text_color, inner_max, &names);
+        let mut rich = markup::layout(&t, 14.5, text_color, text_max, &names);
         // One to three emoji alone are drawn big, like on the phone.
         let jumbo = matches!(m.body, Body::Text(_))
             .then(|| crate::emoji::jumbo_size(&t))
@@ -723,6 +725,16 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         height += LINK_CARD + 6.0;
     }
     let mut footer_inline = false;
+    if audio {
+        // The bubble is the player: the time and ticks share its last line.
+        width = width.max(inner_max.min(crate::ui::voice::WIDTH));
+        height += crate::ui::voice::HEIGHT;
+        if text_galley.is_some() {
+            height += crate::ui::voice::TRANSCRIPT_GAP;
+        } else {
+            footer_inline = true;
+        }
+    }
     if let Some((title, detail)) = &view_once {
         let text_w = title
             .size()
@@ -740,7 +752,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         width = width.max(galley.size().x);
         height += galley.size().y;
         let last_row = galley.rows.last().map(|r| r.rect().right()).unwrap_or(0.0);
-        if last_row + 12.0 + footer_w <= inner_max {
+        if last_row + 12.0 + footer_w <= text_max {
             footer_inline = true;
             width = width.max(last_row + 12.0 + footer_w);
         }
@@ -875,13 +887,18 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         media_rect = Some(r);
         y += size.y + if text_galley.is_some() { 6.0 } else { 0.0 };
     }
+    let mut player = None;
+    if audio {
+        let r = Rect::from_min_size(pos2(left, y), vec2(inner_w, crate::ui::voice::HEIGHT));
+        player = Some(crate::ui::voice::paint(app, ui, m, r, outgoing));
+        y += crate::ui::voice::HEIGHT;
+        if text_galley.is_some() {
+            y += crate::ui::voice::TRANSCRIPT_GAP;
+        }
+    }
     if let Some(row) = &row {
         let r = Rect::from_min_size(pos2(left, y), vec2(inner_w, 44.0));
-        if matches!(m.body, Body::Audio { .. }) {
-            audio_row(app, ui, m, row, r, outgoing, &response);
-        } else {
-            paint_row(app, ui, m, row, r, outgoing);
-        }
+        paint_row(app, ui, m, row, r, outgoing);
         y += 48.0;
     }
     if let Some((title, detail)) = view_once {
@@ -1026,6 +1043,9 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     response.context_menu(|ui| message_menu(app, ui, m));
+    if let Some(player) = player {
+        player.context_menu(|ui| message_menu(app, ui, m));
+    }
     row_rect
 }
 
@@ -1374,106 +1394,6 @@ fn paint_row(app: &App, ui: &Ui, m: &Message, row: &Row, rect: Rect, outgoing: b
     );
 }
 
-/// An audio message: play and pause in the bubble, a bar to jump around, the time.
-fn audio_row(
-    app: &mut App,
-    ui: &Ui,
-    m: &Message,
-    row: &Row,
-    rect: Rect,
-    outgoing: bool,
-    response: &egui::Response,
-) {
-    let key = (m.chat.clone(), m.id.clone());
-    let state = app.media.get(&key).cloned();
-    // Voice notes download by themselves, like on the phone.
-    if matches!(m.body, Body::Audio { voice: true, .. }) && state.is_none() && !app.demo {
-        app.download(m);
-    }
-    let current = app
-        .voice
-        .as_ref()
-        .filter(|v| v.chat == m.chat && v.id == m.id)
-        .map(|v| &v.player);
-    let playing = current.is_some_and(|p| p.playing());
-    let progress = current.map_or(0.0, |p| p.progress());
-    let times = current.map(|p| p.times());
-    let error = current.and_then(|p| p.error());
-    let loading = current.is_some_and(|p| !p.loaded() && p.error().is_none())
-        || (app.play_when_ready.as_ref() == Some(&key));
-    if playing {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(100));
-    }
-    ui.painter().rect_filled(
-        rect,
-        6.0,
-        if outgoing {
-            theme::QUOTE_OUT
-        } else {
-            theme::QUOTE_IN
-        },
-    );
-    let button = pos2(rect.left() + 24.0, rect.center().y);
-    ui.painter()
-        .circle_filled(button, 16.0, theme::ACCENT.gamma_multiply(0.22));
-    let glyph = if loading || matches!(state, Some(Media::Downloading)) {
-        "…"
-    } else if playing {
-        glyph::PAUSE
-    } else {
-        glyph::PLAY
-    };
-    ui.painter().text(
-        button,
-        Align2::CENTER_CENTER,
-        glyph,
-        theme::icon(15.0),
-        theme::ACCENT,
-    );
-    let (left, right) = (rect.left() + 48.0, rect.right() - 14.0);
-    let y = rect.center().y - 7.0;
-    ui.painter().line_segment(
-        [pos2(left, y), pos2(right, y)],
-        Stroke::new(3.0, theme::MUTED.gamma_multiply(0.35)),
-    );
-    let at = left + (right - left) * progress;
-    ui.painter().line_segment(
-        [pos2(left, y), pos2(at, y)],
-        Stroke::new(3.0, theme::ACCENT),
-    );
-    ui.painter().circle_filled(pos2(at, y), 6.0, theme::ACCENT);
-    let detail = match (&state, &error, times) {
-        (Some(Media::Downloading), ..) => "Downloading…".to_owned(),
-        (Some(Media::Failed(_)), ..) => "Download failed, click to retry".to_owned(),
-        (_, Some(error), _) => error.clone(),
-        (_, _, Some((played, total))) if total > 0.0 => {
-            format!("{} / {}", clock(played as u32), clock(total.round() as u32))
-        }
-        _ => row.detail.clone(),
-    };
-    paint_text(
-        ui,
-        pos2(left, rect.center().y + 11.0),
-        &detail,
-        FontId::proportional(12.0),
-        theme::MUTED,
-        right - left,
-    );
-    if response.clicked()
-        && let Some(pointer) = response.interact_pointer_pos()
-        && rect.contains(pointer)
-    {
-        let on_bar = pointer.x >= left - 4.0 && (pointer.y - y).abs() <= 10.0;
-        match current {
-            Some(player) if on_bar && player.loaded() => {
-                player.seek((pointer.x - left) / (right - left));
-            }
-            _ => app.toggle_audio(ui.ctx(), m),
-        }
-    }
-}
-
 fn reactions_pill(app: &App, ui: &Ui, m: &Message, bubble: Rect, outgoing: bool) {
     let mut emojis: Vec<&str> = Vec::new();
     for reaction in &m.reactions {
@@ -1596,6 +1516,7 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
     }
     crate::ui::stickers::menu_entry(app, ui, m);
     crate::ui::pins::menu_entry(app, ui, m);
+    crate::ui::voice::menu_entry(app, ui, m);
     ui.separator();
     let when = Local
         .timestamp_opt(m.ts, 0)
@@ -1693,6 +1614,9 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
         ui.add_space(6.0);
     }
     attachments(app, ui, chat_id, replying);
+    if crate::ui::voice::recording_bar(app, ui, chat_id) {
+        return;
+    }
     let id = composer_id(chat_id);
     let mut send = false;
     if ui.memory(|m| m.has_focus(id))
@@ -1743,8 +1667,13 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
                         }
                     });
             });
-        let (rect, response) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
         let active = has_files || !draft.trim().is_empty();
+        if !active {
+            // Nothing to send: the microphone records a voice message instead.
+            crate::ui::voice::mic_button(app, ui, chat_id);
+            return;
+        }
+        let (rect, response) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
         ui.painter().circle_filled(
             rect.center(),
             20.0,

@@ -1,6 +1,11 @@
-//! Windows only: embeds the app manifest and the icon Explorer and shortcuts show for the executable.
+//! Builds whisper.cpp for voice message transcripts (see `build/whisper.rs`), and on Windows
+//! embeds the app manifest and the icon Explorer and shortcuts show for the executable.
+
+#[path = "build/whisper.rs"]
+mod whisper;
 
 fn main() {
+    whisper::build();
     let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if !(windows && msvc) {

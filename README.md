@@ -74,6 +74,21 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   WebP, fit or filled, with an optional meme caption at the top or the bottom and an optional
   sound (a clip of up to 10 seconds from an MP3, M4A, WAV or Ogg file). Sound stickers show a
   speaker; a click plays the sound once.
+- Voice messages: with nothing typed, the microphone next to the message box records one from
+  Windows' default microphone (the chat sees "recording audio…"), with the time and the live
+  levels; the bin throws it away (so does leaving the chat), the arrow or Enter sends it as
+  WhatsApp's phones do (Ogg Opus, with its length and waveform). A recording under a second is not
+  sent; one stops at 30 minutes.
+- Audio messages are a single player card: the play button, a waveform (the one the sender's phone
+  drew, or worked out once from the downloaded file and kept) that shows what played and seeks with
+  a click or a drag, and the length or the time played.
+- Transcripts of voice messages and audio, made on this computer only: "Transcribe" under the
+  player (or in the message's menu) runs [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
+  locally; the audio never leaves the computer. The first time asks before downloading the speech
+  model (whisper's multilingual "small", 190 MB, from Hugging Face; checked against its SHA-256 and
+  kept in `models\`). The language is detected (Spanish, English and many more), the transcript is
+  kept with the message and shows under the player, selectable; "Copy transcript" is in the menu.
+  About 13 s for 10 s of speech on an 8-core Ryzen; it needs a processor with AVX2.
 - Delivery ticks, read receipts, "typing…", online and last seen.
 - Profile pictures, group subjects, saved contact names.
 - Voice and video calls, direct and in groups: the webcam with a self-preview, screen sharing, a
@@ -155,8 +170,9 @@ cargo run --release
 
 Data lives in `%LOCALAPPDATA%\Chigosapp`: `session.db` holds the linked-device keys, `messages.db`
 the chats, `media\` the downloads, `stickers\` the stickers made here and the ones the stickers tab
-downloaded, `update\` a verified new version waiting to be installed, and `debug.log` the
-client's own log (states and errors, never message text).
+downloaded, `update\` a verified new version waiting to be installed, `models\` the speech model
+for transcripts (once you agree to download it), and `debug.log` the client's own log (states and
+errors, never message text or transcripts).
 
 Logging out (the button next to "Chats") unlinks the device and deletes everything stored there.
 
@@ -164,7 +180,7 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|attach-view-once\|view-once\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|shared-docs\|shared-links\|search\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file\|formatting\|stickers\|sticker-maker\|emoji\|gifs\|status\|status-viewer\|chat-menu\|chat-delete\|chat-exit\|update\|update-settings\|update-downloading\|lists\|list\|list-editor\|pinned` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `view-once`: a chat with view-once messages, received and sent, one opened; `attach-view-once`: two pictures drawn at run time waiting in that chat, one with its "1" on; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `shared-docs`: a group's documents; `shared-links`: links searched for "costa"; `search`: the chat searched for "cancion", the newest result shown; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card; `stickers`: the stickers tab with drawn favorites, recent stickers (one with a sound) and made ones, and a sound sticker in the chat; `sticker-maker`: the sticker maker with a drawn picture, a caption and a sound; `formatting`: a list, a quote and code in a message, and a formatted draft; `emoji`: the emoji panel searching "heart"; `gifs`: the GIF panel with made-up GIFs playing, converted from .gif at run time; `status`: the Status pane with made-up updates, some seen; `status-viewer`: the status viewer on a drawn photo with a caption, the second of three; `chat-menu`: a group's right-click menu in the chat list; `chat-delete` and `chat-exit`: the question before deleting a chat and before exiting a group; `update`: the "Update ready" card over the chat list; `update-settings`: the profile page with an update ready; `update-downloading`: the profile page while one downloads; `lists`: the Favorites filter, with two made-up lists among the chips; `list`: the "Work" list's chats; `list-editor`: the editor making a new list with two groups picked; `pinned`: the football group with two pinned messages in the bar). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|attach-view-once\|view-once\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|shared-docs\|shared-links\|search\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file\|formatting\|stickers\|sticker-maker\|emoji\|gifs\|status\|status-viewer\|chat-menu\|chat-delete\|chat-exit\|update\|update-settings\|update-downloading\|lists\|list\|list-editor\|pinned\|voice-record\|voice-group\|voice-transcript\|voice-model` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `view-once`: a chat with view-once messages, received and sent, one opened; `attach-view-once`: two pictures drawn at run time waiting in that chat, one with its "1" on; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `shared-docs`: a group's documents; `shared-links`: links searched for "costa"; `search`: the chat searched for "cancion", the newest result shown; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card; `stickers`: the stickers tab with drawn favorites, recent stickers (one with a sound) and made ones, and a sound sticker in the chat; `sticker-maker`: the sticker maker with a drawn picture, a caption and a sound; `formatting`: a list, a quote and code in a message, and a formatted draft; `emoji`: the emoji panel searching "heart"; `gifs`: the GIF panel with made-up GIFs playing, converted from .gif at run time; `status`: the Status pane with made-up updates, some seen; `status-viewer`: the status viewer on a drawn photo with a caption, the second of three; `chat-menu`: a group's right-click menu in the chat list; `chat-delete` and `chat-exit`: the question before deleting a chat and before exiting a group; `update`: the "Update ready" card over the chat list; `update-settings`: the profile page with an update ready; `update-downloading`: the profile page while one downloads; `lists`: the Favorites filter, with two made-up lists among the chips; `list`: the "Work" list's chats; `list-editor`: the editor making a new list with two groups picked; `pinned`: the football group with two pinned messages in the bar; `voice-record`: a voice message being recorded, with made-up levels and no microphone; `voice-group`: voice messages in a group, received and ours (quoting one, read), and an audio file whose waveform comes from a file made at run time; `voice-transcript`: a transcript under a voice message and another one being made; `voice-model`: the question before the speech model is downloaded, which the demo never downloads). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
@@ -220,6 +236,9 @@ dropped and shown and sound frames played when a player closes.
 | `src/update.rs`, `src/update/` | Updates: the check every six hours and its state, GitHub Releases (`github.rs`, a generic User-Agent, a fallback through the release page when the API is rate limited), the zip reader (`zip.rs`), signatures and `--sign-release` (`sign.rs`, the public release key), the update folder (`stage.rs`) and the helper that swaps the executable once the app has quit (`swap.rs`). |
 | `src/ui/updates.rs` | The version and update state on the profile page, and the "Update ready" card. |
 | `src/locate.rs` | Where this computer is, from Windows location services. |
+| `src/voice_note.rs`, `src/voice_note/`, `src/ui/voice.rs` | Voice messages: recording from the microphone (through the calls' capture), waveforms from messages or files, the speech model's download and check, the transcription worker, and the composer's microphone, recording bar, player card and model question. |
+| `src/voice_note/whisper.rs`, `src/voice_note/whisper_shim.cpp`, `build/whisper.rs`, `third_party/whisper.cpp/` | Local speech recognition: whisper.cpp 1.8.3 (MIT, CPU only, trimmed to what the build uses) built with CMake as static libraries, and a small C shim so no bindings need generating. |
+| `src/db/audio.rs`, `src/session/voice.rs` | What the store keeps of audio messages (waveforms worked out here, transcripts) and voice messages on the wire: encoding, upload, sending, "recording audio…". |
 | `src/docview.rs`, `src/docview/`, `src/ui/docview.rs` | The document viewer: what kind a file is, PDF pages rendered by `Windows.Data.Pdf` on their own thread in tiles, text decoding, and the viewer over the chat. |
 
 ## Releases
@@ -252,7 +271,19 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+The build compiles whisper.cpp with CMake (Ninja when it is on the PATH; CMake ships it). One test
+runs a real transcript when given a model and an audio file:
+
+```powershell
+$env:CHIGOSAPP_WHISPER_MODEL = "<path>\ggml-small-q5_1.bin"
+$env:CHIGOSAPP_WHISPER_AUDIO = "<path>\speech.wav"
+cargo test transcribes_a_real_file -- --ignored --nocapture
+```
+
 ## License
 
 MIT for the code. The icon (`assets/icon.png`, `assets/chigosapp.ico`) is artwork by @you_tonnn
 and is not covered by the MIT license.
+
+`third_party/whisper.cpp/` is whisper.cpp and ggml by the ggml authors, under their own MIT license
+(`third_party/whisper.cpp/LICENSE`).

@@ -140,6 +140,8 @@ pub enum Body {
     Audio {
         seconds: u32,
         voice: bool,
+        /// The levels the sender's phone drew (64 bytes from 0 to 100), when it sent them.
+        waveform: Option<Arc<[u8]>>,
     },
     Document {
         name: String,
@@ -214,6 +216,7 @@ impl Body {
             Body::Audio {
                 voice: true,
                 seconds,
+                ..
             } => format!("🎤 Voice message ({})", clock(*seconds)),
             Body::Audio { .. } => "🎵 Audio".to_owned(),
             Body::Document { name, .. } => format!("📄 {name}"),
@@ -594,7 +597,8 @@ mod tests {
         assert_eq!(
             Body::Audio {
                 seconds: 75,
-                voice: true
+                voice: true,
+                waveform: None,
             }
             .summary(),
             "🎤 Voice message (1:15)"

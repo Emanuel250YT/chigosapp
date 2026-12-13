@@ -154,15 +154,15 @@ fn run(
     drop(speakers);
 }
 
-/// Linear resampling: plenty for speech, and no added delay.
-struct Linear {
+/// Linear resampling: plenty for speech, and no added delay. Voice messages record through it too.
+pub(crate) struct Linear {
     step: f64,
     position: f64,
     last: f32,
 }
 
 impl Linear {
-    fn new(from: u32, to: u32) -> Self {
+    pub(crate) fn new(from: u32, to: u32) -> Self {
         Self {
             step: f64::from(from.max(1)) / f64::from(to.max(1)),
             position: 1.0,
@@ -170,7 +170,7 @@ impl Linear {
         }
     }
 
-    fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+    pub(crate) fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         let Some(&tail) = input.last() else {
             return;
         };
@@ -190,8 +190,8 @@ impl Linear {
 }
 
 /// Opens a microphone; `on_mono` gets each captured block as one channel. Returns the stream
-/// and its sample rate.
-fn input_stream(
+/// and its sample rate. Voice messages record through it too.
+pub(crate) fn input_stream(
     device: &cpal::Device,
     mut on_mono: impl FnMut(&[f32]) + Send + 'static,
 ) -> Result<(cpal::Stream, u32), String> {

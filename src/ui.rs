@@ -31,6 +31,7 @@ mod search;
 mod status;
 pub mod stickers;
 pub mod updates;
+mod voice;
 
 /// The widest and tallest texture (see Chigocord): keeps egui's font atlas from growing huge.
 pub const MAX_TEXTURE_SIDE: usize = 2048;
@@ -68,6 +69,7 @@ impl eframe::App for App {
         photo::show(self, &ui.ctx().clone());
         status::viewer(self, &ui.ctx().clone());
         updates::toast(self, &ui.ctx().clone());
+        voice::show(self, &ui.ctx().clone());
         notice(self, ui);
         // GIFs, stickers and the viewer's video that were not drawn this frame stop here, and so
         // does a document no longer shown.

@@ -199,6 +199,11 @@ pub fn body_of(message: &wa::Message) -> Body {
         return Body::Audio {
             seconds: audio.seconds.unwrap_or(0),
             voice: audio.ptt.unwrap_or(false),
+            waveform: audio
+                .waveform
+                .as_deref()
+                .filter(|levels| !levels.is_empty())
+                .map(Arc::from),
         };
     }
     if let Some(doc) = message.document_message.as_option() {

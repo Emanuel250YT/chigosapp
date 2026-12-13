@@ -56,7 +56,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 # Stickers are lossy WebP (still at most 100 KB, animated at most 500 KB): `image` only writes
 # lossless WebP, so libwebp (built from C with `cc`) encodes them.
 webp = { version = "0.3", default-features = false }
-# The updater's requests to GitHub Releases: the blocking client whatsapp-rust already uses.
+# The updater's requests to GitHub Releases and the speech model's one-time download: the
+# blocking client whatsapp-rust already uses.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 # Message search ignores accents: "cancion" finds "Canción" (decompose, drop the marks).
 unicode-normalization = "0.1"
@@ -106,6 +107,9 @@ windows = { version = "0.62", features = [
 windows = { version = "0.62", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [build-dependencies]
+# whisper.cpp (third_party/whisper.cpp) is built with CMake; its C++ shim with cc.
+cc = "1"
+cmake = "0.1"
 embed-resource = "3"
 
 [profile.release]

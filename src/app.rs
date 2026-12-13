@@ -163,6 +163,8 @@ pub struct App {
     pub voice: Option<VoiceNote>,
     /// An audio message to play as soon as its download finishes.
     pub play_when_ready: Option<(ChatId, String)>,
+    /// Recording voice messages, audio waveforms and transcripts (`crate::ui::voice`).
+    pub voice_notes: crate::voice_note::VoiceNotes,
     /// How big the whole interface is drawn (Ctrl + wheel, Ctrl + plus/minus, Ctrl + 0).
     pub zoom: f32,
     zoom_applied: bool,
@@ -367,6 +369,7 @@ impl App {
             call: None,
             voice: None,
             play_when_ready: None,
+            voice_notes: Default::default(),
             zoom: std::fs::read_to_string(zoom_file())
                 .ok()
                 .and_then(|text| text.trim().parse::<f32>().ok())

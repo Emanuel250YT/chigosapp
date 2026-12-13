@@ -16,6 +16,7 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::convert::{Parsed, body_of, for_sender, link_of, parse};
 
+mod audio;
 mod chats;
 mod lists;
 mod pins;
@@ -25,6 +26,7 @@ use crate::model::{
     Body, Chat, ChatKind, LinkPreview, Message, Reaction, ReceiptCounts, SeenGif, Shared, Status,
     bare_jid, is_masked_number,
 };
+pub use audio::Transcript;
 pub use pins::Pin;
 pub use status::NewStatus;
 pub use stickers::{Section, Sighting};
@@ -119,6 +121,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(status::SCHEMA)?;
     conn.execute_batch(lists::SCHEMA)?;
     conn.execute_batch(pins::SCHEMA)?;
+    conn.execute_batch(audio::SCHEMA)?;
     if new_stickers {
         stickers::backfill(conn)?;
     }

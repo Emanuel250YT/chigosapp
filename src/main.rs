@@ -34,6 +34,7 @@ mod ui;
 mod update;
 mod video;
 mod view_once;
+mod voice_note;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;

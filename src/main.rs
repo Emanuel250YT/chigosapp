@@ -4,6 +4,9 @@
 //! background runtime, so the first frame already has content.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// First, so `t!` and the other text macros are there for every module after it.
+#[macro_use]
+mod i18n;
 mod app;
 mod badge;
 mod call;
@@ -51,6 +54,7 @@ fn main() -> eframe::Result {
     if demo || demo_login {
         paths::log_to_temp();
     }
+    i18n::start();
     // Release builds have no console: a panic would close the window without a trace.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

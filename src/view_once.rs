@@ -278,7 +278,7 @@ mod tests {
         match parse(&reply) {
             Parsed::Content {
                 quote: Some(quote), ..
-            } => assert_eq!(quote.summary, "View once photo"),
+            } => assert_eq!(crate::i18n::shown(&quote.summary), "View once photo"),
             other => panic!("no quote: {other:?}"),
         }
     }
@@ -350,7 +350,7 @@ mod tests {
         assert_eq!(image.direct_path, None);
         // The chat list says what came, and nothing is found by the caption.
         let chats = db.chats().unwrap();
-        assert_eq!(chats[0].preview, "View once message");
+        assert_eq!(crate::i18n::shown(&chats[0].preview), "View once message");
         assert!(
             db.search(chat, &crate::search::query("once"), None, 10)
                 .unwrap()

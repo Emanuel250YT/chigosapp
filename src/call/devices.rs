@@ -19,8 +19,49 @@ pub const FRAME: usize = 960;
 pub struct Devices {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// Why the microphone could not be opened (the call goes on, sending silence).
+    /// Why the microphone could not be opened, as the window says it (the call goes on, sending
+    /// silence).
     pub mic_problem: Option<String>,
+}
+
+/// A microphone or speakers that did not open: what the log says (English) and what the window
+/// says (in the interface's language).
+#[derive(Clone, Debug)]
+pub(crate) struct DeviceError {
+    pub log: String,
+    pub shown: String,
+}
+
+impl DeviceError {
+    pub(crate) fn no_microphone() -> Self {
+        Self {
+            log: "no microphone found".to_owned(),
+            shown: t!("No microphone was found.").to_owned(),
+        }
+    }
+
+    fn no_speakers() -> Self {
+        Self {
+            log: "no speakers or headphones found".to_owned(),
+            shown: t!("No speakers or headphones were found.").to_owned(),
+        }
+    }
+
+    /// The microphone failed with the library's `error`.
+    fn microphone(error: impl std::fmt::Display) -> Self {
+        Self {
+            log: format!("microphone: {error}"),
+            shown: t!("Microphone: {error}", error = error),
+        }
+    }
+
+    /// The speakers failed with the library's `error`.
+    fn speakers(error: impl std::fmt::Display) -> Self {
+        Self {
+            log: format!("speakers: {error}"),
+            shown: t!("Speakers: {error}", error = error),
+        }
+    }
 }
 
 impl Devices {
@@ -49,11 +90,13 @@ impl Devices {
             }),
             Ok(Err(error)) => {
                 let _ = thread.join();
-                Err(anyhow!(error))
+                paths::debug_log(&format!("call: {}", error.log));
+                Err(anyhow!(error.shown))
             }
             Err(_) => {
                 stop.store(true, Ordering::Relaxed);
-                Err(anyhow!("the speakers did not open in time"))
+                paths::debug_log("call: the speakers did not open in time");
+                Err(anyhow!(said!("the speakers did not open in time")))
             }
         }
     }
@@ -68,7 +111,8 @@ impl Drop for Devices {
     }
 }
 
-type Ready = std::sync::mpsc::Sender<Result<Option<String>, String>>;
+/// The microphone's problem as the window says it, or why the speakers did not open.
+type Ready = std::sync::mpsc::Sender<Result<Option<String>, DeviceError>>;
 
 fn run(
     mic: async_channel::Sender<Vec<i16>>,
@@ -80,7 +124,7 @@ fn run(
     let host = cpal::default_host();
     let speakers = match host
         .default_output_device()
-        .ok_or_else(|| "No speakers or headphones were found.".to_owned())
+        .ok_or_else(DeviceError::no_speakers)
         .and_then(|device| output_stream(&device, mixer))
     {
         Ok(stream) => stream,
@@ -93,7 +137,7 @@ fn run(
     let mut capture_rate = RATE;
     let microphone = host
         .default_input_device()
-        .ok_or_else(|| "No microphone was found.".to_owned())
+        .ok_or_else(DeviceError::no_microphone)
         .and_then(|device| {
             let captured = captured.clone();
             input_stream(&device, move |mono| {
@@ -111,8 +155,8 @@ fn run(
             (Some(stream), None)
         }
         Err(error) => {
-            paths::debug_log(&format!("call: microphone: {error}"));
-            (None, Some(error))
+            paths::debug_log(&format!("call: {}", error.log));
+            (None, Some(error.shown))
         }
     };
     let _ = ready.send(Ok(mic_problem));
@@ -194,10 +238,10 @@ impl Linear {
 pub(crate) fn input_stream(
     device: &cpal::Device,
     mut on_mono: impl FnMut(&[f32]) + Send + 'static,
-) -> Result<(cpal::Stream, u32), String> {
+) -> Result<(cpal::Stream, u32), DeviceError> {
     let supported = device
         .default_input_config()
-        .map_err(|e| format!("Microphone: {e}"))?;
+        .map_err(DeviceError::microphone)?;
     let format = supported.sample_format();
     let config = supported.config();
     let channels = usize::from(config.channels.max(1));
@@ -247,18 +291,26 @@ pub(crate) fn input_stream(
             error,
             None,
         ),
-        other => return Err(format!("Microphone format {other:?} is not supported.")),
+        other => {
+            return Err(DeviceError {
+                log: format!("microphone format {other:?} is not supported"),
+                shown: t!(
+                    "Microphone format {format} is not supported.",
+                    format = format!("{other:?}")
+                ),
+            });
+        }
     }
-    .map_err(|e| format!("Microphone: {e}"))?;
-    stream.play().map_err(|e| format!("Microphone: {e}"))?;
+    .map_err(DeviceError::microphone)?;
+    stream.play().map_err(DeviceError::microphone)?;
     Ok((stream, rate))
 }
 
 /// Opens the speakers, playing what `mixer` mixes on every channel.
-fn output_stream(device: &cpal::Device, mixer: Arc<Mixer>) -> Result<cpal::Stream, String> {
+fn output_stream(device: &cpal::Device, mixer: Arc<Mixer>) -> Result<cpal::Stream, DeviceError> {
     let supported = device
         .default_output_config()
-        .map_err(|e| format!("Speakers: {e}"))?;
+        .map_err(DeviceError::speakers)?;
     let format = supported.sample_format();
     let config = supported.config();
     let channels = usize::from(config.channels.max(1));
@@ -297,10 +349,18 @@ fn output_stream(device: &cpal::Device, mixer: Arc<Mixer>) -> Result<cpal::Strea
             error,
             None,
         ),
-        other => return Err(format!("Speaker format {other:?} is not supported.")),
+        other => {
+            return Err(DeviceError {
+                log: format!("speaker format {other:?} is not supported"),
+                shown: t!(
+                    "Speaker format {format} is not supported.",
+                    format = format!("{other:?}")
+                ),
+            });
+        }
     }
-    .map_err(|e| format!("Speakers: {e}"))?;
-    stream.play().map_err(|e| format!("Speakers: {e}"))?;
+    .map_err(DeviceError::speakers)?;
+    stream.play().map_err(DeviceError::speakers)?;
     Ok(stream)
 }
 

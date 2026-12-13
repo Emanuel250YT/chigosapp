@@ -12,13 +12,33 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{AppStateResyncMode, WAPatchName};
 
 use crate::db::Sighting;
+use crate::i18n::{Said, said};
 use crate::paths;
 use crate::session::reupload::{self, Unavailable};
-use crate::session::{Event, Ingest, media_dir, preview_path, write_preview};
+use crate::session::{
+    Event, Ingest, media_dir, preview_path, said_not_stored, said_upload, write_preview,
+};
 use crate::stickers::{self, MediaRef, Sticker, Uploaded};
 
 /// The stickers tab draws its cells from this small picture.
 const PREVIEW_SIDE: u32 = 160;
+
+/// Errors in the app's own words (see [`Said`]) that several steps share.
+fn said_no_sound() -> Said {
+    said!("this sticker has no sound")
+}
+
+fn said_download_sound() -> Said {
+    said!("download sound")
+}
+
+fn said_gone() -> Said {
+    said!("this sticker is gone")
+}
+
+fn said_read_sticker() -> Said {
+    said!("read sticker")
+}
 
 fn marker() -> PathBuf {
     paths::data_dir().join("stickers-synced")
@@ -156,8 +176,14 @@ impl std::fmt::Display for Missed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.why {
             Miss::Phone(why) => why.fmt(f),
-            Miss::WrongFile => f.write_str("no file found for this sticker matches it"),
-            Miss::Expired | Miss::Failed => f.write_str("this sticker could not be downloaded"),
+            Miss::WrongFile => f.write_str(said(
+                "no file found for this sticker matches it",
+                t!("no file found for this sticker matches it"),
+            )),
+            Miss::Expired | Miss::Failed => f.write_str(said(
+                "this sticker could not be downloaded",
+                t!("this sticker could not be downloaded"),
+            )),
         }
     }
 }
@@ -372,19 +398,16 @@ impl Ingest {
 
     /// A sticker's sound on this computer, downloaded when needed.
     async fn sticker_sound_file(&self, client: &Client, sticker: &Sticker) -> Result<PathBuf> {
-        let sound = sticker
-            .sound
-            .as_ref()
-            .context("this sticker has no sound")?;
+        let sound = sticker.sound.as_ref().context(said_no_sound())?;
         if let Some(path) = sound.local_file() {
             return Ok(path.to_owned());
         }
-        let message =
-            stickers::downloadable_sound(sound).context("this sound cannot be downloaded")?;
+        let message = stickers::downloadable_sound(sound)
+            .context(said!("this sound cannot be downloaded"))?;
         let bytes = client
             .download(&message, DownloadLimits::default())
             .await
-            .context("download sound")?;
+            .context(said_download_sound())?;
         let path = stickers::sound_path(&sticker.hash);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -404,16 +427,16 @@ impl Ingest {
         hash: &str,
         quote: Option<String>,
     ) -> Result<()> {
-        let sticker = self.db.sticker(hash)?.context("this sticker is gone")?;
+        let sticker = self.db.sticker(hash)?.context(said_gone())?;
         if sticker.lottie {
-            bail!("this kind of sticker cannot be sent from here");
+            bail!(said!("this kind of sticker cannot be sent from here"));
         }
         let path = self.sticker_file(client, &sticker).await?;
-        let data = tokio::fs::read(&path).await.context("read sticker")?;
+        let data = tokio::fs::read(&path).await.context(said_read_sticker())?;
         let upload = client
             .upload(data, MediaType::Sticker, Default::default())
             .await
-            .context("upload")?;
+            .context(said_upload())?;
         let sent_ms = chrono::Utc::now().timestamp_millis();
         let mut message = stickers::sticker_message(&Uploaded::from(&upload), &sticker, sent_ms);
         if let Some(quote) = quote {
@@ -421,11 +444,13 @@ impl Ingest {
         }
         if let Some(sound) = &sticker.sound {
             let sound_path = self.sticker_sound_file(client, &sticker).await?;
-            let ogg = tokio::fs::read(&sound_path).await.context("read sound")?;
+            let ogg = tokio::fs::read(&sound_path)
+                .await
+                .context(said!("read sound"))?;
             let upload = client
                 .upload(ogg, MediaType::Audio, Default::default())
                 .await
-                .context("upload sound")?;
+                .context(said!("upload sound"))?;
             let audio = stickers::sound_message(&Uploaded::from(&upload), sound);
             message = stickers::with_sound(message, audio);
         }
@@ -442,7 +467,7 @@ impl Ingest {
         hash: &str,
         favorite: bool,
     ) -> Result<()> {
-        let mut sticker = self.db.sticker(hash)?.context("this sticker is gone")?;
+        let mut sticker = self.db.sticker(hash)?.context(said_gone())?;
         sticker.favorite = favorite;
         sticker.favorite_ts = paths::now_secs();
         self.db.write(|b| b.put_sticker(&sticker))?;
@@ -453,11 +478,11 @@ impl Ingest {
         if favorite {
             match self.sticker_file(client, &sticker).await {
                 Ok(path) => {
-                    let data = tokio::fs::read(&path).await.context("read sticker")?;
+                    let data = tokio::fs::read(&path).await.context(said_read_sticker())?;
                     let upload = client
                         .upload(data, MediaType::Sticker, Default::default())
                         .await
-                        .context("upload")?;
+                        .context(said_upload())?;
                     sticker.media = Some(MediaRef::of_upload(
                         &Uploaded::from(&upload),
                         stickers::MIMETYPE,
@@ -482,7 +507,7 @@ impl Ingest {
             .await
         {
             paths::debug_log(&format!("stickers: favorite not synced: {error}"));
-            bail!("Saved here, but the phone did not get the change");
+            bail!(said!("Saved here, but the phone did not get the change"));
         }
         Ok(())
     }
@@ -582,14 +607,14 @@ impl Ingest {
         chat: &str,
         id: &str,
     ) -> Result<PathBuf> {
-        let raw = self.db.raw(chat, id)?.context("message not stored")?;
-        let found = stickers::of_message(&raw).context("not a sticker")?;
+        let raw = self.db.raw(chat, id)?.context(said_not_stored())?;
+        let found = stickers::of_message(&raw).context(said!("not a sticker"))?;
         let base = raw.get_base_message();
         let audio = base
             .sticker_message
             .as_option()
             .and_then(stickers::sound_of)
-            .context("this sticker has no sound")?;
+            .context(said_no_sound())?;
         // The store's copy counts only when it is this very sound: the same picture can come
         // with another one.
         let wanted = audio.file_sha256.clone().unwrap_or_default();
@@ -607,7 +632,7 @@ impl Ingest {
         let bytes = client
             .download(audio, DownloadLimits::default())
             .await
-            .context("download sound")?;
+            .context(said_download_sound())?;
         let verified =
             <sha2::Sha256 as sha2::Digest>::digest(&bytes).as_slice() == wanted.as_slice();
         let dir = media_dir();

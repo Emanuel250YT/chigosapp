@@ -45,6 +45,9 @@ pub fn show(app: &mut App, ctx: &egui::Context, message: &Message, state: Option
     let Body::Document { name, size, .. } = &message.body else {
         return;
     };
+    // Kept in no language when the app named it: shown in the interface's.
+    let name = crate::i18n::shown(name);
+    let name = name.as_ref();
     let who = app.person_name(&message.sender);
     let screen = ctx.content_rect();
     let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
@@ -85,7 +88,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, message: &Message, state: Option
                 Some(Media::Failed(error)) => {
                     title(ui, bar, name, &details(&who, *size, Path::new(name)));
                     bar_buttons(ui, bar, None, &mut close);
-                    notice(ui, area, glyph::ERROR, "Download failed", error, None)
+                    notice(ui, area, glyph::ERROR, t!("Download failed"), error, None)
                 }
                 _ => {
                     title(ui, bar, name, &details(&who, *size, Path::new(name)));
@@ -93,7 +96,7 @@ pub fn show(app: &mut App, ctx: &egui::Context, message: &Message, state: Option
                     ui.painter().text(
                         area.center(),
                         Align2::CENTER_CENTER,
-                        "Downloading…",
+                        t!("Downloading…"),
                         theme::bold(16.0),
                         Color32::WHITE,
                     );
@@ -155,22 +158,29 @@ fn button_at(ui: &mut Ui, center: egui::Pos2, glyph: &str, tooltip: &str) -> egu
 fn bar_buttons(ui: &mut Ui, bar: Rect, path: Option<&Path>, close: &mut bool) {
     let y = bar.center().y;
     let mut x = bar.right() - 28.0;
-    if button_at(ui, pos2(x, y), glyph::CLOSE, "Close").clicked() {
+    if button_at(ui, pos2(x, y), glyph::CLOSE, t!("Close")).clicked() {
         *close = true;
     }
     let Some(path) = path else {
         return;
     };
     x -= 44.0;
-    if button_at(ui, pos2(x, y), glyph::DOWNLOAD, "Save as…").clicked() {
+    if button_at(ui, pos2(x, y), glyph::DOWNLOAD, t!("Save as…")).clicked() {
         save_as(path);
     }
     x -= 44.0;
     if safe_to_open(path) {
-        if button_at(ui, pos2(x, y), glyph::OPEN_OUTSIDE, "Open in another app").clicked() {
+        if button_at(
+            ui,
+            pos2(x, y),
+            glyph::OPEN_OUTSIDE,
+            t!("Open in another app"),
+        )
+        .clicked()
+        {
             open_file(path);
         }
-    } else if button_at(ui, pos2(x, y), glyph::FOLDER, "Show in folder").clicked() {
+    } else if button_at(ui, pos2(x, y), glyph::FOLDER, t!("Show in folder")).clicked() {
         reveal_file(path);
     }
 }
@@ -187,7 +197,7 @@ fn pdf_controls(
     let y = bar.center().y;
     let center = bar.center().x;
     let mut action = None;
-    if button_at(ui, pos2(center - 120.0, y), glyph::ZOOM_OUT, "Zoom out").clicked() {
+    if button_at(ui, pos2(center - 120.0, y), glyph::ZOOM_OUT, t!("Zoom out")).clicked() {
         action = Some(ZoomAction::Out);
     }
     ui.painter().text(
@@ -197,10 +207,17 @@ fn pdf_controls(
         FontId::proportional(13.5),
         theme::TEXT,
     );
-    if button_at(ui, pos2(center - 32.0, y), glyph::ZOOM_IN, "Zoom in").clicked() {
+    if button_at(ui, pos2(center - 32.0, y), glyph::ZOOM_IN, t!("Zoom in")).clicked() {
         action = Some(ZoomAction::In);
     }
-    if button_at(ui, pos2(center + 12.0, y), glyph::FIT_WIDTH, "Fit width").clicked() {
+    if button_at(
+        ui,
+        pos2(center + 12.0, y),
+        glyph::FIT_WIDTH,
+        t!("Fit width"),
+    )
+    .clicked()
+    {
         action = Some(ZoomAction::Fit);
     }
     let page = current_page(pdf, pages, zoom, area.height());
@@ -234,16 +251,16 @@ fn content(ui: &mut Ui, doc: &mut DocView, area: Rect, zoom: Option<ZoomAction>)
                     ui,
                     area,
                     glyph::LOCK,
-                    "This PDF is protected with a password",
-                    "Chigosapp cannot unlock it. Open it in another app to type the password.",
+                    t!("This PDF is protected with a password"),
+                    t!("Chigosapp cannot unlock it. Open it in another app to type the password."),
                     Some(&path),
                 ),
                 (Some(PdfError::Broken(_)), _) => notice(
                     ui,
                     area,
                     glyph::ERROR,
-                    "This PDF cannot be shown",
-                    "It may be damaged or not a real PDF. Another app may still open it.",
+                    t!("This PDF cannot be shown"),
+                    t!("It may be damaged or not a real PDF. Another app may still open it."),
                     Some(&path),
                 ),
                 (None, true) => {
@@ -254,7 +271,7 @@ fn content(ui: &mut Ui, doc: &mut DocView, area: Rect, zoom: Option<ZoomAction>)
                     ui.painter().text(
                         area.center(),
                         Align2::CENTER_CENTER,
-                        "Opening…",
+                        t!("Opening…"),
                         theme::bold(16.0),
                         Color32::WHITE,
                     );
@@ -271,7 +288,7 @@ fn content(ui: &mut Ui, doc: &mut DocView, area: Rect, zoom: Option<ZoomAction>)
             ui,
             area,
             glyph::ERROR,
-            "This file cannot be read",
+            t!("This file cannot be read"),
             error,
             Some(&path),
         ),
@@ -524,16 +541,18 @@ fn text_view(ui: &mut Ui, doc: &TextDoc, area: Rect) {
         pos2(area.right() - 40.0, area.bottom() - 24.0),
     );
     if let Some(total) = doc.cut {
-        ui.painter().text(
+        // Cut short at the panel's edge in a narrow window.
+        paint_text(
+            ui,
             pos2(panel.left(), panel.top() + 9.0),
-            Align2::LEFT_CENTER,
-            format!(
-                "Showing the first {} of {}. Open it in another app to see all of it.",
-                size_label(LIMIT as u64),
-                size_label(total)
+            &t!(
+                "Showing the first {shown} of {total}. Open it in another app to see all of it.",
+                shown = size_label(LIMIT as u64),
+                total = size_label(total)
             ),
             FontId::proportional(12.5),
             theme::YELLOW,
+            panel.width(),
         );
         panel.min.y += 24.0;
     }
@@ -632,19 +651,26 @@ fn file_card(ui: &mut Ui, area: Rect, path: &Path, size: u64) -> Rect {
         380.0,
     );
     let note = if safe_to_open(path) {
-        "Chigosapp cannot preview this kind of file."
+        t!("Chigosapp cannot preview this kind of file.")
     } else {
-        "Programs and scripts never open from here: look at it in its folder first."
+        t!("Programs and scripts never open from here: look at it in its folder first.")
     };
-    paint_centered(
+    paint_wrapped(
         ui,
         pos2(card.center().x, y + 52.0),
         note,
         FontId::proportional(12.5),
         theme::FAINT,
         380.0,
+        2,
     );
-    actions(ui, pos2(card.center().x, card.bottom() - 42.0), path, true);
+    actions(
+        ui,
+        pos2(card.center().x, card.bottom() - 42.0),
+        path,
+        true,
+        card.width() - 24.0,
+    );
     card
 }
 
@@ -682,46 +708,72 @@ fn notice(
         theme::BRIGHT,
         420.0,
     );
-    paint_centered(
+    paint_wrapped(
         ui,
         pos2(x, card.top() + 134.0),
         text,
         FontId::proportional(13.0),
         theme::MUTED,
         420.0,
+        3,
     );
     if let Some(path) = path {
-        actions(ui, pos2(x, card.bottom() - 42.0), path, false);
+        actions(
+            ui,
+            pos2(x, card.bottom() - 42.0),
+            path,
+            false,
+            card.width() - 24.0,
+        );
     }
     card
 }
 
+/// What one of the card's buttons does.
+#[derive(Clone, Copy)]
+enum FileAction {
+    Open,
+    Reveal,
+    Save,
+}
+
 /// "Open in another app" (harmless kinds only), "Show in folder" and "Save as…", centered on
-/// `center`.
-fn actions(ui: &mut Ui, center: egui::Pos2, path: &Path, folder: bool) {
-    let mut buttons: Vec<(&str, bool)> = Vec::new();
+/// `center`, together at most `max_width` wide (longer words get a smaller font).
+fn actions(ui: &mut Ui, center: egui::Pos2, path: &Path, folder: bool, max_width: f32) {
+    let mut buttons: Vec<(FileAction, &str, bool)> = Vec::new();
     if safe_to_open(path) {
-        buttons.push(("Open in another app", true));
+        buttons.push((FileAction::Open, t!("Open in another app"), true));
     }
     if folder || !safe_to_open(path) {
-        buttons.push(("Show in folder", buttons.is_empty()));
+        let primary = buttons.is_empty();
+        buttons.push((FileAction::Reveal, t!("Show in folder"), primary));
     }
-    buttons.push(("Save as…", false));
-    let font = FontId::proportional(13.5);
-    let widths: Vec<f32> = buttons
-        .iter()
-        .map(|(label, _)| {
-            ui.painter()
-                .layout_no_wrap((*label).to_owned(), font.clone(), Color32::WHITE)
-                .size()
-                .x
-                + 32.0
-        })
-        .collect();
+    buttons.push((FileAction::Save, t!("Save as…"), false));
     let gap = 10.0;
-    let total: f32 = widths.iter().sum::<f32>() + gap * (buttons.len() - 1) as f32;
-    let mut x = center.x - total / 2.0;
-    for ((label, primary), width) in buttons.into_iter().zip(widths) {
+    let measure = |font: &FontId| -> Vec<f32> {
+        buttons
+            .iter()
+            .map(|(_, label, _)| {
+                ui.painter()
+                    .layout_no_wrap((*label).to_owned(), font.clone(), Color32::WHITE)
+                    .size()
+                    .x
+                    + 32.0
+            })
+            .collect()
+    };
+    let mut font = FontId::proportional(13.5);
+    let mut widths = measure(&font);
+    let total = |widths: &[f32]| widths.iter().sum::<f32>() + gap * (widths.len() - 1) as f32;
+    if total(&widths) > max_width {
+        // Shrink the words so the row fits; the buttons' padding stays.
+        let text: f32 = widths.iter().map(|w| w - 32.0).sum();
+        let room = max_width - 32.0 * widths.len() as f32 - gap * (widths.len() - 1) as f32;
+        font = FontId::proportional((13.5 * room / text.max(1.0)).clamp(10.0, 13.5));
+        widths = measure(&font);
+    }
+    let mut x = center.x - total(&widths) / 2.0;
+    for ((action, label, primary), width) in buttons.into_iter().zip(widths) {
         let rect = Rect::from_min_size(pos2(x, center.y - 18.0), vec2(width, 36.0));
         x += width + gap;
         let response = ui.allocate_rect(rect, Sense::click());
@@ -743,10 +795,10 @@ fn actions(ui: &mut Ui, center: egui::Pos2, path: &Path, folder: bool) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if response.clicked() {
-            match label {
-                "Open in another app" => open_file(path),
-                "Show in folder" => reveal_file(path),
-                _ => save_as(path),
+            match action {
+                FileAction::Open => open_file(path),
+                FileAction::Reveal => reveal_file(path),
+                FileAction::Save => save_as(path),
             }
         }
     }
@@ -800,17 +852,51 @@ fn file_icon(ui: &Ui, rect: Rect, extension: &str) {
         theme::icon(26.0),
         Color32::from_white_alpha(200),
     );
-    let label = if extension.is_empty() {
-        "FILE".to_owned()
+    let label: String = if extension.is_empty() {
+        t!("FILE").to_owned()
     } else {
         extension.to_ascii_uppercase().chars().take(5).collect()
+    };
+    // A longer word for "FILE" shrinks to fit the sheet.
+    let room = rect.width() - 8.0;
+    let wide = painter
+        .layout_no_wrap(label.clone(), theme::bold(15.0), Color32::WHITE)
+        .size()
+        .x;
+    let size = if wide > room {
+        (15.0 * room / wide).max(8.0)
+    } else {
+        15.0
     };
     painter.text(
         pos2(rect.center().x, rect.bottom() - 20.0),
         Align2::CENTER_CENTER,
         label,
-        theme::bold(15.0),
+        theme::bold(size),
         Color32::WHITE,
+    );
+}
+
+/// Text centered under `top_center`, its first line where a single line would be centered on
+/// it, wrapped at `max_width` to at most `rows` lines (cut with an ellipsis after them).
+fn paint_wrapped(
+    ui: &Ui,
+    top_center: egui::Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+    rows: usize,
+) {
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, max_width);
+    job.halign = egui::Align::Center;
+    job.wrap.max_rows = rows;
+    let galley = ui.painter().layout_job(job);
+    let first = galley.rows.first().map_or(0.0, |row| row.height());
+    ui.painter().galley(
+        pos2(top_center.x, top_center.y - first / 2.0),
+        galley,
+        color,
     );
 }
 

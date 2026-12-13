@@ -3,6 +3,7 @@
 //! text so it can be highlighted. The open chat's "Search messages" panel keeps its state here;
 //! it is drawn by `crate::ui::search`.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -95,20 +96,34 @@ impl Field {
 
 /// The searchable parts of a message, in the order a snippet looks through them: text bodies,
 /// captions, document names, contact and location names, poll questions and link titles.
-pub fn fields<'a>(body: &'a Body, link: Option<&'a LinkPreview>) -> Vec<(Field, &'a str)> {
+///
+/// Only what people wrote is searched: the words the app adds to a text (an event's "canceled",
+/// a document's default name) are not, so a search finds the same in every language.
+pub fn fields<'a>(body: &'a Body, link: Option<&'a LinkPreview>) -> Vec<(Field, Cow<'a, str>)> {
+    use crate::i18n::written;
     let mut out = Vec::new();
     match body {
-        Body::Text(text) => out.push((Field::Text, text.as_str())),
+        Body::Text(text) => out.push((Field::Text, written(text))),
         Body::Image { caption, .. } | Body::Video { caption, .. } => {
-            out.extend(caption.as_deref().map(|c| (Field::Caption, c)));
+            out.extend(
+                caption
+                    .as_deref()
+                    .map(|c| (Field::Caption, Cow::Borrowed(c))),
+            );
         }
         Body::Document { name, caption, .. } => {
-            out.push((Field::Document, name.as_str()));
-            out.extend(caption.as_deref().map(|c| (Field::Caption, c)));
+            out.push((Field::Document, written(name)));
+            out.extend(
+                caption
+                    .as_deref()
+                    .map(|c| (Field::Caption, Cow::Borrowed(c))),
+            );
         }
-        Body::Contact { name } => out.push((Field::Contact, name.as_str())),
-        Body::Location { name, .. } => out.extend(name.as_deref().map(|n| (Field::Location, n))),
-        Body::Poll { question, .. } => out.push((Field::Poll, question.as_str())),
+        Body::Contact { name } => out.push((Field::Contact, written(name))),
+        Body::Location { name, .. } => {
+            out.extend(name.as_deref().map(|n| (Field::Location, written(n))))
+        }
+        Body::Poll { question, .. } => out.push((Field::Poll, Cow::Borrowed(question.as_str()))),
         // A view-once message is never found: nothing of it is kept to find it by.
         Body::Audio { .. }
         | Body::Sticker { .. }
@@ -118,7 +133,7 @@ pub fn fields<'a>(body: &'a Body, link: Option<&'a LinkPreview>) -> Vec<(Field, 
         | Body::Unsupported(_) => {}
     }
     if let Some(title) = link.and_then(|l| l.title.as_deref()) {
-        out.push((Field::LinkTitle, title));
+        out.push((Field::LinkTitle, Cow::Borrowed(title)));
     }
     out.retain(|(_, text)| !text.trim().is_empty());
     out
@@ -128,7 +143,7 @@ pub fn fields<'a>(body: &'a Body, link: Option<&'a LinkPreview>) -> Vec<(Field, 
 pub fn index_text(body: &Body, link: Option<&LinkPreview>) -> String {
     fields(body, link)
         .into_iter()
-        .map(|(_, text)| fold(text))
+        .map(|(_, text)| fold(&text))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -196,14 +211,14 @@ pub fn result_snippet(body: &Body, link: Option<&LinkPreview>, query: &str) -> S
         .iter()
         .find(|(_, text)| !matches(text, query).is_empty())
         .or(fields.first())
-        .copied()
+        .cloned()
     else {
         return Snippet {
             text: body.summary(),
             marks: Vec::new(),
         };
     };
-    let mut snippet = snippet(text, query);
+    let mut snippet = snippet(&text, query);
     let prefix = field.prefix();
     if !prefix.is_empty() {
         snippet.text.insert_str(0, prefix);

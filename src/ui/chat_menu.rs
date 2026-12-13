@@ -23,38 +23,38 @@ pub struct Pending {
 pub fn entries(chat: &Chat, now: i64, favorite: bool) -> Vec<(&'static str, Entry)> {
     let mut entries = vec![
         if chat.archived {
-            ("Unarchive chat", Entry::Do(ChatAction::Archive(false)))
+            (t!("Unarchive chat"), Entry::Do(ChatAction::Archive(false)))
         } else {
-            ("Archive chat", Entry::Do(ChatAction::Archive(true)))
+            (t!("Archive chat"), Entry::Do(ChatAction::Archive(true)))
         },
         if chat.is_muted(now) {
-            ("Unmute notifications", Entry::Do(ChatAction::Unmute))
+            (t!("Unmute notifications"), Entry::Do(ChatAction::Unmute))
         } else {
-            ("Mute notifications", Entry::Mute)
+            (t!("Mute notifications"), Entry::Mute)
         },
         if chat.pinned {
-            ("Unpin chat", Entry::Do(ChatAction::Pin(false)))
+            (t!("Unpin chat"), Entry::Do(ChatAction::Pin(false)))
         } else {
-            ("Pin chat", Entry::Do(ChatAction::Pin(true)))
+            (t!("Pin chat"), Entry::Do(ChatAction::Pin(true)))
         },
     ];
     if chat.unread > 0 {
-        entries.push(("Mark as read", Entry::Do(ChatAction::MarkRead)));
+        entries.push((t!("Mark as read"), Entry::Do(ChatAction::MarkRead)));
     }
     entries.push(if favorite {
-        ("Remove from favorites", Entry::Favorite(false))
+        (t!("Remove from favorites"), Entry::Favorite(false))
     } else {
-        ("Add to favorites", Entry::Favorite(true))
+        (t!("Add to favorites"), Entry::Favorite(true))
     });
-    entries.push(("Add to list", Entry::Lists));
-    entries.push(("Clear chat", Entry::Ask(ChatAction::Clear)));
+    entries.push((t!("Add to list"), Entry::Lists));
+    entries.push((t!("Clear chat"), Entry::Ask(ChatAction::Clear)));
     // As on the phone: a group is exited first, and only then deleted.
     if chat.kind == ChatKind::Group && !chat.left {
-        entries.push(("Exit group", Entry::Ask(ChatAction::Exit)));
+        entries.push((t!("Exit group"), Entry::Ask(ChatAction::Exit)));
     } else if chat.kind == ChatKind::Group {
-        entries.push(("Delete group", Entry::Ask(ChatAction::Delete)));
+        entries.push((t!("Delete group"), Entry::Ask(ChatAction::Delete)));
     } else {
-        entries.push(("Delete chat", Entry::Ask(ChatAction::Delete)));
+        entries.push((t!("Delete chat"), Entry::Ask(ChatAction::Delete)));
     }
     entries
 }
@@ -86,9 +86,9 @@ pub fn menu(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
                 ui.menu_button(text, |ui| {
                     ui.set_min_width(130.0);
                     for (label, seconds) in [
-                        ("8 hours", Some(EIGHT_HOURS)),
-                        ("1 week", Some(ONE_WEEK)),
-                        ("Always", None),
+                        (t!("8 hours"), Some(EIGHT_HOURS)),
+                        (t!("1 week"), Some(ONE_WEEK)),
+                        (t!("Always"), None),
                     ] {
                         if ui.button(label).clicked() {
                             act(app, &chat.id, ChatAction::Mute(seconds));
@@ -141,29 +141,34 @@ fn wording(pending: &Pending) -> (String, String, &'static str) {
     let title = &pending.title;
     match pending.action {
         ChatAction::Clear => (
-            "Clear this chat?".to_owned(),
-            format!(
-                "The messages with {title} are deleted on this computer and on your phone. The chat stays in the list."
+            t!("Clear this chat?").to_owned(),
+            t!(
+                "The messages with {title} are deleted on this computer and on your phone. The chat stays in the list.",
+                title = title
             ),
-            "Clear chat",
+            t!("Clear chat"),
         ),
         ChatAction::Exit => (
-            format!("Exit \"{title}\"?"),
-            "You stop getting this group's messages. The chat stays here until you delete it."
+            t!("Exit \"{title}\"?", title = title),
+            t!("You stop getting this group's messages. The chat stays here until you delete it.")
                 .to_owned(),
-            "Exit group",
+            t!("Exit group"),
         ),
         _ if ChatKind::of(&pending.chat) == ChatKind::Group => (
-            "Delete this group?".to_owned(),
-            format!("\"{title}\" and its messages are deleted on this computer and on your phone."),
-            "Delete group",
+            t!("Delete this group?").to_owned(),
+            t!(
+                "\"{title}\" and its messages are deleted on this computer and on your phone.",
+                title = title
+            ),
+            t!("Delete group"),
         ),
         _ => (
-            "Delete this chat?".to_owned(),
-            format!(
-                "The chat with {title} and its messages are deleted on this computer and on your phone."
+            t!("Delete this chat?").to_owned(),
+            t!(
+                "The chat with {title} and its messages are deleted on this computer and on your phone.",
+                title = title
             ),
-            "Delete chat",
+            t!("Delete chat"),
         ),
     }
 }
@@ -210,7 +215,7 @@ pub fn confirm(app: &mut App, ctx: &egui::Context) {
                             app.confirm_chat = None;
                             act(app, &pending.chat, pending.action);
                         }
-                        let cancel = egui::Button::new("Cancel")
+                        let cancel = egui::Button::new(t!("Cancel"))
                             .corner_radius(16.0)
                             .min_size(vec2(96.0, 32.0));
                         if ui.add(cancel).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {

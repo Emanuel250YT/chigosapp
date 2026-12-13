@@ -138,13 +138,15 @@ pub enum ListCommand {
 }
 
 impl ListCommand {
-    /// What a failure notice says: "Could not {label}".
-    pub fn label(&self) -> &'static str {
+    /// What the notice says when it fails, with the library's error.
+    pub fn failure(&self, error: &dyn std::fmt::Display) -> String {
         match self {
-            ListCommand::Create { .. } => "create the list",
-            ListCommand::Edit { .. } => "change the list",
-            ListCommand::Delete { .. } => "delete the list",
-            ListCommand::Favorites { .. } => "change your favorites",
+            ListCommand::Create { .. } => t!("Could not create the list: {error}", error = error),
+            ListCommand::Edit { .. } => t!("Could not change the list: {error}", error = error),
+            ListCommand::Delete { .. } => t!("Could not delete the list: {error}", error = error),
+            ListCommand::Favorites { .. } => {
+                t!("Could not change your favorites: {error}", error = error)
+            }
         }
     }
 

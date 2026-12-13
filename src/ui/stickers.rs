@@ -159,34 +159,34 @@ pub fn tab(app: &mut App, ui: &mut Ui, chat_id: &str) {
                 ui.vertical(|ui| {
                     ui.add_space(18.0);
                     ui.label(
-                        RichText::new("Create a sticker")
+                        RichText::new(t!("Create a sticker"))
                             .font(theme::bold(14.0))
                             .color(theme::BRIGHT),
                     );
                     muted(
                         ui,
-                        "From a picture or a GIF, with a caption and a sound if you like.",
+                        t!("From a picture or a GIF, with a caption and a sound if you like."),
                     );
                 });
             });
             let sections = [
                 (
                     Section::Favorites,
-                    "Favorites",
+                    t!("Favorites"),
                     &lists.favorites,
-                    "Right-click a sticker to add it to your favorites.",
+                    t!("Right-click a sticker to add it to your favorites."),
                 ),
                 (
                     Section::Recent,
-                    "Recent",
+                    t!("Recent"),
                     &lists.recent,
-                    "Stickers you send or get show up here.",
+                    t!("Stickers you send or get show up here."),
                 ),
                 (
                     Section::Created,
-                    "Created",
+                    t!("Created"),
                     &lists.created,
-                    "Stickers you make show up here.",
+                    t!("Stickers you make show up here."),
                 ),
             ];
             for (section, name, list, empty) in sections {
@@ -240,11 +240,17 @@ fn create_tile(ui: &mut Ui) -> egui::Response {
         theme::icon(20.0),
         if lit { theme::BRIGHT } else { theme::ACCENT },
     );
-    ui.painter().text(
-        inner.center() + vec2(0.0, 16.0),
-        Align2::CENTER_CENTER,
-        "Create",
+    // Cut with an ellipsis when a language's word is wider than the tile.
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        t!("Create").to_owned(),
         egui::FontId::proportional(12.0),
+        theme::TEXT,
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(inner.width() - 6.0);
+    let galley = ui.painter().layout_job(job);
+    ui.painter().galley(
+        inner.center() + vec2(0.0, 16.0) - galley.size() / 2.0,
+        galley,
         theme::TEXT,
     );
     response
@@ -294,23 +300,20 @@ fn cell(app: &mut App, ui: &mut Ui, sticker: &Sticker, chat_id: &str, section: S
         send(app, chat_id, &sticker.hash);
     }
     response.context_menu(|ui| {
-        if ui.button("Send").clicked() {
+        if ui.button(t!("Send")).clicked() {
             send(app, chat_id, &sticker.hash);
             ui.close();
         }
-        let label = if sticker.favorite {
-            format!("{}  Remove from favorites", glyph::STAR_FILLED)
-        } else {
-            format!("{}  Add to favorites", glyph::STAR)
-        };
-        if ui.button(label).clicked() {
+        if ui.button(favorite_label(sticker.favorite)).clicked() {
             set_favorite(app, &sticker.hash, !sticker.favorite);
             ui.close();
         }
         if sticker.origin == Origin::Created && section == Section::Created {
             ui.separator();
             if ui
-                .button(RichText::new(format!("{}  Delete", glyph::DELETE)).color(theme::RED))
+                .button(
+                    RichText::new(format!("{}  {}", glyph::DELETE, t!("Delete"))).color(theme::RED),
+                )
                 .clicked()
             {
                 delete(app, sticker);
@@ -361,7 +364,7 @@ fn badge(ui: &Ui, center: egui::Pos2, radius: f32, color: Color32) {
 
 fn send(app: &mut App, chat_id: &str, hash: &str) {
     if app.demo {
-        app.notify("Demo: stickers are not sent");
+        app.notify(t!("Demo: stickers are not sent"));
         return;
     }
     let quote = app
@@ -457,7 +460,7 @@ pub fn play_sound(app: &mut App, ctx: &egui::Context, m: &Message) {
             play(app, ctx, &key, &path);
         }
         Some(SoundFile::Downloading) => app.stickers.play_when_ready = Some(key),
-        _ if app.demo => app.notify("Demo: this sticker's sound is not downloaded"),
+        _ if app.demo => app.notify(t!("Demo: this sticker's sound is not downloaded")),
         _ => {
             app.stickers
                 .sounds
@@ -489,7 +492,7 @@ pub fn sound_arrived(
             app.stickers.sounds.insert(key, SoundFile::Ready(path));
         }
         Err(_) => {
-            app.notify("This sticker's sound could not be downloaded");
+            app.notify(t!("This sticker's sound could not be downloaded"));
             app.stickers.sounds.insert(key, SoundFile::Failed);
         }
     }
@@ -520,12 +523,7 @@ pub fn menu_entry(app: &mut App, ui: &mut Ui, m: &Message) {
     };
     let stored = app.db.sticker(&found.hash).ok().flatten();
     let favorite = stored.as_ref().is_some_and(|s| s.favorite);
-    let label = if favorite {
-        format!("{}  Remove from favorites", glyph::STAR_FILLED)
-    } else {
-        format!("{}  Add to favorites", glyph::STAR)
-    };
-    if ui.button(label).clicked() {
+    if ui.button(favorite_label(favorite)).clicked() {
         // The store files every sticker it stores a message of; one from before it did may
         // be missing.
         if stored.is_none() {
@@ -540,6 +538,15 @@ pub fn menu_entry(app: &mut App, ui: &mut Ui, m: &Message) {
         }
         set_favorite(app, &found.hash, !favorite);
         ui.close();
+    }
+}
+
+/// The menu entry that adds a sticker to the favorites or takes it out, with its star.
+fn favorite_label(favorite: bool) -> String {
+    if favorite {
+        format!("{}  {}", glyph::STAR_FILLED, t!("Remove from favorites"))
+    } else {
+        format!("{}  {}", glyph::STAR, t!("Add to favorites"))
     }
 }
 
@@ -628,7 +635,7 @@ impl Maker {
         std::thread::spawn(move || {
             let result = Picture::open(&path).map_err(|e| {
                 crate::paths::debug_log(&format!("sticker maker: picture: {e:#}"));
-                "This picture cannot be opened".to_owned()
+                t!("This picture cannot be opened").to_owned()
             });
             let _ = tx.send(result.map(|picture| (name, picture)));
         });
@@ -642,7 +649,7 @@ impl Maker {
         std::thread::spawn(move || {
             let result = Decoded::open(&path).map_err(|e| {
                 crate::paths::debug_log(&format!("sticker maker: sound: {e:#}"));
-                "This sound cannot be opened".to_owned()
+                t!("This sound cannot be opened").to_owned()
             });
             let _ = tx.send(result.map(|decoded| (name, decoded)));
         });
@@ -747,7 +754,17 @@ impl Maker {
         std::thread::spawn(move || {
             let result = save_sticker(&db, &picture, &options, clip).map_err(|e| {
                 crate::paths::debug_log(&format!("sticker maker: {e:#}"));
-                format!("The sticker could not be made: {e}")
+                match e.downcast_ref::<make::TooHeavy>() {
+                    Some(make::TooHeavy::Still) => {
+                        t!("The sticker could not be made: the picture does not fit in 100 KB")
+                            .to_owned()
+                    }
+                    Some(make::TooHeavy::Animation) => {
+                        t!("The sticker could not be made: the animation does not fit in 500 KB")
+                            .to_owned()
+                    }
+                    None => t!("The sticker could not be made: {error}", error = e),
+                }
             });
             let _ = tx.send(result);
         });
@@ -828,7 +845,7 @@ pub fn pasted(app: &mut App, path: Option<PathBuf>) {
     };
     match path {
         Some(path) if is_picture(&path) => maker.load_picture(path),
-        Some(_) => maker.error = Some("That is not a picture".to_owned()),
+        Some(_) => maker.error = Some(t!("That is not a picture").to_owned()),
         None => {}
     }
 }
@@ -913,7 +930,7 @@ enum MakerAction {
 
 fn maker_dialog(ui: &mut Ui, maker: &mut Maker, chat_title: &str) -> MakerAction {
     let mut action = MakerAction::None;
-    if title(ui, "Create a sticker") {
+    if title(ui, t!("Create a sticker")) {
         return MakerAction::Close;
     }
     ui.add_space(10.0);
@@ -942,11 +959,19 @@ fn maker_dialog(ui: &mut Ui, maker: &mut Maker, chat_title: &str) -> MakerAction
                         theme::MUTED,
                     );
                     if !busy {
-                        ui.painter().text(
-                            rect.center() + vec2(0.0, 22.0),
-                            Align2::CENTER_CENTER,
-                            "Choose a picture or paste one",
+                        // Wrapped under the icon when a language says it longer.
+                        let mut job = egui::text::LayoutJob::simple(
+                            t!("Choose a picture or paste one").to_owned(),
                             egui::FontId::proportional(12.5),
+                            theme::MUTED,
+                            side - 24.0,
+                        );
+                        job.halign = Align::Center;
+                        let galley = ui.painter().layout_job(job);
+                        let first_line = galley.rows.first().map_or(0.0, |row| row.height());
+                        ui.painter().galley(
+                            pos2(rect.center().x, rect.center().y + 22.0 - first_line / 2.0),
+                            galley,
                             theme::MUTED,
                         );
                     }
@@ -957,14 +982,14 @@ fn maker_dialog(ui: &mut Ui, maker: &mut Maker, chat_title: &str) -> MakerAction
             }
             ui.add_space(4.0);
             let detail = match &maker.picture {
-                Some(picture) if picture.animated() => format!(
-                    "{} · {} frames, {:.1} s",
-                    maker.source,
-                    picture.frames.len(),
-                    picture.duration().as_secs_f32()
+                Some(picture) if picture.animated() => tn!(
+                    "{name} · {n} frame, {seconds} s|{name} · {n} frames, {seconds} s",
+                    n = picture.frames.len(),
+                    name = maker.source,
+                    seconds = format!("{:.1}", picture.duration().as_secs_f32()),
                 ),
                 Some(_) => maker.source.clone(),
-                None => "512 × 512 WebP, like WhatsApp's".to_owned(),
+                None => t!("512 × 512 WebP, like WhatsApp's").to_owned(),
             };
             ui.set_max_width(side);
             ui.add(
@@ -986,7 +1011,7 @@ fn maker_dialog(ui: &mut Ui, maker: &mut Maker, chat_title: &str) -> MakerAction
 
 fn pick_picture(maker: &mut Maker) {
     if let Some(path) = rfd::FileDialog::new()
-        .add_filter("Pictures and GIFs", &PICTURES)
+        .add_filter(t!("Pictures and GIFs"), &PICTURES)
         .pick_file()
     {
         maker.load_picture(path);
@@ -996,27 +1021,27 @@ fn pick_picture(maker: &mut Maker) {
 fn options_view(ui: &mut Ui, maker: &mut Maker) -> MakerAction {
     let mut action = MakerAction::None;
     let enabled = !maker.busy();
-    caption(ui, "Picture");
-    ui.horizontal(|ui| {
-        if small_button(ui, "Choose…").clicked() {
+    caption(ui, t!("Picture"));
+    ui.horizontal_wrapped(|ui| {
+        if small_button(ui, t!("Choose…")).clicked() {
             pick_picture(maker);
         }
-        if small_button(ui, "Paste").clicked() {
+        if small_button(ui, t!("Paste")).clicked() {
             action = MakerAction::Paste;
         }
     });
     ui.add_space(8.0);
-    caption(ui, "Framing");
-    ui.horizontal(|ui| {
-        if choice(ui, maker.options.framing == Framing::Fit, "Fit").clicked() {
+    caption(ui, t!("Framing"));
+    ui.horizontal_wrapped(|ui| {
+        if choice(ui, maker.options.framing == Framing::Fit, t!("Fit")).clicked() {
             maker.options.framing = Framing::Fit;
         }
-        if choice(ui, maker.options.framing == Framing::Fill, "Fill").clicked() {
+        if choice(ui, maker.options.framing == Framing::Fill, t!("Fill")).clicked() {
             maker.options.framing = Framing::Fill;
         }
     });
     ui.add_space(8.0);
-    caption(ui, "Caption");
+    caption(ui, t!("Caption"));
     egui::Frame::new()
         .fill(theme::INPUT)
         .corner_radius(8.0)
@@ -1024,23 +1049,23 @@ fn options_view(ui: &mut Ui, maker: &mut Maker) -> MakerAction {
         .show(ui, |ui| {
             ui.add(
                 TextEdit::singleline(&mut maker.options.caption)
-                    .hint_text("Text on the sticker")
+                    .hint_text(t!("Text on the sticker"))
                     .frame(egui::Frame::NONE)
                     .char_limit(80)
                     .desired_width(ui.available_width()),
             );
         });
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        if choice(ui, maker.options.place == Place::Top, "Top").clicked() {
+    ui.horizontal_wrapped(|ui| {
+        if choice(ui, maker.options.place == Place::Top, t!("Top")).clicked() {
             maker.options.place = Place::Top;
         }
-        if choice(ui, maker.options.place == Place::Bottom, "Bottom").clicked() {
+        if choice(ui, maker.options.place == Place::Bottom, t!("Bottom")).clicked() {
             maker.options.place = Place::Bottom;
         }
     });
     ui.add_space(8.0);
-    caption(ui, "Sound");
+    caption(ui, t!("Sound"));
     sound_view(ui, maker);
     ui.add_space(12.0);
     if let Some(error) = &maker.error {
@@ -1050,9 +1075,9 @@ fn options_view(ui: &mut Ui, maker: &mut Maker) -> MakerAction {
     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
         let ready = maker.picture.is_some() && enabled;
         let label = if maker.saving.is_some() {
-            "Making…"
+            t!("Making…")
         } else {
-            "Save"
+            t!("Save")
         };
         let save = ui.add_enabled(
             ready,
@@ -1074,20 +1099,20 @@ fn options_view(ui: &mut Ui, maker: &mut Maker) -> MakerAction {
 
 fn sound_view(ui: &mut Ui, maker: &mut Maker) {
     if maker.loading_sound.is_some() {
-        muted(ui, "Opening the sound…");
+        muted(ui, t!("Opening the sound…"));
         return;
     }
     let Some(clip) = maker.sound.as_mut() else {
-        if small_button(ui, "Add sound…").clicked()
+        if small_button(ui, t!("Add sound…")).clicked()
             && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Sounds", &SOUNDS)
+                .add_filter(t!("Sounds"), &SOUNDS)
                 .pick_file()
         {
             maker.load_sound(path);
         }
         muted(
             ui,
-            "MP3, M4A, WAV or Ogg; up to 10 seconds, played on a tap",
+            t!("MP3, M4A, WAV or Ogg; up to 10 seconds, played on a tap"),
         );
         return;
     };
@@ -1095,7 +1120,7 @@ fn sound_view(ui: &mut Ui, maker: &mut Maker) {
     ui.horizontal(|ui| {
         let playing = clip.preview.as_ref().is_some_and(Voice::playing);
         let icon = if playing { glyph::PAUSE } else { glyph::PLAY };
-        if icon_button(ui, icon, "Listen", 28.0).clicked() {
+        if icon_button(ui, icon, t!("Listen"), 28.0).clicked() {
             if playing {
                 if let Some(preview) = &clip.preview {
                     preview.pause();
@@ -1111,17 +1136,28 @@ fn sound_view(ui: &mut Ui, maker: &mut Maker) {
             egui::Label::new(RichText::new(&clip.name).size(13.0).color(theme::TEXT)).truncate(),
         );
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            remove = icon_button(ui, glyph::CLOSE, "Remove the sound", 26.0).clicked();
+            remove = icon_button(ui, glyph::CLOSE, t!("Remove the sound"), 26.0).clicked();
         });
     });
     let total = clip.decoded.seconds();
     let longest = total.min(clip_sound::MAX_SECONDS);
     let shortest = clip_sound::MIN_SECONDS.min(longest);
-    ui.spacing_mut().slider_width = (ui.available_width() - 110.0).max(80.0);
+    // Room for the value and the label at the slider's right; a label longer than the English
+    // "length" (other languages) takes its extra width from the slider.
+    let label_width = |text: &str| {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    let longer =
+        (label_width(t!("length")).max(label_width(t!("start"))) - label_width("length")).max(0.0);
+    ui.spacing_mut().slider_width = (ui.available_width() - 110.0 - longer).max(80.0);
     let mut changed = ui
         .add(
             egui::Slider::new(&mut clip.length, shortest..=longest)
-                .text("length")
+                .text(t!("length"))
                 .fixed_decimals(1)
                 .suffix(" s"),
         )
@@ -1132,7 +1168,7 @@ fn sound_view(ui: &mut Ui, maker: &mut Maker) {
         .add_enabled(
             latest > 0.0,
             egui::Slider::new(&mut clip.start, 0.0..=latest.max(0.01))
-                .text("start")
+                .text(t!("start"))
                 .fixed_decimals(1)
                 .suffix(" s"),
         )
@@ -1158,35 +1194,33 @@ fn saved_view(ui: &mut Ui, saved: &Saved, chat_title: &str) -> MakerAction {
     let mut action = MakerAction::None;
     ui.add_space(30.0);
     ui.label(
-        RichText::new(format!("{}  Saved to Created", glyph::CHECK))
+        RichText::new(format!("{}  {}", glyph::CHECK, t!("Saved to Created")))
             .font(theme::bold(16.0))
             .color(theme::BRIGHT),
     );
-    let kind = match (saved.animated, saved.sound) {
-        (_, true) => "animated, with sound",
-        (true, false) => "animated",
-        (false, false) => "still",
+    let size = (saved.bytes as f32 / 1024.0).ceil();
+    let detail = match (saved.animated, saved.sound) {
+        (_, true) => t!("{size} KB · animated, with sound", size = size),
+        (true, false) => t!("{size} KB · animated", size = size),
+        (false, false) => t!("{size} KB · still", size = size),
     };
-    muted(
-        ui,
-        &format!("{} KB · {kind}", (saved.bytes as f32 / 1024.0).ceil()),
-    );
+    muted(ui, &detail);
     ui.add_space(14.0);
     let to = if chat_title.is_empty() {
-        "Send it to this chat?".to_owned()
+        t!("Send it to this chat?").to_owned()
     } else {
-        format!("Send it to {chat_title}?")
+        t!("Send it to {chat}?", chat = chat_title)
     };
     ui.label(RichText::new(to).size(13.5).color(theme::TEXT));
     ui.add_space(10.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if crate::ui::attach::send_button(ui, true).clicked() {
             action = MakerAction::Send(saved.hash.clone());
         }
-        if small_button(ui, "Make another").clicked() {
+        if small_button(ui, t!("Make another")).clicked() {
             action = MakerAction::Another;
         }
-        if small_button(ui, "Done").clicked() {
+        if small_button(ui, t!("Done")).clicked() {
             action = MakerAction::Close;
         }
     });

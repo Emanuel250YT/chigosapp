@@ -85,7 +85,7 @@ impl Ingest {
         let encoded =
             tokio::task::spawn_blocking(move || crate::stickers::sound::encode_voice(&samples))
                 .await
-                .context("encode the voice message")??;
+                .context(said!("encode the voice message"))??;
         paths::debug_log(&format!(
             "voice: sending {} s ({} KB)",
             encoded.seconds,
@@ -94,7 +94,7 @@ impl Ingest {
         let upload = client
             .upload(encoded.ogg.clone(), MediaType::Audio, Default::default())
             .await
-            .context("upload the voice message")?;
+            .context(said!("upload the voice message"))?;
         let message = voice_message(&Uploaded::from(&upload), &encoded);
         let message = match quote {
             Some(quote) => self.quoting(chat, &quote, message)?,

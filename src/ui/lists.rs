@@ -85,11 +85,11 @@ pub fn filter_row(app: &mut App, ui: &mut Ui) {
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
                     for (filter, label) in [
-                        (Filter::All, "All"),
-                        (Filter::Unread, "Unread"),
-                        (Filter::Groups, "Groups"),
-                        (Filter::Archived, "Archived"),
-                        (Filter::Favorites, "Favorites"),
+                        (Filter::All, t!("All")),
+                        (Filter::Unread, t!("Unread")),
+                        (Filter::Groups, t!("Groups")),
+                        (Filter::Archived, t!("Archived")),
+                        (Filter::Favorites, t!("Favorites")),
                     ] {
                         if filter == Filter::Archived && archived == 0 {
                             continue;
@@ -100,7 +100,7 @@ pub fn filter_row(app: &mut App, ui: &mut Ui) {
                         }
                         if filter == Filter::Favorites {
                             response.context_menu(|ui| {
-                                if ui.button("Edit favorites").clicked() {
+                                if ui.button(t!("Edit favorites")).clicked() {
                                     edit_favorites(app);
                                     ui.close();
                                 }
@@ -123,7 +123,7 @@ pub fn filter_row(app: &mut App, ui: &mut Ui) {
                     .fill(theme::INPUT)
                     .corner_radius(14.0)
                     .min_size(vec2(28.0, 28.0));
-                    if ui.add(add).on_hover_text("New list").clicked() {
+                    if ui.add(add).on_hover_text(t!("New list")).clicked() {
                         app.lists.editor = Some(Editor::new_list(Vec::new()));
                     }
                     ui.add_space(12.0);
@@ -133,12 +133,12 @@ pub fn filter_row(app: &mut App, ui: &mut Ui) {
 }
 
 fn list_chip_menu(app: &mut App, ui: &mut Ui, list: &ChatList) {
-    if ui.button("Edit list").clicked() {
+    if ui.button(t!("Edit list")).clicked() {
         edit_list(app, list);
         ui.close();
     }
     if ui
-        .button(RichText::new("Delete list").color(theme::RED))
+        .button(RichText::new(t!("Delete list")).color(theme::RED))
         .clicked()
     {
         app.lists.confirm_delete = Some(list.clone());
@@ -160,10 +160,10 @@ fn edit_favorites(app: &mut App) {
 pub fn empty_filter(app: &mut App, ui: &mut Ui) -> bool {
     let (text, button) = match app.filter {
         Filter::Favorites => (
-            "Your favorite chats and groups appear here",
-            "Add to favorites",
+            t!("Your favorite chats and groups appear here"),
+            t!("Add to favorites"),
         ),
-        Filter::List(_) => ("No chats in this list yet", "Add people or groups"),
+        Filter::List(_) => (t!("No chats in this list yet"), t!("Add people or groups")),
         _ => return false,
     };
     if !app.search.trim().is_empty() {
@@ -234,7 +234,10 @@ pub fn list_menu(app: &mut App, ui: &mut Ui, chat: &Chat) {
     if !lists.is_empty() {
         ui.separator();
     }
-    if ui.button(format!("{}  New list…", glyph::ADD)).clicked() {
+    if ui
+        .button(format!("{}  {}", glyph::ADD, t!("New list…")))
+        .clicked()
+    {
         app.lists.editor = Some(Editor::new_list([chat.id.clone()]));
         ui.close();
     }
@@ -284,9 +287,9 @@ fn editor(app: &mut App, ctx: &egui::Context) {
             dialog_frame().show(ui, |ui| {
                 ui.set_width(400.0);
                 let heading = match editor.target {
-                    Target::New => "New list",
-                    Target::List(_) => "Edit list",
-                    Target::Favorites => "Edit favorites",
+                    Target::New => t!("New list"),
+                    Target::List(_) => t!("Edit list"),
+                    Target::Favorites => t!("Edit favorites"),
                 };
                 ui.label(
                     RichText::new(heading)
@@ -295,13 +298,17 @@ fn editor(app: &mut App, ctx: &egui::Context) {
                 );
                 ui.add_space(14.0);
                 if editor.target != Target::Favorites {
-                    ui.label(RichText::new("List name").size(12.5).color(theme::MUTED));
+                    ui.label(
+                        RichText::new(t!("List name"))
+                            .size(12.5)
+                            .color(theme::MUTED),
+                    );
                     ui.add_space(4.0);
                     let name = input(ui, |ui| {
                         ui.add(
                             TextEdit::singleline(&mut editor.name)
                                 .id(egui::Id::unique("list-editor-name"))
-                                .hint_text("Work, family, friends…")
+                                .hint_text(t!("Work, family, friends…"))
                                 .char_limit(25)
                                 .frame(Frame::NONE)
                                 .desired_width(ui.available_width()),
@@ -316,9 +323,8 @@ fn editor(app: &mut App, ctx: &egui::Context) {
                 let count = editor.chosen.len();
                 ui.label(
                     RichText::new(match count {
-                        0 => "Chats".to_owned(),
-                        1 => "Chats · 1 chosen".to_owned(),
-                        n => format!("Chats · {n} chosen"),
+                        0 => t!("Chats").to_owned(),
+                        n => tn!("Chats · {n} chosen|Chats · {n} chosen", n = n),
                     })
                     .size(12.5)
                     .color(theme::MUTED),
@@ -334,7 +340,7 @@ fn editor(app: &mut App, ctx: &egui::Context) {
                         ui.add(
                             TextEdit::singleline(&mut editor.search)
                                 .id(egui::Id::unique("list-editor-search"))
-                                .hint_text("Search chats")
+                                .hint_text(t!("Search chats"))
                                 .frame(Frame::NONE)
                                 .desired_width(ui.available_width()),
                         )
@@ -347,7 +353,7 @@ fn editor(app: &mut App, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     if let Target::List(id) = &editor.target {
                         let remove =
-                            egui::Button::new(RichText::new("Delete list").color(theme::RED))
+                            egui::Button::new(RichText::new(t!("Delete list")).color(theme::RED))
                                 .frame(false);
                         if ui.add(remove).clicked() {
                             delete = app.lists.by_id(id).cloned();
@@ -355,7 +361,7 @@ fn editor(app: &mut App, ctx: &egui::Context) {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let ready = editor.can_save();
-                        let go = egui::Button::new(RichText::new("Save").color(if ready {
+                        let go = egui::Button::new(RichText::new(t!("Save")).color(if ready {
                             theme::CHAT
                         } else {
                             theme::FAINT
@@ -366,7 +372,7 @@ fn editor(app: &mut App, ctx: &egui::Context) {
                         if ui.add_enabled(ready, go).clicked() {
                             save = true;
                         }
-                        let cancel = egui::Button::new("Cancel")
+                        let cancel = egui::Button::new(t!("Cancel"))
                             .corner_radius(16.0)
                             .min_size(vec2(88.0, 32.0));
                         if ui.add(cancel).clicked() {
@@ -475,7 +481,7 @@ fn chat_picker(app: &mut App, ui: &mut Ui, editor: &mut Editor) {
             }
         });
     if rows.is_empty() {
-        ui.label(RichText::new("No chats found").color(theme::MUTED));
+        ui.label(RichText::new(t!("No chats found")).color(theme::MUTED));
     }
 }
 
@@ -491,21 +497,21 @@ fn confirm_delete(app: &mut App, ctx: &egui::Context) {
             dialog_frame().show(ui, |ui| {
                 ui.set_width(380.0);
                 ui.label(
-                    RichText::new("Delete this list?")
+                    RichText::new(t!("Delete this list?"))
                         .font(theme::bold(18.0))
                         .color(theme::BRIGHT),
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new(format!(
-                        "\"{}\" is deleted on this computer and on your phone. The chats in it stay.",
-                        list.name
+                    RichText::new(t!(
+                        "\"{name}\" is deleted on this computer and on your phone. The chats in it stay.",
+                        name = list.name
                     ))
                     .color(theme::TEXT),
                 );
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
-                    let go = egui::Button::new(RichText::new("Delete list").color(Color32::WHITE))
+                    let go = egui::Button::new(RichText::new(t!("Delete list")).color(Color32::WHITE))
                         .fill(theme::RED)
                         .corner_radius(16.0)
                         .min_size(vec2(96.0, 32.0));
@@ -517,7 +523,7 @@ fn confirm_delete(app: &mut App, ctx: &egui::Context) {
                         }
                         send(app, ListCommand::Delete { list: list.id.clone() });
                     }
-                    let cancel = egui::Button::new("Cancel")
+                    let cancel = egui::Button::new(t!("Cancel"))
                         .corner_radius(16.0)
                         .min_size(vec2(96.0, 32.0));
                     if ui.add(cancel).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {

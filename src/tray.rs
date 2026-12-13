@@ -14,6 +14,8 @@ const SIDE: u32 = 32;
 
 pub struct Tray {
     icon: TrayIcon,
+    open: MenuItem,
+    quit: MenuItem,
     plain: Icon,
     unread: Icon,
     /// Unread messages shown now; `None` until the first count.
@@ -24,8 +26,8 @@ impl Tray {
     /// Must run on the thread with the window's event loop: Windows delivers the icon's
     /// messages there. Its handlers wake egui, whose logic keeps running while hidden.
     pub fn new(ctx: &egui::Context, signals: Sender<Signal>) -> Option<Self> {
-        let open = MenuItem::new("Open Chigosapp", true, None);
-        let quit = MenuItem::new("Quit Chigosapp", true, None);
+        let open = MenuItem::new(t!("Open Chigosapp"), true, None);
+        let quit = MenuItem::new(t!("Quit Chigosapp"), true, None);
         let menu = Menu::new();
         menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit])
             .map_err(|error| paths::debug_log(&format!("tray: {error}")))
@@ -73,10 +75,21 @@ impl Tray {
         }));
         Some(Self {
             icon,
+            open,
+            quit,
             plain,
             unread,
             shown: None,
         })
+    }
+
+    /// Writes the menu and the tooltip again in the interface's language.
+    pub fn relabel(&mut self) {
+        self.open.set_text(t!("Open Chigosapp"));
+        self.quit.set_text(t!("Quit Chigosapp"));
+        if let Some(messages) = self.shown {
+            let _ = self.icon.set_tooltip(Some(tooltip(messages)));
+        }
     }
 
     /// Shows how many messages wait to be read: in the tooltip, and as a dot on the icon.
@@ -98,8 +111,10 @@ impl Tray {
 fn tooltip(messages: u32) -> String {
     match messages {
         0 => "Chigosapp".to_owned(),
-        1 => "Chigosapp: 1 unread message".to_owned(),
-        n => format!("Chigosapp: {n} unread messages"),
+        n => tn!(
+            "Chigosapp: {n} unread message|Chigosapp: {n} unread messages",
+            n = n
+        ),
     }
 }
 

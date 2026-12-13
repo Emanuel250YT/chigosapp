@@ -143,7 +143,7 @@ pub fn button(app: &mut App, ui: &mut Ui, chat_id: &str) {
     let response = if open {
         response
     } else {
-        response.on_hover_text("Emoji, GIFs and stickers")
+        response.on_hover_text(t!("Emoji, GIFs and stickers"))
     };
     if response.clicked() {
         if open {
@@ -210,9 +210,9 @@ fn top_bar(app: &mut App, ui: &mut Ui, chat_id: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (tab, label) in [
-            (Tab::Emoji, "Emoji"),
-            (Tab::Gifs, "GIFs"),
-            (Tab::Stickers, "Stickers"),
+            (Tab::Emoji, t!("Emoji")),
+            (Tab::Gifs, t!("GIFs")),
+            (Tab::Stickers, t!("Stickers")),
         ] {
             if pill(ui, label, app.expressions.tab == tab).clicked() {
                 app.expressions.tab = tab;
@@ -258,6 +258,23 @@ fn pill(ui: &mut Ui, text: &str, chosen: bool) -> egui::Response {
     response
 }
 
+/// What a tab says while it has nothing to show: muted, centred in the space left, wrapped when
+/// it is wider than the panel.
+fn empty_note(ui: &Ui, text: &str) {
+    let rect = ui.available_rect_before_wrap();
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        egui::FontId::proportional(14.0),
+        theme::MUTED,
+        (rect.width() - 24.0).max(1.0),
+    );
+    job.halign = Align::Center;
+    let galley = ui.painter().layout_job(job);
+    let top = rect.center().y - galley.size().y / 2.0;
+    ui.painter()
+        .galley(pos2(rect.center().x, top), galley, theme::MUTED);
+}
+
 fn search_field(app: &mut App, ui: &mut Ui, chat_id: &str) {
     let width = (ui.available_width() - 8.0).clamp(120.0, 300.0);
     let mut enter = false;
@@ -277,7 +294,7 @@ fn search_field(app: &mut App, ui: &mut Ui, chat_id: &str) {
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut app.expressions.search)
                         .id(egui::Id::unique("emoji-search"))
-                        .hint_text("Search emoji")
+                        .hint_text(t!("Search emoji"))
                         .frame(Frame::NONE)
                         .desired_width(ui.available_width()),
                 );
@@ -312,7 +329,7 @@ fn tone_button(app: &mut App, ui: &mut Ui) {
         theme::emoji(18.0),
         Color32::WHITE,
     );
-    if response.on_hover_text("Skin tone").clicked() {
+    if response.on_hover_text(t!("Skin tone")).clicked() {
         app.expressions.choosing_tone = !app.expressions.choosing_tone;
     }
 }
@@ -435,7 +452,7 @@ fn emoji_tab(app: &mut App, ui: &mut Ui, chat_id: &str) {
         if !recent.is_empty() {
             sections.push(Section {
                 group: Some(Group::Recent),
-                title: Some("Recent"),
+                title: Some(t!("Recent")),
                 items: recent
                     .into_iter()
                     .map(|text| {
@@ -479,14 +496,7 @@ fn emoji_tab(app: &mut App, ui: &mut Ui, chat_id: &str) {
     ui.add_space(4.0);
 
     if !query.is_empty() && sections[0].items.is_empty() {
-        let rect = ui.available_rect_before_wrap();
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "No emoji found",
-            egui::FontId::proportional(14.0),
-            theme::MUTED,
-        );
+        empty_note(ui, t!("No emoji found"));
         return;
     }
 
@@ -599,7 +609,7 @@ fn emoji_tab(app: &mut App, ui: &mut Ui, chat_id: &str) {
 /// The row of group icons; the group in view is lit, a click scrolls to one.
 fn group_bar(app: &mut App, ui: &mut Ui, sections: &[Section]) {
     let groups = [
-        (Group::Recent, glyph::CLOCK, "Recent"),
+        (Group::Recent, glyph::CLOCK, t!("Recent")),
         (
             Group::Category(Category::Smileys),
             glyph::SMILE,
@@ -700,7 +710,11 @@ fn tone_row(app: &mut App, ui: &mut Ui) {
     let current = app.expressions.saved(app.demo).tone;
     ui.horizontal(|ui| {
         ui.set_height(32.0);
-        ui.label(RichText::new("Skin tone").size(13.0).color(theme::MUTED));
+        ui.label(
+            RichText::new(t!("Skin tone"))
+                .size(13.0)
+                .color(theme::MUTED),
+        );
         ui.add_space(6.0);
         for tone in 0..TONES.len() {
             let (rect, response) = ui.allocate_exact_size(vec2(36.0, 32.0), Sense::click());
@@ -742,22 +756,26 @@ fn from_file(app: &mut App, ui: &mut Ui, chat_id: &str) {
         .sending
         .values()
         .any(|s| *s == Sending::File);
-    let button = egui::Button::new(RichText::new("From file…").size(13.0).color(theme::TEXT))
-        .fill(theme::BAR)
-        .stroke(Stroke::new(1.0, theme::LINE))
-        .corner_radius(16.0)
-        .min_size(vec2(0.0, 32.0));
+    let button = egui::Button::new(
+        RichText::new(t!("From file…"))
+            .size(13.0)
+            .color(theme::TEXT),
+    )
+    .fill(theme::BAR)
+    .stroke(Stroke::new(1.0, theme::LINE))
+    .corner_radius(16.0)
+    .min_size(vec2(0.0, 32.0));
     let clicked = ui
         .add(button)
-        .on_hover_text("Send a .gif or .mp4 file as a GIF")
+        .on_hover_text(t!("Send a .gif or .mp4 file as a GIF"))
         .clicked();
     if busy {
         ui.add(egui::Spinner::new().size(16.0).color(theme::MUTED));
     }
     if clicked
         && let Some(path) = rfd::FileDialog::new()
-            .set_title("Send a GIF")
-            .add_filter("GIFs", &["gif", "mp4"])
+            .set_title(t!("Send a GIF"))
+            .add_filter(t!("GIFs"), &["gif", "mp4"])
             .pick_file()
     {
         send_gif(app, chat_id, GifSource::File(path), Sending::File);
@@ -792,14 +810,7 @@ fn gif_tab(app: &mut App, ui: &mut Ui, chat_id: &str) {
     }
     let gifs = app.expressions.gifs.clone().unwrap_or_default();
     if gifs.is_empty() {
-        let rect = ui.available_rect_before_wrap();
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "GIFs sent and received in your chats show up here",
-            egui::FontId::proportional(14.0),
-            theme::MUTED,
-        );
+        empty_note(ui, t!("GIFs sent and received in your chats show up here"));
         return;
     }
     let width = ui.available_width();

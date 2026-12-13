@@ -172,7 +172,8 @@ impl H264Encoder {
         let software = enumerate(api, false)
             .into_iter()
             .next()
-            .ok_or_else(|| anyhow!("no H.264 encoder on this computer"))?;
+            // Shown in the window (no camera or screen can go out without one).
+            .ok_or_else(|| anyhow!(said!("no H.264 encoder on this computer")))?;
         Self::open(
             api,
             &software,

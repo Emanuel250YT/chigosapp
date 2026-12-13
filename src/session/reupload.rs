@@ -16,14 +16,16 @@ use whatsapp_rust::prelude::*;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{ErrorChainExt, MediaRetryResult, MediaReuploadError, MediaReuploadRequest};
 
+use crate::i18n::said;
 use crate::paths;
-use crate::session::Ingest;
+use crate::session::{Ingest, said_not_stored, said_nothing_to_download};
 
 /// Requests to the phone running at once, whatever asked for them (chats, the info panel's media
 /// grid, the stickers tab). The library would run up to 32.
 pub(super) const AT_ONCE: usize = 3;
 
-/// Why expired media could not be had again. Its text is shown on screen as it is.
+/// Why expired media could not be had again. Its text is shown on screen (in the interface's
+/// language there, see [`said`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unavailable {
     /// The phone answered that it no longer has the file.
@@ -69,17 +71,33 @@ impl Unavailable {
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::NotOnPhone => {
-                "this media is no longer on your phone; ask the sender to send it again"
-            }
-            Self::PhoneFailed => "your phone could not upload this media again",
-            Self::NoAnswer => {
-                "your phone did not answer the request for this media; try again with it online"
-            }
-            Self::Refused => "WhatsApp turned down the request for this media",
-            Self::NotConnected => "not connected",
-            Self::CannotAsk => "this media expired and cannot be asked for again",
-            Self::NoMessage => "this media expired and no stored message carries it",
+            Self::NotOnPhone => said(
+                "this media is no longer on your phone; ask the sender to send it again",
+                t!("this media is no longer on your phone; ask the sender to send it again"),
+            ),
+            Self::PhoneFailed => said(
+                "your phone could not upload this media again",
+                t!("your phone could not upload this media again"),
+            ),
+            Self::NoAnswer => said(
+                "your phone did not answer the request for this media; try again with it online",
+                t!(
+                    "your phone did not answer the request for this media; try again with it online"
+                ),
+            ),
+            Self::Refused => said(
+                "WhatsApp turned down the request for this media",
+                t!("WhatsApp turned down the request for this media"),
+            ),
+            Self::NotConnected => said("not connected", t!("not connected")),
+            Self::CannotAsk => said(
+                "this media expired and cannot be asked for again",
+                t!("this media expired and cannot be asked for again"),
+            ),
+            Self::NoMessage => said(
+                "this media expired and no stored message carries it",
+                t!("this media expired and no stored message carries it"),
+            ),
         })
     }
 }
@@ -109,7 +127,10 @@ pub struct Expired;
 
 impl std::fmt::Display for Expired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("this media expired on WhatsApp's servers")
+        f.write_str(said(
+            "this media expired on WhatsApp's servers",
+            t!("this media expired on WhatsApp's servers"),
+        ))
     }
 }
 
@@ -365,7 +386,7 @@ impl Ingest {
         raw: &wa::Message,
         recovery: Recovery,
     ) -> Result<Vec<u8>> {
-        let (media, kind) = media_of(raw).context("nothing to download")?;
+        let (media, kind) = media_of(raw).context(said_nothing_to_download())?;
         match fetch(client, media).await {
             Ok(bytes) => return Ok(bytes),
             Err(error) if expired(&error) => {}
@@ -398,11 +419,11 @@ impl Ingest {
     /// message and downloads it once more. Errors are [`Unavailable`] when the phone could not
     /// help.
     pub(super) async fn renew(&self, client: &Client, chat: &str, id: &str) -> Result<Vec<u8>> {
-        let (sender, from_me) = self.db.envelope(chat, id)?.context("message not stored")?;
+        let (sender, from_me) = self.db.envelope(chat, id)?.context(said_not_stored())?;
         let target = target_of(chat, id, &sender, from_me)?;
-        let mut raw = self.db.raw(chat, id)?.context("message not stored")?;
+        let mut raw = self.db.raw(chat, id)?.context(said_not_stored())?;
         let key = media_of(&raw)
-            .context("nothing to download")?
+            .context(said_nothing_to_download())?
             .0
             .media_key()
             .ok_or(Unavailable::CannotAsk)?
@@ -411,9 +432,9 @@ impl Ingest {
             let _turn = self.reuploads.acquire().await?;
             ask_phone(client, &target, &key).await?
         };
-        anyhow::ensure!(with_new_path(&mut raw, &path), "nothing to download");
+        anyhow::ensure!(with_new_path(&mut raw, &path), said_nothing_to_download());
         self.db.write(|b| b.set_raw(chat, id, &raw))?;
-        let (media, _) = media_of(&raw).context("nothing to download")?;
+        let (media, _) = media_of(&raw).context(said_nothing_to_download())?;
         match fetch(client, media).await {
             Ok(bytes) => Ok(bytes),
             // The phone's new copy is refused too: asking again would not help.

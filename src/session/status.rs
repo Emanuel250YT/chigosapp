@@ -16,11 +16,17 @@ use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::convert::{self, Parsed};
 use crate::db::{Batch, Db, NewStatus};
+use crate::i18n::{Said, on_screen};
 use crate::model::bare_jid;
 use crate::paths;
 use crate::session::reupload::{self, Unavailable};
-use crate::session::{Event, Ingest, Out, mark_from_internet, me};
+use crate::session::{Event, Ingest, Out, mark_from_internet, me, said_nothing_to_download};
 use crate::status::{self as story, Kind};
+
+/// A status asked about that the store no longer has (it expired meanwhile).
+fn said_status_not_stored() -> Said {
+    said!("status not stored")
+}
 
 /// What the window asks about statuses.
 #[derive(Debug)]
@@ -335,13 +341,10 @@ impl Ingest {
     ) -> Result<()> {
         match command {
             StatusCommand::Download(id) => {
-                let result = self
-                    .download_status(client, &id)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
-                if result.is_err() {
+                let result = self.download_status(client, &id).await.map_err(|error| {
                     paths::debug_log("status: download failed");
-                }
+                    on_screen(&error)
+                });
                 self.out
                     .send(Event::Status(StatusEvent::Media { id, result }));
                 Ok(())
@@ -415,14 +418,14 @@ impl Ingest {
     /// A status's photo or video, downloaded to the status folder (once). When its reference
     /// expired, the phone is asked to upload it again, once.
     async fn download_status(&self, client: &Client, id: &str) -> Result<PathBuf> {
-        let raw = self.db.status_raw(id)?.context("status not stored")?;
+        let raw = self.db.status_raw(id)?.context(said_status_not_stored())?;
         let kind = story::content_of(&raw).map(|c| c.kind).unwrap_or_default();
         let dir = story::media_dir();
-        let path = story::file_in(&dir, id, kind).context("nothing to download")?;
+        let path = story::file_in(&dir, id, kind).context(said_nothing_to_download())?;
         if path.exists() {
             return Ok(path);
         }
-        let (media, label) = reupload::media_of(&raw).context("nothing to download")?;
+        let (media, label) = reupload::media_of(&raw).context(said_nothing_to_download())?;
         let bytes = match reupload::fetch(client, media).await {
             Ok(bytes) => bytes,
             Err(error) if reupload::expired(&error) => {
@@ -455,11 +458,14 @@ impl Ingest {
     /// Asks the phone to upload a status's media again, keeps the new path with the status and
     /// downloads it once more.
     async fn renew_status(&self, client: &Client, id: &str) -> Result<Vec<u8>> {
-        let (participant, from_me) = self.db.status_envelope(id)?.context("status not stored")?;
+        let (participant, from_me) = self
+            .db
+            .status_envelope(id)?
+            .context(said_status_not_stored())?;
         let target = reupload::target_of(story::CHAT, id, &participant, from_me)?;
-        let mut raw = self.db.status_raw(id)?.context("status not stored")?;
+        let mut raw = self.db.status_raw(id)?.context(said_status_not_stored())?;
         let key = reupload::media_of(&raw)
-            .context("nothing to download")?
+            .context(said_nothing_to_download())?
             .0
             .media_key()
             .ok_or(Unavailable::CannotAsk)?
@@ -470,10 +476,10 @@ impl Ingest {
         };
         anyhow::ensure!(
             reupload::with_new_path(&mut raw, &path),
-            "nothing to download"
+            said_nothing_to_download()
         );
         self.db.write(|b| b.set_status_raw(id, &raw))?;
-        let (media, _) = reupload::media_of(&raw).context("nothing to download")?;
+        let (media, _) = reupload::media_of(&raw).context(said_nothing_to_download())?;
         match reupload::fetch(client, media).await {
             Ok(bytes) => Ok(bytes),
             Err(error) if reupload::expired(&error) => Err(Unavailable::PhoneFailed.into()),

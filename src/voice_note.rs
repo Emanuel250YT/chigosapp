@@ -41,6 +41,7 @@ pub enum Transcription {
     /// With the speech recognizer (running or next in line).
     Queued,
     Done(Transcript),
+    /// Why, as the window says it (in the interface's language when it failed).
     Failed(String),
 }
 
@@ -278,14 +279,14 @@ impl VoiceNotes {
                     } else {
                         self.transcripts.insert(
                             key,
-                            Transcription::Failed("Transcription could not start.".into()),
+                            Transcription::Failed(t!("Transcription could not start.").into()),
                         );
                     }
                 }
                 Some(Media::Failed(_)) => {
                     self.transcripts.insert(
                         key,
-                        Transcription::Failed("The audio could not be downloaded.".into()),
+                        Transcription::Failed(t!("The audio could not be downloaded.").into()),
                     );
                 }
                 _ => still.push(key),

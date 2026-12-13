@@ -43,9 +43,9 @@ impl Ingest {
         pin: Option<PinFor>,
     ) -> Result<()> {
         let what = if pin.is_some() {
-            "Could not pin the message"
+            said!("Could not pin the message")
         } else {
-            "Could not unpin the message"
+            said!("Could not unpin the message")
         };
         self.run_pin(client, chat, target, pin).await.context(what)
     }
@@ -60,7 +60,7 @@ impl Ingest {
         let stored = self
             .db
             .message(chat, target)?
-            .context("the message is not here")?;
+            .context(said!("the message is not here"))?;
         let jid: Jid = chat.parse().context("chat id")?;
         let sender: Option<Jid> = if stored.from_me || ChatKind::of(chat) != ChatKind::Group {
             None

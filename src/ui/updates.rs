@@ -30,36 +30,45 @@ pub fn section(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new("Chigosapp").size(13.5).color(theme::ACCENT));
             ui.add_space(6.0);
             ui.label(
-                RichText::new(format!("Version {}", crate::update::current()))
+                RichText::new(t!("Version {version}", version = crate::update::current()))
                     .size(15.5)
                     .color(theme::BRIGHT),
             );
             ui.add_space(4.0);
             let line = match &state {
-                None if app.demo => "Updates are off in the demo.".to_owned(),
-                None => "This copy was built from source and does not update itself.".to_owned(),
-                Some(State::Idle) => "Checks for updates every few hours.".to_owned(),
-                Some(State::Checking) => "Checking for updates…".to_owned(),
-                Some(State::UpToDate) => "Up to date.".to_owned(),
+                None if app.demo => t!("Updates are off in the demo.").to_owned(),
+                None => {
+                    t!("This copy was built from source and does not update itself.").to_owned()
+                }
+                Some(State::Idle) => t!("Checks for updates every few hours.").to_owned(),
+                Some(State::Checking) => t!("Checking for updates…").to_owned(),
+                Some(State::UpToDate) => t!("Up to date.").to_owned(),
                 Some(State::Downloading {
                     version,
                     done,
                     total,
                 }) => match total {
-                    Some(total) => format!(
-                        "Downloading {version}… {}%",
-                        (*done * 100 / (*total).max(1)).min(100)
+                    Some(total) => t!(
+                        "Downloading {version}… {percent}%",
+                        version = version,
+                        percent = (*done * 100 / (*total).max(1)).min(100)
                     ),
-                    None => format!(
-                        "Downloading {version}… {:.1} MB",
-                        *done as f32 / 1_048_576.0
+                    None => t!(
+                        "Downloading {version}… {size}",
+                        version = version,
+                        size = format!("{:.1} MB", *done as f32 / 1_048_576.0)
                     ),
                 },
-                Some(State::Verifying(version)) => format!("Checking {version}'s signature…"),
-                Some(State::Ready(version)) => {
-                    format!("Version {version} is ready. It is installed when Chigosapp restarts.")
+                Some(State::Verifying(version)) => {
+                    t!("Checking {version}'s signature…", version = version)
                 }
-                Some(State::Failed) => "Could not check for updates.".to_owned(),
+                Some(State::Ready(version)) => {
+                    t!(
+                        "Version {version} is ready. It is installed when Chigosapp restarts.",
+                        version = version
+                    )
+                }
+                Some(State::Failed) => t!("Could not check for updates.").to_owned(),
             };
             ui.add(egui::Label::new(RichText::new(line).size(13.0).color(theme::MUTED)).wrap());
             if let Some(State::Downloading {
@@ -79,7 +88,7 @@ pub fn section(app: &mut App, ui: &mut Ui) {
                 }
                 Some(State::Idle | State::UpToDate | State::Failed) => {
                     ui.add_space(12.0);
-                    let button = egui::Button::new("Check for updates")
+                    let button = egui::Button::new(t!("Check for updates"))
                         .corner_radius(16.0)
                         .min_size(vec2(0.0, 32.0));
                     check = ui.add(button).clicked();
@@ -145,14 +154,15 @@ pub fn toast(app: &mut App, ctx: &egui::Context) {
                         ui.vertical(|ui| {
                             ui.set_width(width - 32.0 - 36.0 - 12.0 - 24.0 - 12.0);
                             ui.label(
-                                RichText::new("Update ready")
+                                RichText::new(t!("Update ready"))
                                     .font(theme::bold(15.0))
                                     .color(theme::BRIGHT),
                             );
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!(
-                                        "Chigosapp {version} is downloaded and checked."
+                                    RichText::new(t!(
+                                        "Chigosapp {version} is downloaded and checked.",
+                                        version = version
                                     ))
                                     .size(13.0)
                                     .color(theme::MUTED),
@@ -162,7 +172,7 @@ pub fn toast(app: &mut App, ctx: &egui::Context) {
                         });
                         let (x, response) =
                             ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
-                        let response = response.on_hover_text("Hide");
+                        let response = response.on_hover_text(t!("Hide"));
                         let tint = if response.hovered() {
                             theme::BRIGHT
                         } else {
@@ -194,13 +204,15 @@ pub fn toast(app: &mut App, ctx: &egui::Context) {
 
 fn restart_button() -> egui::Button<'static> {
     egui::Button::new(
-        RichText::new("Restart to update")
+        RichText::new(t!("Restart to update"))
             .font(theme::bold(14.5))
             .color(theme::CHAT),
     )
     .fill(theme::ACCENT)
     .corner_radius(16.0)
     .min_size(vec2(0.0, 32.0))
+    // A longer language wraps inside the card instead of running out of it.
+    .wrap()
 }
 
 fn progress_bar(ui: &mut Ui, fraction: f32) {
@@ -216,7 +228,7 @@ fn progress_bar(ui: &mut Ui, fraction: f32) {
 fn restart_now(app: &mut App, ctx: &egui::Context) {
     if app.demo {
         app.notice = Some((
-            "The demo does not restart.".to_owned(),
+            t!("The demo does not restart.").to_owned(),
             std::time::Instant::now(),
         ));
         return;

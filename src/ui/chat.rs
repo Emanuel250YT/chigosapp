@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::app::{App, Media, open_file};
 use crate::markup;
-use crate::model::{Body, Chat, ChatKind, Message, Status, ViewOnceKind, clock, resolve_people};
+use crate::model::{Body, Chat, ChatKind, Message, Status, ViewOnceKind, clock};
 use crate::playback::picture;
 use crate::session::Activity;
 use crate::theme::{self, glyph};
@@ -98,13 +98,16 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             egui::Id::unique("drop-overlay"),
         ));
         painter.rect_filled(area, 0.0, Color32::from_black_alpha(170));
-        painter.text(
-            area.center(),
-            Align2::CENTER_CENTER,
-            format!("Drop to attach to {title}"),
+        let mut job = LayoutJob::simple(
+            t!("Drop to attach to {title}", title = title),
             theme::bold(20.0),
             theme::BRIGHT,
+            (area.width() - 40.0).max(120.0),
         );
+        job.halign = Align::Center;
+        let galley = painter.layout_job(job);
+        let top = area.center().y - galley.size().y / 2.0;
+        painter.galley(pos2(area.center().x, top), galley, theme::BRIGHT);
     }
     viewer(app, &ui.ctx().clone());
 }
@@ -120,20 +123,33 @@ fn empty_state(ui: &mut Ui) {
         theme::bold(30.0),
         theme::ACCENT,
     );
-    ui.painter().text(
+    // Wrapped when the window is too narrow for a line (other languages run longer).
+    let wrap = (rect.width() - 40.0).max(120.0);
+    centered_text(
+        ui,
         c,
-        Align2::CENTER_CENTER,
-        "Your WhatsApp, native on Windows. Pick a chat to start.",
+        t!("Your WhatsApp, native on Windows. Pick a chat to start."),
         FontId::proportional(15.0),
         theme::MUTED,
+        wrap,
     );
-    ui.painter().text(
+    centered_text(
+        ui,
         pos2(c.x, rect.bottom() - 36.0),
-        Align2::CENTER_CENTER,
-        "🔒 Your personal messages are end-to-end encrypted",
+        t!("🔒 Your personal messages are end-to-end encrypted"),
         FontId::proportional(12.5),
         theme::FAINT,
+        wrap,
     );
+}
+
+/// Text centered on `center`, wrapped (each line centered) at `wrap`.
+fn centered_text(ui: &Ui, center: egui::Pos2, text: &str, font: FontId, color: Color32, wrap: f32) {
+    let mut job = LayoutJob::simple(text.to_owned(), font, color, wrap);
+    job.halign = Align::Center;
+    let galley = ui.painter().layout_job(job);
+    let top = center.y - galley.size().y / 2.0;
+    ui.painter().galley(pos2(center.x, top), galley, color);
 }
 
 fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
@@ -191,7 +207,7 @@ fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
     let info = Rect::from_min_max(rect.min, pos2(buttons_left - 4.0, rect.max.y));
     let response = ui
         .interact(info, egui::Id::unique("chat-info"), Sense::click())
-        .on_hover_text("Contact info");
+        .on_hover_text(t!("Contact info"));
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -212,7 +228,7 @@ fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
             egui::Id::unique("chat-search-button"),
             Sense::click(),
         )
-        .on_hover_text("Search messages (Ctrl+F)");
+        .on_hover_text(t!("Search messages (Ctrl+F)"));
     let color = if searching {
         theme::ACCENT
     } else if response.hovered() {
@@ -239,43 +255,45 @@ fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
 
 fn subtitle(app: &App, chat: &Chat) -> Option<(String, Color32)> {
     if let Some((who, activity, _)) = app.typing.get(&chat.id) {
-        let doing = if *activity == Activity::Recording {
-            "recording audio…"
-        } else {
-            "typing…"
-        };
-        let text = if chat.kind == ChatKind::Group {
-            format!("{} is {doing}", app.person_name(who))
-        } else {
-            doing.to_owned()
+        let recording = *activity == Activity::Recording;
+        let text = match (chat.kind == ChatKind::Group, recording) {
+            (true, true) => t!("{name} is recording audio…", name = app.person_name(who)),
+            (true, false) => t!("{name} is typing…", name = app.person_name(who)),
+            (false, true) => t!("recording audio…").to_owned(),
+            (false, false) => t!("typing…").to_owned(),
         };
         return Some((text, theme::ACCENT));
     }
     match chat.kind {
-        ChatKind::Group => Some(("Group".to_owned(), theme::MUTED)),
-        ChatKind::Channel => Some(("Channel".to_owned(), theme::MUTED)),
+        ChatKind::Group => Some((t!("Group").to_owned(), theme::MUTED)),
+        ChatKind::Channel => Some((t!("Channel").to_owned(), theme::MUTED)),
         ChatKind::Broadcast => None,
         ChatKind::Direct => match app.presence.get(&chat.id) {
-            Some((true, _)) => Some(("online".to_owned(), theme::ACCENT)),
-            Some((false, Some(seen))) if *seen > 0 => {
-                Some((format!("last seen {}", last_seen(*seen)), theme::MUTED))
-            }
+            Some((true, _)) => Some((t!("online").to_owned(), theme::ACCENT)),
+            Some((false, Some(seen))) if *seen > 0 => Some((last_seen_line(*seen), theme::MUTED)),
             // Like WhatsApp: until (or unless) they share it, point at the info panel, which
             // has the number.
-            _ => Some(("click here for contact info".to_owned(), theme::MUTED)),
+            _ => Some((t!("click here for contact info").to_owned(), theme::MUTED)),
         },
     }
 }
 
-pub(super) fn last_seen(ts: i64) -> String {
+/// The whole "last seen …" line of a contact: one sentence per case, since languages put the
+/// words in other orders.
+fn last_seen_line(ts: i64) -> String {
     let Some(time) = Local.timestamp_opt(ts, 0).single() else {
         return String::new();
     };
     let days = (Local::now().date_naive() - time.date_naive()).num_days();
+    let clock = time.format("%H:%M");
     match days {
-        0 => format!("today at {}", time.format("%H:%M")),
-        1 => format!("yesterday at {}", time.format("%H:%M")),
-        _ => time.format("%d/%m/%Y at %H:%M").to_string(),
+        0 => t!("last seen today at {time}", time = clock),
+        1 => t!("last seen yesterday at {time}", time = clock),
+        _ => t!(
+            "last seen {date} at {time}",
+            date = time.format("%d/%m/%Y"),
+            time = clock
+        ),
     }
 }
 
@@ -286,11 +304,11 @@ fn day_label(ts: i64) -> String {
     let today = Local::now().date_naive();
     let days = (today - time.date_naive()).num_days();
     match days {
-        0 => "Today".to_owned(),
-        1 => "Yesterday".to_owned(),
-        2..=6 => time.format("%A").to_string(),
-        _ if time.year() == today.year() => time.format("%B %-d").to_string(),
-        _ => time.format("%B %-d, %Y").to_string(),
+        0 => t!("Today").to_owned(),
+        1 => t!("Yesterday").to_owned(),
+        2..=6 => crate::i18n::weekday(&time).to_owned(),
+        _ if time.year() == today.year() => crate::i18n::day_of_month(&time),
+        _ => crate::i18n::date(&time),
     }
 }
 
@@ -316,7 +334,7 @@ fn messages(app: &mut App, ui: &mut Ui, chat: &Chat) {
         if app.has_older {
             ui.vertical_centered(|ui| {
                 let button = egui::Button::new(
-                    RichText::new("Load older messages")
+                    RichText::new(t!("Load older messages"))
                         .color(theme::MUTED)
                         .size(13.0),
                 )
@@ -331,7 +349,7 @@ fn messages(app: &mut App, ui: &mut Ui, chat: &Chat) {
         if app.messages.is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No messages here yet").color(theme::MUTED));
+                ui.label(RichText::new(t!("No messages here yet")).color(theme::MUTED));
             });
         }
         let mut previous: Option<(String, i64, bool)> = None;
@@ -343,7 +361,7 @@ fn messages(app: &mut App, ui: &mut Ui, chat: &Chat) {
                 previous = None;
             }
             if let Body::Notice(text) = &message.body {
-                let text = resolve_people(text, |jid| app.person_name(jid));
+                let text = app.kept_text(text);
                 notice_pill(ui, &text);
                 previous = None;
                 continue;
@@ -516,7 +534,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             .sender
             .as_deref()
             .map(|s| app.person_name(s))
-            .unwrap_or_else(|| "Message".to_owned());
+            .unwrap_or_else(|| t!("Message").to_owned());
         let color = q
             .sender
             .as_deref()
@@ -526,7 +544,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             single_line(ui, &who, theme::bold(12.5), color, inner_max - 20.0),
             single_line(
                 ui,
-                &app.with_mentions(&q.summary, &[]),
+                &app.with_mentions(&crate::i18n::shown(&q.summary), &[]),
                 FontId::proportional(13.0),
                 theme::MUTED,
                 inner_max - 20.0,
@@ -547,7 +565,8 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
     };
     let row = match &m.body {
         Body::Document { name, size, .. } => {
-            let kind = std::path::Path::new(name)
+            let name = crate::i18n::shown(name).into_owned();
+            let kind = std::path::Path::new(&name)
                 .extension()
                 .map(|e| e.to_string_lossy().to_uppercase())
                 .unwrap_or_default();
@@ -558,7 +577,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
                 .join(" · ");
             Some(Row {
                 glyph: glyph::DOCUMENT,
-                title: name.clone(),
+                title: name,
                 detail,
             })
         }
@@ -568,18 +587,25 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             longitude,
         } => Some(Row {
             glyph: glyph::LOCATION,
-            title: name.clone().unwrap_or_else(|| "Location".to_owned()),
+            title: name
+                .as_deref()
+                .map(|name| crate::i18n::shown(name).into_owned())
+                .unwrap_or_else(|| t!("Location").to_owned()),
             detail: format!("{latitude:.5}, {longitude:.5}"),
         }),
         Body::Contact { name } => Some(Row {
             glyph: glyph::PERSON,
-            title: name.clone(),
-            detail: "Contact card".to_owned(),
+            title: crate::i18n::shown(name).into_owned(),
+            detail: t!("Contact card").to_owned(),
         }),
         _ => None,
     };
     let (text, text_color, italic) = match &m.body {
-        Body::Text(text) => (Some(text.clone()), theme::TEXT, false),
+        Body::Text(text) => (
+            Some(crate::i18n::shown(text).into_owned()),
+            theme::TEXT,
+            false,
+        ),
         Body::Image { caption, .. }
         | Body::Video { caption, .. }
         | Body::Document { caption, .. } => (
@@ -588,11 +614,15 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             false,
         ),
         Body::Deleted => (
-            Some("🚫 This message was deleted".to_owned()),
+            Some(format!("🚫 {}", t!("This message was deleted"))),
             theme::MUTED,
             true,
         ),
-        Body::Unsupported(what) => (Some(what.clone()), theme::MUTED, true),
+        Body::Unsupported(what) => (
+            Some(crate::i18n::shown(what).into_owned()),
+            theme::MUTED,
+            true,
+        ),
         // An audio message's transcript, or how making it goes.
         Body::Audio { .. } => match crate::ui::voice::transcript_text(app, m) {
             Some((text, color, italic)) => (Some(text), color, italic),
@@ -685,7 +715,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         .map(|t| t.format("%H:%M").to_string())
         .unwrap_or_default();
     let footer_text = if m.edited {
-        format!("edited  {time}")
+        t!("edited  {time}", time = time)
     } else {
         time
     };
@@ -1061,10 +1091,10 @@ fn view_once_lines(
     status: Status,
 ) -> (&'static str, Option<&'static str>) {
     if !outgoing {
-        return (kind.label(), Some("Open it on your phone"));
+        return (kind.label(), Some(t!("Open it on your phone")));
     }
     let opened = status == Status::Played;
-    (kind.label(), opened.then_some("Opened"))
+    (kind.label(), opened.then(|| t!("Opened")))
 }
 
 /// A view-once message's row: its sign, then what it is and the muted line under it.
@@ -1380,8 +1410,8 @@ fn paint_row(app: &App, ui: &Ui, m: &Message, row: &Row, rect: Rect, outgoing: b
         width,
     );
     let detail = match state {
-        Some(Media::Downloading) => "Downloading…".to_owned(),
-        Some(Media::Failed(_)) => "Download failed, click to retry".to_owned(),
+        Some(Media::Downloading) => t!("Downloading…").to_owned(),
+        Some(Media::Failed(_)) => t!("Download failed, click to retry").to_owned(),
         _ => row.detail.clone(),
     };
     paint_text(
@@ -1468,21 +1498,24 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
             }
         });
         ui.separator();
-        if ui.button(format!("{}  Reply", glyph::REPLY)).clicked() {
+        if ui
+            .button(format!("{}  {}", glyph::REPLY, t!("Reply")))
+            .clicked()
+        {
             app.reply_to = Some(m.clone());
             app.focus_composer = true;
             ui.close();
         }
     }
     let text = match &m.body {
-        Body::Text(text) => Some(text.clone()),
+        Body::Text(text) => Some(crate::i18n::shown(text).into_owned()),
         Body::Image { caption, .. }
         | Body::Video { caption, .. }
         | Body::Document { caption, .. } => caption.clone(),
         _ => None,
     };
     if let Some(text) = text.filter(|t| !t.is_empty())
-        && ui.button("Copy text").clicked()
+        && ui.button(t!("Copy text")).clicked()
     {
         ui.ctx().copy_text(text);
         ui.close();
@@ -1491,25 +1524,25 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
         let key = (m.chat.clone(), m.id.clone());
         if let Some(Media::Ready(path)) = app.media.get(&key).cloned() {
             let open = if crate::app::plays_inside(&m.body) {
-                "Open in another app"
+                t!("Open in another app")
             } else {
-                "Open"
+                t!("Open")
             };
             if ui.button(open).clicked() {
                 open_file(&path);
                 ui.close();
             }
             if matches!(m.body, Body::Image { .. } | Body::Sticker { .. })
-                && ui.button("Copy image").clicked()
+                && ui.button(t!("Copy image")).clicked()
             {
                 copy_image(ui.ctx(), &path);
                 ui.close();
             }
-            if ui.button("Save as…").clicked() {
+            if ui.button(t!("Save as…")).clicked() {
                 save_as(&path);
                 ui.close();
             }
-        } else if ui.button("Download").clicked() {
+        } else if ui.button(t!("Download")).clicked() {
             app.download(m);
             ui.close();
         }
@@ -1587,10 +1620,13 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         let who = app.person_name(&reply.sender);
-                        ui.label(
-                            RichText::new(format!("Replying to {who}"))
-                                .font(theme::bold(12.5))
-                                .color(theme::name_color(&reply.sender)),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(t!("Replying to {who}", who = who))
+                                    .font(theme::bold(12.5))
+                                    .color(theme::name_color(&reply.sender)),
+                            )
+                            .truncate(),
                         );
                         ui.add(
                             egui::Label::new(
@@ -1602,7 +1638,7 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, glyph::CLOSE, "Cancel reply", 28.0).clicked() {
+                        if icon_button(ui, glyph::CLOSE, t!("Cancel reply"), 28.0).clicked() {
                             close = true;
                         }
                     });
@@ -1648,9 +1684,9 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
                                 .id(id)
                                 .layouter(&mut layouter)
                                 .hint_text(if has_files {
-                                    "Add a caption"
+                                    t!("Add a caption")
                                 } else {
-                                    "Type a message"
+                                    t!("Type a message")
                                 })
                                 .desired_rows(1)
                                 .desired_width(width)
@@ -1716,16 +1752,12 @@ fn attachments(app: &mut App, ui: &mut Ui, chat_id: &str, replying: bool) {
     ui.horizontal(|ui| {
         let count = files.len();
         ui.label(
-            RichText::new(if count == 1 {
-                "1 file to send".to_owned()
-            } else {
-                format!("{count} files to send")
-            })
-            .size(13.0)
-            .color(theme::MUTED),
+            RichText::new(tn!("{n} file to send|{n} files to send", n = count))
+                .size(13.0)
+                .color(theme::MUTED),
         );
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            if icon_button(ui, glyph::CLOSE, "Remove all", 24.0).clicked() {
+            if icon_button(ui, glyph::CLOSE, t!("Remove all"), 24.0).clicked() {
                 clear = true;
             }
         });
@@ -1816,7 +1848,7 @@ fn attachment_tile(app: &mut App, ui: &mut Ui, path: &std::path::Path) -> egui::
     let x = Rect::from_center_size(rect.right_top() + vec2(-13.0, 13.0), vec2(22.0, 22.0));
     let response = ui
         .interact(x, ui.scope_id().with(("unattach", path)), Sense::click())
-        .on_hover_text("Remove");
+        .on_hover_text(t!("Remove"));
     let color = if response.hovered() {
         theme::BRIGHT
     } else {
@@ -1851,9 +1883,9 @@ fn view_once_toggle(app: &mut App, ui: &mut Ui, path: &std::path::Path, tile: Re
             Sense::click(),
         )
         .on_hover_text(if on {
-            "View once: they can open it one time"
+            t!("View once: they can open it one time")
         } else {
-            "Send view once"
+            t!("Send view once")
         });
     if response.clicked() {
         if on {
@@ -1942,7 +1974,7 @@ fn viewer(app: &mut App, ctx: &egui::Context) {
             let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(
                 Rect::from_center_size(pos2(x, bar.center().y), vec2(36.0, 36.0)),
             ));
-            if icon_button(&mut buttons, glyph::CLOSE, "Close", 36.0).clicked() {
+            if icon_button(&mut buttons, glyph::CLOSE, t!("Close"), 36.0).clicked() {
                 close = true;
             }
             if let Some(Media::Ready(path)) = &state {
@@ -1950,7 +1982,7 @@ fn viewer(app: &mut App, ctx: &egui::Context) {
                 let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(
                     Rect::from_center_size(pos2(x, bar.center().y), vec2(36.0, 36.0)),
                 ));
-                if icon_button(&mut buttons, glyph::DOWNLOAD, "Save as…", 36.0).clicked() {
+                if icon_button(&mut buttons, glyph::DOWNLOAD, t!("Save as…"), 36.0).clicked() {
                     save_as(path);
                 }
                 x -= 44.0;
@@ -1960,7 +1992,7 @@ fn viewer(app: &mut App, ctx: &egui::Context) {
                 if icon_button(
                     &mut buttons,
                     glyph::OPEN_OUTSIDE,
-                    "Open in another app",
+                    t!("Open in another app"),
                     36.0,
                 )
                 .clicked()
@@ -2034,7 +2066,7 @@ fn show_picture(
         ui.painter().text(
             picture.center(),
             Align2::CENTER_CENTER,
-            "Downloading…",
+            t!("Downloading…"),
             theme::bold(16.0),
             Color32::WHITE,
         );
@@ -2096,23 +2128,32 @@ fn show_video(
         },
     }
     let status = match (state, player.as_ref()) {
-        (Some(Media::Failed(_)), _) => Some("Download failed"),
+        (Some(Media::Failed(_)), _) => Some(t!("Download failed")),
         (Some(Media::Ready(_)), Some(p)) if p.error().is_some() => {
-            Some("This video can't play here. Try “Open in another app”.")
+            Some(t!("This video can't play here. Try “Open in another app”."))
         }
-        (Some(Media::Ready(_)), Some(p)) if p.texture().is_none() => Some("Loading…"),
+        (Some(Media::Ready(_)), Some(p)) if p.texture().is_none() => Some(t!("Loading…")),
         (Some(Media::Ready(_)), _) => None,
-        _ => Some("Downloading…"),
+        _ => Some(t!("Downloading…")),
     };
     if let Some(text) = status {
-        let galley =
-            ui.painter()
-                .layout_no_wrap(text.to_owned(), theme::bold(15.0), Color32::WHITE);
+        // Wraps (lines centered) rather than run off a narrow viewer.
+        let mut job = LayoutJob::simple(
+            text.to_owned(),
+            theme::bold(15.0),
+            Color32::WHITE,
+            (area.width() - 60.0).max(160.0),
+        );
+        job.halign = Align::Center;
+        let galley = ui.painter().layout_job(job);
         let pill = Rect::from_center_size(rect.center(), galley.size() + vec2(28.0, 16.0));
         ui.painter()
             .rect_filled(pill, 10.0, Color32::from_black_alpha(170));
-        ui.painter()
-            .galley(pill.center() - galley.size() / 2.0, galley, Color32::WHITE);
+        ui.painter().galley(
+            pos2(pill.center().x, pill.top() + 8.0),
+            galley,
+            Color32::WHITE,
+        );
     }
     let mut keep = vec![rect];
     let mut volume = None;

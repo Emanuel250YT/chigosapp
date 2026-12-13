@@ -28,7 +28,7 @@ pub fn header_button(app: &mut App, ui: &mut Ui, center: Pos2) {
     let response = ui
         .interact(rect, egui::Id::unique("status-open"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Status");
+        .on_hover_text(t!("Status"));
     if response.hovered() {
         ui.painter().circle_filled(center, 17.0, theme::HOVER);
     }
@@ -106,13 +106,13 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
     ui.painter().rect_filled(bar, 0.0, theme::BAR);
     let button = Rect::from_center_size(pos2(bar.left() + 30.0, bar.center().y), vec2(34.0, 34.0));
     let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(button));
-    if icon_button(&mut button_ui, glyph::BACK, "Back", 34.0).clicked() {
+    if icon_button(&mut button_ui, glyph::BACK, t!("Back"), 34.0).clicked() {
         app.close_status_pane();
     }
     ui.painter().text(
         pos2(bar.left() + 62.0, bar.center().y),
         Align2::LEFT_CENTER,
-        "Status",
+        t!("Status"),
         theme::bold(17.0),
         theme::BRIGHT,
     );
@@ -125,14 +125,14 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if let Some(mine) = &sections.mine {
-                heading(ui, "My status");
-                if row(app, ui, mine, "My status", now) {
+                heading(ui, t!("My status"));
+                if row(app, ui, mine, t!("My status"), now) {
                     open = Some(mine.sender.clone());
                 }
             }
             for (title, groups) in [
-                ("Recent updates", &sections.recent),
-                ("Viewed updates", &sections.viewed),
+                (t!("Recent updates"), &sections.recent),
+                (t!("Viewed updates"), &sections.viewed),
             ] {
                 if groups.is_empty() {
                     continue;
@@ -197,7 +197,11 @@ fn row(app: &mut App, ui: &mut Ui, group: &Group, name: &str, now: i64) -> bool 
     let mut detail = story::ago(group.newest(), now);
     let count = group.updates.len();
     if count > 1 {
-        detail = format!("{detail} · {count} updates");
+        detail = tn!(
+            "{ago} · {n} update|{ago} · {n} updates",
+            n = count,
+            ago = detail
+        );
     }
     paint_text(
         ui,
@@ -228,13 +232,13 @@ fn empty(ui: &mut Ui) {
     ui.add_space(80.0);
     ui.vertical_centered(|ui| {
         ui.label(
-            egui::RichText::new("No status updates")
+            egui::RichText::new(t!("No status updates"))
                 .font(theme::bold(16.0))
                 .color(theme::TEXT),
         );
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new("Updates from your contacts show here for 24 hours.")
+            egui::RichText::new(t!("Updates from your contacts show here for 24 hours."))
                 .size(13.0)
                 .color(theme::MUTED),
         );
@@ -326,7 +330,7 @@ pub fn viewer(app: &mut App, ctx: &egui::Context) {
     }
     let media = app.statuses.media.get(&update.id).cloned();
     let name = if update.from_me {
-        "My status".to_owned()
+        t!("My status").to_owned()
     } else {
         app.person_name(&update.sender)
     };
@@ -406,7 +410,7 @@ pub fn viewer(app: &mut App, ctx: &egui::Context) {
                 .as_deref()
                 .filter(|_| matches!(update.content.kind, Kind::Image | Kind::Video))
             {
-                caption_band(ui, caption, column, screen);
+                caption_band(ui, &crate::i18n::shown(caption), column, screen);
             }
             top(ui, &viewer, &update, &name, progress, column, now, app);
             let close = Rect::from_center_size(
@@ -414,15 +418,15 @@ pub fn viewer(app: &mut App, ctx: &egui::Context) {
                 vec2(40.0, 40.0),
             );
             let mut close_ui = ui.new_child(egui::UiBuilder::new().max_rect(close));
-            if icon_button(&mut close_ui, glyph::CLOSE, "Close", 40.0).clicked() {
+            if icon_button(&mut close_ui, glyph::CLOSE, t!("Close"), 40.0).clicked() {
                 asked.close = true;
             }
             let pause = close.translate(vec2(-46.0, 0.0));
             let mut pause_ui = ui.new_child(egui::UiBuilder::new().max_rect(pause));
             let (icon, tip) = if viewer.paused {
-                (glyph::PLAY, "Play")
+                (glyph::PLAY, t!("Play"))
             } else {
-                (glyph::PAUSE, "Pause")
+                (glyph::PAUSE, t!("Pause"))
             };
             if icon_button(&mut pause_ui, icon, tip, 40.0).clicked() {
                 viewer.paused = !viewer.paused;
@@ -518,7 +522,7 @@ fn top(
     );
     let mut detail = story::ago(update.ts, now);
     if viewer.paused {
-        detail.push_str(" · Paused");
+        detail = t!("{ago} · Paused", ago = detail);
     }
     paint_text(
         ui,
@@ -598,9 +602,9 @@ fn show_image(
     let rect = Rect::from_center_size(stage.center(), picture::contain(size, stage.size(), 2.0));
     thumbnail(ui, update, rect);
     let text = match media {
-        Some(Media::Failed(_)) => "Download failed",
-        Some(Media::Ready(_)) => "Loading…",
-        _ => "Downloading…",
+        Some(Media::Failed(_)) => t!("Download failed"),
+        Some(Media::Ready(_)) => t!("Loading…"),
+        _ => t!("Downloading…"),
     };
     pill(ui, rect.center(), text);
     if matches!(media, Some(Media::Failed(_))) {
@@ -630,9 +634,9 @@ fn show_video(
             ui,
             rect.center(),
             if failed {
-                "Download failed"
+                t!("Download failed")
             } else {
-                "Downloading…"
+                t!("Downloading…")
             },
         );
         if failed {
@@ -663,11 +667,11 @@ fn show_video(
         None => thumbnail(ui, update, rect),
     }
     if player.error().is_some() {
-        pill(ui, rect.center(), "This video can't play here");
+        pill(ui, rect.center(), t!("This video can't play here"));
         return Shown::Failed;
     }
     if player.texture().is_none() {
-        pill(ui, rect.center(), "Loading…");
+        pill(ui, rect.center(), t!("Loading…"));
         return Shown::Waiting;
     }
     let length = player.duration() as f32;
@@ -706,7 +710,8 @@ fn show_text(ui: &Ui, update: &Update, card: Rect) {
     let color = update.content.text_color.map_or(Color32::WHITE, argb);
     let card = card.shrink2(vec2(0.0, 4.0));
     ui.painter().rect_filled(card, 10.0, background);
-    let text = update.content.text.clone().unwrap_or_default();
+    let text = update.content.text.as_deref().unwrap_or_default();
+    let text = crate::i18n::shown(text);
     let chars = text.chars().count();
     let size = match chars {
         0..=40 => 34.0,
@@ -727,14 +732,17 @@ fn show_text(ui: &Ui, update: &Update, card: Rect) {
 fn show_other(ui: &Ui, update: &Update, card: Rect) {
     let card = card.shrink2(vec2(0.0, 4.0));
     ui.painter().rect_filled(card, 10.0, theme::BAR);
-    let what = update
-        .content
-        .text
-        .clone()
-        .unwrap_or_else(|| "Status update".to_owned());
+    let what = match update.content.text.as_deref() {
+        Some(text) => crate::i18n::shown(text),
+        None => std::borrow::Cow::Borrowed(t!("Status update")),
+    };
+    // Two paragraphs: what it is, and where to see it.
     centered(
         ui,
-        &format!("{what}\n\nOpen WhatsApp on your phone to see this update."),
+        &format!(
+            "{what}\n\n{}",
+            t!("Open WhatsApp on your phone to see this update.")
+        ),
         FontId::proportional(18.0),
         theme::TEXT,
         card,

@@ -73,7 +73,7 @@ impl Download {
             });
         if spawned.is_err() {
             *shared.outcome.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some(Err("The download could not start.".to_owned()));
+                Some(Err(t!("The download could not start.").to_owned()));
         }
         Self { shared }
     }
@@ -166,18 +166,19 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// What a failed download says on screen.
+/// What a failed download says on screen (the error itself stays in English, for the log).
 fn reason(error: &anyhow::Error) -> String {
     let text = format!("{error:#}");
-    if text.contains("cancelled") {
-        "The download was cancelled.".to_owned()
+    let shown = if text.contains("cancelled") {
+        t!("The download was cancelled.")
     } else if text.contains("checksum") || text.contains("bytes, not") {
-        "The model that arrived was damaged. Try again.".to_owned()
+        t!("The model that arrived was damaged. Try again.")
     } else if text.contains("write") || text.contains("create") || text.contains("keep") {
-        "The model could not be saved. Is the disk full?".to_owned()
+        t!("The model could not be saved. Is the disk full?")
     } else {
-        "The model could not be downloaded. Check the connection and try again.".to_owned()
-    }
+        t!("The model could not be downloaded. Check the connection and try again.")
+    };
+    shown.to_owned()
 }
 
 #[cfg(test)]

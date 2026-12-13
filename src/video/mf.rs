@@ -42,23 +42,50 @@ pub struct Api {
     enum_ex: EnumFn,
 }
 
-static API: OnceLock<Result<Api, String>> = OnceLock::new();
+/// Why Media Foundation (or a part of it) could not start. Kept once per process, and put into
+/// words each time it is shown, in the interface's language of the moment.
+pub enum Unavailable {
+    /// `mfplat.dll` is missing (Windows N without the Media Feature Pack): Windows' error.
+    NotInstalled(String),
+    /// Another of its DLLs is missing: its name and Windows' error.
+    Missing { file: &'static str, error: String },
+    /// Anything else, in English.
+    Other(String),
+}
 
-fn load() -> Result<Api, String> {
+impl Unavailable {
+    /// As the window says it (the person can do something about a missing DLL).
+    pub fn shown(&self) -> String {
+        match self {
+            Unavailable::NotInstalled(error) => t!(
+                "Media Foundation is not installed ({error}); Windows N editions need the Media \
+                 Feature Pack",
+                error = error
+            ),
+            Unavailable::Missing { file, error } => t!(
+                "{file} is missing ({error}); Windows N editions need the Media Feature Pack",
+                file = file,
+                error = error
+            ),
+            Unavailable::Other(error) => error.clone(),
+        }
+    }
+}
+
+static API: OnceLock<Result<Api, Unavailable>> = OnceLock::new();
+
+fn load() -> Result<Api, Unavailable> {
     // SAFETY: the library is only searched in System32, is never unloaded, and each symbol is
     // transmuted to the signature Media Foundation documents for it.
     unsafe {
-        let module = LoadLibraryExW(w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_err(
-            |error| {
-                format!(
-                    "Media Foundation is not installed ({error}); Windows N editions need the \
-                     Media Feature Pack"
-                )
-            },
-        )?;
+        let module = LoadLibraryExW(w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            .map_err(|error| Unavailable::NotInstalled(error.to_string()))?;
         let symbol = |name: PCSTR| {
             GetProcAddress(module, name).ok_or_else(|| {
-                format!("mfplat.dll has no {}", name.to_string().unwrap_or_default())
+                Unavailable::Other(format!(
+                    "mfplat.dll has no {}",
+                    name.to_string().unwrap_or_default()
+                ))
             })
         };
         let startup = std::mem::transmute::<Proc, StartupFn>(symbol(s!("MFStartup"))?);
@@ -74,7 +101,7 @@ fn load() -> Result<Api, String> {
         };
         startup(MF_VERSION, MFSTARTUP_FULL)
             .ok()
-            .map_err(|error| format!("MFStartup: {error}"))?;
+            .map_err(|error| Unavailable::Other(format!("MFStartup: {error}")))?;
         Ok(api)
     }
 }
@@ -87,7 +114,7 @@ pub fn start() -> anyhow::Result<&'static Api> {
     }
     API.get_or_init(load)
         .as_ref()
-        .map_err(|error| anyhow!("{error}"))
+        .map_err(|error| anyhow!(error.shown()))
 }
 
 impl Api {

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
+use crate::i18n::Said;
 use crate::video::capture::{Capturer, Monitor};
 use crate::video::clock::rtp_timestamp;
 use crate::video::encoder::{EncoderChoice, EncoderSettings, H264Encoder};
@@ -142,7 +143,7 @@ struct Shared {
     keyframe: AtomicBool,
     bitrate: AtomicU32,
     running: AtomicBool,
-    error: Mutex<Option<String>>,
+    error: Mutex<Option<Said>>,
     info: Mutex<Option<ShareInfo>>,
 }
 
@@ -174,7 +175,7 @@ impl ShareControl {
     }
 
     /// Why the stream stopped on its own, if it did.
-    pub fn error(&self) -> Option<String> {
+    pub fn error(&self) -> Option<Said> {
         self.0.error.lock().ok().and_then(|e| e.clone())
     }
 
@@ -367,7 +368,7 @@ fn produce<P: Pictures>(
     let fail = |error: anyhow::Error| {
         log::warn!("{name}: {error:#}");
         if let Ok(mut slot) = shared.error.lock() {
-            *slot = Some(format!("{error:#}"));
+            *slot = Some(Said::of(&error));
         }
     };
     // Capture times are measured from here on both clocks, read together.

@@ -99,14 +99,18 @@ fn draw(app: &mut App, ui: &mut Ui, chat: &Chat) {
     let width = rect.right() - left - 16.0;
     let title = if chat.kind == ChatKind::Group {
         if message.from_me {
-            "You".to_owned()
+            t!("You").to_owned()
         } else {
             app.person_name(&message.sender)
         }
     } else if count > 1 {
-        format!("Pinned message {} of {count}", shown + 1)
+        t!(
+            "Pinned message {index} of {count}",
+            index = shown + 1,
+            count = count
+        )
     } else {
-        "Pinned message".to_owned()
+        t!("Pinned message").to_owned()
     };
     let title_color = if chat.kind == ChatKind::Group && !message.from_me {
         theme::name_color(&message.sender)
@@ -132,11 +136,14 @@ fn draw(app: &mut App, ui: &mut Ui, chat: &Chat) {
 
     let target = message.id.clone();
     response.context_menu(|ui| {
-        if ui.button("Go to message").clicked() {
+        if ui.button(t!("Go to message")).clicked() {
             app.jump_to(&target);
             ui.close();
         }
-        if ui.button(format!("{}  Unpin", glyph::PIN)).clicked() {
+        if ui
+            .button(format!("{}  {}", glyph::PIN, t!("Unpin")))
+            .clicked()
+        {
             pin(app, &message, None);
             ui.close();
         }
@@ -159,13 +166,16 @@ pub fn menu_entry(app: &mut App, ui: &mut Ui, m: &Message) {
         return;
     }
     if app.pins.is_pinned(&m.chat, &m.id) {
-        if ui.button(format!("{}  Unpin", glyph::PIN)).clicked() {
+        if ui
+            .button(format!("{}  {}", glyph::PIN, t!("Unpin")))
+            .clicked()
+        {
             pin(app, m, None);
             ui.close();
         }
         return;
     }
-    ui.menu_button(format!("{}  Pin", glyph::PIN), |ui| {
+    ui.menu_button(format!("{}  {}", glyph::PIN, t!("Pin")), |ui| {
         ui.set_min_width(110.0);
         for duration in PinFor::ALL {
             if ui.button(duration.label()).clicked() {

@@ -198,6 +198,8 @@ pub struct App {
     pub lists: crate::lists::Lists,
     /// The open chat's pinned messages.
     pub pins: crate::pins::PinBar,
+    /// The language picked on the profile page; `None` follows Windows' (`crate::i18n`).
+    pub language: Option<crate::i18n::Language>,
 }
 
 /// The interface can shrink to half and grow to double.
@@ -391,6 +393,7 @@ impl App {
             statuses: Default::default(),
             lists: Default::default(),
             pins: Default::default(),
+            language: crate::i18n::chosen(),
         };
         app.reload();
         app.me = app.db.my_jid();
@@ -676,7 +679,7 @@ impl App {
                     }
                     Err(error) => {
                         if !self.quiet_downloads.contains(&(chat.clone(), id.clone())) {
-                            self.notify(format!("Download failed: {error}"));
+                            self.notify(t!("Download failed: {error}", error = error));
                         }
                         Media::Failed(error)
                     }
@@ -694,7 +697,7 @@ impl App {
             Event::GifSent { token, result } => {
                 self.expressions.sent(token);
                 if let Err(error) = result {
-                    self.notify(format!("GIF not sent: {error}"));
+                    self.notify(t!("GIF not sent: {error}", error = error));
                 }
             }
             Event::GifsFound => self.expressions.gifs_changed(),
@@ -1157,9 +1160,16 @@ impl App {
             .any(|j| self.me.as_deref() == Some(*j) || self.my_lid.as_deref() == Some(*j))
     }
 
+    /// A kept notice or preview in the interface's language, with people's names in it ("you"
+    /// where it names us).
+    pub fn kept_text(&self, kept: &str) -> String {
+        let text = crate::i18n::shown_for(kept, &|jid| self.is_me(jid));
+        crate::model::resolve_people(&text, |jid| self.person_name(jid))
+    }
+
     pub fn person_name(&self, jid: &str) -> String {
         if self.is_me(jid) {
-            return "You".to_owned();
+            return t!("You").to_owned();
         }
         self.known_name(jid).unwrap_or_else(|| {
             phone_label(
@@ -1222,7 +1232,7 @@ impl App {
                 let name = candidates.into_iter().find_map(|jid| {
                     if self.is_me(&jid) {
                         Some(if self.my_name.is_empty() {
-                            "You".to_owned()
+                            t!("You").to_owned()
                         } else {
                             self.my_name.clone()
                         })
@@ -1268,20 +1278,20 @@ impl App {
     pub fn chat_title(&self, chat: &Chat) -> String {
         match chat.kind {
             ChatKind::Group | ChatKind::Channel => {
-                chat.name.clone().unwrap_or_else(|| "Group".to_owned())
+                chat.name.clone().unwrap_or_else(|| t!("Group").to_owned())
             }
             ChatKind::Broadcast => chat
                 .name
                 .clone()
-                .unwrap_or_else(|| "Broadcast list".to_owned()),
+                .unwrap_or_else(|| t!("Broadcast list").to_owned()),
             ChatKind::Direct => {
                 if self.is_me(&chat.id) {
-                    return format!(
-                        "{} (You)",
-                        if self.my_name.is_empty() {
-                            "Me"
+                    return t!(
+                        "{name} (You)",
+                        name = if self.my_name.is_empty() {
+                            t!("Me")
                         } else {
-                            &self.my_name
+                            self.my_name.as_str()
                         }
                     );
                 }

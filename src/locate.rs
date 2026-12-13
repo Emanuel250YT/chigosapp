@@ -41,8 +41,10 @@ impl Lookup {
                 ctx.request_repaint();
             });
         if let Err(error) = started {
-            *answer.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Fix::Failed(format!("Could not ask Windows: {error}")));
+            *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(Fix::Failed(t!(
+                "Could not ask Windows: {error}",
+                error = error
+            )));
         }
         Self { answer }
     }
@@ -86,7 +88,10 @@ fn ask_windows() -> Fix {
     let locator = match Geolocator::new() {
         Ok(locator) => locator,
         Err(error) => {
-            return Fix::Failed(format!("Windows location services: {}", error.message()));
+            return Fix::Failed(t!(
+                "Windows location services: {error}",
+                error = error.message()
+            ));
         }
     };
     let _ = locator.SetDesiredAccuracy(PositionAccuracy::High);
@@ -124,9 +129,12 @@ fn ask_windows() -> Fix {
             // ERROR_TIMEOUT and ERROR_CANCELLED, as HRESULTs.
             let timed_out = matches!(error.code().0 as u32, 0x8007_05B4 | 0x8007_04C7);
             Fix::Failed(if timed_out {
-                "Windows couldn't find your position in time.".to_owned()
+                t!("Windows couldn't find your position in time.").to_owned()
             } else {
-                format!("Windows couldn't find your position: {}", error.message())
+                t!(
+                    "Windows couldn't find your position: {error}",
+                    error = error.message()
+                )
             })
         }
     }
@@ -134,7 +142,7 @@ fn ask_windows() -> Fix {
 
 #[cfg(not(windows))]
 fn locate() -> Fix {
-    Fix::Failed("Finding your position needs Windows location services.".to_owned())
+    Fix::Failed(t!("Finding your position needs Windows location services.").to_owned())
 }
 
 /// Opens the Location page of Windows settings.

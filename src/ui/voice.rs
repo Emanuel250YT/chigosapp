@@ -65,7 +65,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             || !matches!(app.auth, Auth::LoggedIn);
         if chat_closed {
             finish(app, false);
-            app.notify("Voice message discarded");
+            app.notify(t!("Voice message discarded"));
         } else if !recording.recorder.is_demo() && recording.announced.elapsed() > ANNOUNCE_EVERY {
             let chat = recording.chat.clone();
             if let Some(recording) = &mut app.voice_notes.recording {
@@ -97,14 +97,17 @@ pub fn mic_button(app: &mut App, ui: &mut Ui, chat_id: &str) {
         theme::icon(17.0),
         if hovered { theme::BRIGHT } else { theme::MUTED },
     );
-    if response.on_hover_text("Record a voice message").clicked() {
+    if response
+        .on_hover_text(t!("Record a voice message"))
+        .clicked()
+    {
         start(app, chat_id);
     }
 }
 
 fn start(app: &mut App, chat_id: &str) {
     if app.demo {
-        app.notify("The demo does not record");
+        app.notify(t!("The demo does not record"));
         return;
     }
     // What plays would end up in the recording.
@@ -141,7 +144,7 @@ fn finish(app: &mut App, send: bool) {
     }
     let samples = recorder.finish();
     if (samples.len() as f32) < MIN_SECONDS * RATE as f32 {
-        app.notify("Too short to send: record at least a second");
+        app.notify(t!("Too short to send: record at least a second"));
         return;
     }
     let quote = app.reply_to.take().map(|m| m.id);
@@ -173,7 +176,7 @@ pub fn recording_bar(app: &mut App, ui: &mut Ui, chat_id: &str) -> bool {
     let mut discard = false;
     let mut send = false;
     ui.horizontal(|ui| {
-        if icon_button(ui, glyph::DELETE, "Discard", 40.0).clicked() {
+        if icon_button(ui, glyph::DELETE, t!("Discard"), 40.0).clicked() {
             discard = true;
         }
         let send_room = 46.0;
@@ -219,7 +222,7 @@ pub fn recording_bar(app: &mut App, ui: &mut Ui, chat_id: &str) -> bool {
             theme::icon(16.0),
             theme::CHAT,
         );
-        if response.on_hover_text("Send").clicked() {
+        if response.on_hover_text(t!("Send")).clicked() {
             send = true;
         }
     });
@@ -440,8 +443,8 @@ pub fn paint(app: &mut App, ui: &Ui, m: &Message, rect: Rect, outgoing: bool) ->
     // "Transcribe" while there is no transcript.
     let detail = match (&state, &error, times) {
         (_, Some(error), _) => error.clone(),
-        (Some(Media::Downloading), ..) => "Downloading…".to_owned(),
-        (Some(Media::Failed(_)), ..) => "Download failed".to_owned(),
+        (Some(Media::Downloading), ..) => t!("Downloading…").to_owned(),
+        (Some(Media::Failed(_)), ..) => t!("Download failed").to_owned(),
         (_, _, Some((played, _))) if playing || progress > 0.0 => clock(played as u32),
         _ if progress > 0.0 => clock((progress * seconds as f32) as u32),
         _ => clock(seconds),
@@ -459,11 +462,12 @@ pub fn paint(app: &mut App, ui: &Ui, m: &Message, rect: Rect, outgoing: bool) ->
     let transcribing = app.voice_notes.transcription(&app.db, &key);
     // Not while the line says what went wrong: the two would not fit beside the time.
     let trouble = error.is_some() || matches!(state, Some(Media::Failed(_)));
-    if !trouble && matches!(transcribing, None | Some(Transcription::Failed(_))) {
+    let offer = !trouble && matches!(transcribing, None | Some(Transcription::Failed(_)));
+    let link = offer.then(|| {
         let label = if transcribing.is_some() {
-            "Try again"
+            t!("Try again")
         } else {
-            "Transcribe"
+            t!("Transcribe")
         };
         let galley =
             ui.painter()
@@ -472,6 +476,11 @@ pub fn paint(app: &mut App, ui: &Ui, m: &Message, rect: Rect, outgoing: bool) ->
             pos2(shown.right() + 12.0, line_y - galley.size().y / 2.0),
             galley.size(),
         );
+        (link, galley)
+    });
+    // A longer word (another language) beside a long line would run out of the player: the
+    // message's menu still offers "Transcribe" then.
+    if let Some((link, galley)) = link.filter(|(link, _)| link.right() <= wave.right()) {
         let response = ui.interact(
             link.expand(3.0),
             egui::Id::unique(("voice-transcribe", &m.chat, &m.id)),
@@ -487,8 +496,8 @@ pub fn paint(app: &mut App, ui: &Ui, m: &Message, rect: Rect, outgoing: bool) ->
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let clicked = response.clicked();
-        controls =
-            controls.union(response.on_hover_text("Turn the speech into text, on this computer"));
+        controls = controls
+            .union(response.on_hover_text(t!("Turn the speech into text, on this computer")));
         if clicked {
             transcribe(app, m);
         }
@@ -527,15 +536,20 @@ pub fn transcript_text(app: &mut App, m: &Message) -> Option<(String, Color32, b
         Transcription::Done(transcript) if !transcript.text.is_empty() => {
             (transcript.text, theme::TEXT, false)
         }
-        Transcription::Done(_) => ("No speech found".to_owned(), theme::MUTED, true),
+        Transcription::Done(_) => (t!("No speech found").to_owned(), theme::MUTED, true),
         Transcription::Failed(reason) => (reason, theme::MUTED, true),
         Transcription::Waiting | Transcription::Queued => {
             let text = if let Some(progress) = app.voice_notes.model_progress(&key) {
-                format!("Downloading the speech model… {:.0}%", progress * 100.0)
+                t!(
+                    "Downloading the speech model… {percent}%",
+                    percent = format!("{:.0}", progress * 100.0)
+                )
             } else {
                 match app.voice_notes.progress(&key) {
-                    Some(percent) if percent > 0 => format!("Transcribing… {percent}%"),
-                    _ => "Transcribing…".to_owned(),
+                    Some(percent) if percent > 0 => {
+                        t!("Transcribing… {percent}%", percent = percent)
+                    }
+                    _ => t!("Transcribing…").to_owned(),
                 }
             };
             (text, theme::MUTED, true)
@@ -564,14 +578,14 @@ pub fn menu_entry(app: &mut App, ui: &mut Ui, m: &Message) {
     }
     match app.voice_notes.transcription(&app.db, &key_of(m)) {
         Some(Transcription::Done(transcript)) => {
-            if !transcript.text.is_empty() && ui.button("Copy transcript").clicked() {
+            if !transcript.text.is_empty() && ui.button(t!("Copy transcript")).clicked() {
                 ui.ctx().copy_text(transcript.text);
                 ui.close();
             }
         }
         Some(Transcription::Waiting | Transcription::Queued) => {}
         None | Some(Transcription::Failed(_)) => {
-            if ui.button("Transcribe").clicked() {
+            if ui.button(t!("Transcribe")).clicked() {
                 transcribe(app, m);
                 ui.close();
             }
@@ -603,30 +617,31 @@ fn model_question(app: &mut App, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     ui.set_width(420.0);
                     ui.label(
-                        RichText::new("Transcribe voice messages")
+                        RichText::new(t!("Transcribe voice messages"))
                             .font(theme::bold(18.0))
                             .color(theme::BRIGHT),
                     );
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new(
-                            "Transcripts are made on this computer: the audio never leaves it.",
-                        )
+                        RichText::new(t!(
+                            "Transcripts are made on this computer: the audio never leaves it."
+                        ))
                         .color(theme::TEXT),
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!(
+                        RichText::new(t!(
                             "The first time, a speech model is downloaded ({size}, from Hugging \
                              Face) and kept for next time. It understands Spanish, English and \
-                             many other languages."
+                             many other languages.",
+                            size = size
                         ))
                         .color(theme::MUTED),
                     );
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {
                         let go = egui::Button::new(
-                            RichText::new(format!("Download ({size})")).color(theme::CHAT),
+                            RichText::new(t!("Download ({size})", size = size)).color(theme::CHAT),
                         )
                         .fill(theme::ACCENT)
                         .corner_radius(16.0)
@@ -634,7 +649,7 @@ fn model_question(app: &mut App, ctx: &egui::Context) {
                         if ui.add(go).clicked() {
                             answer = Some(true);
                         }
-                        let cancel = egui::Button::new("Not now")
+                        let cancel = egui::Button::new(t!("Not now"))
                             .corner_radius(16.0)
                             .min_size(vec2(96.0, 32.0));
                         if ui.add(cancel).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -646,7 +661,7 @@ fn model_question(app: &mut App, ctx: &egui::Context) {
     match answer {
         Some(true) if app.demo => {
             app.voice_notes.decline_model();
-            app.notify("The demo does not download the speech model");
+            app.notify(t!("The demo does not download the speech model"));
         }
         Some(true) => app.voice_notes.download_model(waker(ctx)),
         Some(false) => app.voice_notes.decline_model(),

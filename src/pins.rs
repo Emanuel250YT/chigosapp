@@ -30,11 +30,12 @@ pub enum PinFor {
 impl PinFor {
     pub const ALL: [PinFor; 3] = [PinFor::Day, PinFor::Week, PinFor::Month];
 
-    pub fn label(self) -> &'static str {
+    /// How the pin menu names it, in the interface's language.
+    pub fn label(self) -> String {
         match self {
-            PinFor::Day => "24 hours",
-            PinFor::Week => "7 days",
-            PinFor::Month => "30 days",
+            PinFor::Day => tn!("{n} hour|{n} hours", n = 24),
+            PinFor::Week => tn!("{n} day|{n} days", n = 7),
+            PinFor::Month => tn!("{n} day|{n} days", n = 30),
         }
     }
 

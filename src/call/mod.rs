@@ -19,6 +19,7 @@ use whatsapp_rust::{CallError, Client, Jid};
 
 use crate::call::devices::Devices;
 use crate::call::mixer::Mixer;
+use crate::i18n::on_screen;
 use crate::model::{ChatId, bare_jid};
 use crate::paths;
 
@@ -198,6 +199,39 @@ struct Media {
     mic: async_channel::Receiver<Vec<i16>>,
 }
 
+/// Why a call that was set up ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+    /// Hung up (by either side), or nothing more specific was said.
+    Ended,
+    /// It never connected and nothing more specific was said.
+    NoAnswer,
+    NotConnected,
+    ConnectionLost,
+}
+
+impl Ending {
+    /// In English, for the log.
+    fn logged(self) -> &'static str {
+        match self {
+            Ending::Ended => "Call ended",
+            Ending::NoAnswer => "No answer",
+            Ending::NotConnected => "Could not connect the call",
+            Ending::ConnectionLost => "Connection lost",
+        }
+    }
+
+    /// As the window says it.
+    fn shown(self) -> &'static str {
+        match self {
+            Ending::Ended => t!("Call ended"),
+            Ending::NoAnswer => t!("No answer"),
+            Ending::NotConnected => t!("Could not connect the call"),
+            Ending::ConnectionLost => t!("Connection lost"),
+        }
+    }
+}
+
 impl Calls {
     pub fn new(notify: Notify, repaint: Repaint) -> Arc<Self> {
         Arc::new(Self {
@@ -259,11 +293,11 @@ impl Calls {
                 let calls = self.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(RING_TIMEOUT).await;
-                    calls.stop_ringing(&id, "Missed call").await;
+                    calls.stop_ringing(&id, t!("Missed call")).await;
                 });
             }
             CallAction::Terminate { .. } | CallAction::Reject { .. } => {
-                if self.stop_ringing(&id, "Missed call").await {
+                if self.stop_ringing(&id, t!("Missed call")).await {
                     return;
                 }
                 let state = self.state.lock().await;
@@ -277,12 +311,14 @@ impl Calls {
             }
             CallAction::Accept { .. } => {
                 // Answered on the phone or another linked device.
-                self.stop_ringing(&id, "Answered on another device").await;
+                self.stop_ringing(&id, t!("Answered on another device"))
+                    .await;
             }
             _ => {}
         }
     }
 
+    /// Stops the ringing call `id`, saying `reason` (as the window says it).
     async fn stop_ringing(&self, id: &str, reason: &str) -> bool {
         let mut state = self.state.lock().await;
         if state
@@ -313,7 +349,7 @@ impl Calls {
                     // The card shown while placing it has no id yet.
                     (self.notify)(CallUpdate::Ended {
                         id: String::new(),
-                        reason: "Call failed".to_owned(),
+                        reason: t!("Call failed").to_owned(),
                     });
                 }
                 started
@@ -325,13 +361,11 @@ impl Calls {
                     let id = ringing.call.action.call_id().to_owned();
                     (self.notify)(CallUpdate::Ended {
                         id,
-                        reason: "Declined".to_owned(),
+                        reason: t!("Declined").to_owned(),
                     });
-                    client
-                        .voip()
-                        .reject(&ringing.call)
-                        .await
-                        .map_err(|e| anyhow!("Could not decline the call: {e}"))?;
+                    client.voip().reject(&ringing.call).await.map_err(|e| {
+                        anyhow!(said!("Could not decline the call: {error}", error = e))
+                    })?;
                 }
                 Ok(())
             }
@@ -351,10 +385,9 @@ impl Calls {
                 active.muted.store(muted, Ordering::Relaxed);
                 let handle = active.handle.clone();
                 drop(state);
-                handle
-                    .set_muted(muted)
-                    .await
-                    .map_err(|e| anyhow!("Could not change the microphone: {e}"))
+                handle.set_muted(muted).await.map_err(|e| {
+                    anyhow!(said!("Could not change the microphone: {error}", error = e))
+                })
             }
             CallCommand::Volume { voice, volume } => {
                 self.volumes
@@ -371,13 +404,13 @@ impl Calls {
             #[cfg(windows)]
             CallCommand::Share(None) => self.stop_sending(Outgoing::Screen).await,
             #[cfg(not(windows))]
-            CallCommand::Share(_) => Err(anyhow!("Screen sharing needs Windows.")),
+            CallCommand::Share(_) => Err(anyhow!(said!("Screen sharing needs Windows."))),
             #[cfg(windows)]
             CallCommand::Camera(true) => self.camera_on().await,
             #[cfg(windows)]
             CallCommand::Camera(false) => self.stop_sending(Outgoing::Camera).await,
             #[cfg(not(windows))]
-            CallCommand::Camera(_) => Err(anyhow!("The camera needs Windows.")),
+            CallCommand::Camera(_) => Err(anyhow!(said!("The camera needs Windows."))),
         }
     }
 
@@ -404,10 +437,11 @@ impl Calls {
         let muted = Arc::new(AtomicBool::new(false));
         let (mic_tx, mic) = async_channel::bounded(3);
         let devices = Devices::open(mic_tx, mixer.clone(), muted.clone())
-            .context("Could not open the speakers")?;
+            .context(said!("Could not open the speakers"))?;
         if let Some(problem) = &devices.mic_problem {
-            (self.notify)(CallUpdate::Problem(format!(
-                "{problem} The others will not hear you."
+            (self.notify)(CallUpdate::Problem(t!(
+                "{problem} The others will not hear you.",
+                problem = problem
             )));
         }
         Ok(Media {
@@ -427,7 +461,7 @@ impl Calls {
     ) -> Result<()> {
         let mut state = self.state.lock().await;
         if state.active.is_some() || state.ringing.is_some() {
-            return Err(anyhow!("You are already on a call."));
+            return Err(anyhow!(said!("You are already on a call.")));
         }
         let jid: Jid = chat.parse().context("chat id")?;
         let media = self.media()?;
@@ -481,7 +515,8 @@ impl Calls {
             };
             builder.start().await
         };
-        let handle = started.map_err(|e| anyhow!("Could not start the call: {e}"))?;
+        let handle =
+            started.map_err(|e| anyhow!(said!("Could not start the call: {error}", error = e)))?;
         paths::debug_log(&format!(
             "call: placed ({}, {})",
             if group { "group" } else { "direct" },
@@ -509,7 +544,7 @@ impl Calls {
                 let _ = client.voip().reject(call).await;
                 (self.notify)(CallUpdate::Ended {
                     id: call.action.call_id().to_owned(),
-                    reason: "Could not answer".to_owned(),
+                    reason: t!("Could not answer").to_owned(),
                 });
                 return Err(error);
             }
@@ -587,9 +622,12 @@ impl Calls {
             Err(error) => {
                 (self.notify)(CallUpdate::Ended {
                     id: call.action.call_id().to_owned(),
-                    reason: "Could not answer".to_owned(),
+                    reason: t!("Could not answer").to_owned(),
                 });
-                return Err(anyhow!("Could not answer the call: {error}"));
+                return Err(anyhow!(said!(
+                    "Could not answer the call: {error}",
+                    error = error
+                )));
             }
         };
         paths::debug_log(&format!(
@@ -612,7 +650,7 @@ impl Calls {
         drop(state);
         #[cfg(windows)]
         if camera_later && let Err(error) = self.camera_on().await {
-            (self.notify)(CallUpdate::Problem(format!("{error:#}")));
+            (self.notify)(CallUpdate::Problem(on_screen(&error)));
         }
         Ok(())
     }
@@ -688,14 +726,14 @@ impl Calls {
         id: String,
         connected: Arc<AtomicBool>,
     ) {
-        let mut reason = "Call ended".to_owned();
+        let mut ending = None;
         let pump = async {
             let Some(mut events) = events else {
                 return;
             };
             while let Ok(event) = events.recv().await {
                 if let Some(why) = self.on_event(&handle, event, &connected).await {
-                    reason = why;
+                    ending = Some(why);
                 }
             }
         };
@@ -712,9 +750,11 @@ impl Calls {
             _ = pump => handle.wait_ended().await,
             _ = unanswered => {}
         }
-        if !connected.load(Ordering::Relaxed) && reason == "Call ended" {
-            reason = "No answer".to_owned();
-        }
+        let ending = ending.unwrap_or(if connected.load(Ordering::Relaxed) {
+            Ending::Ended
+        } else {
+            Ending::NoAnswer
+        });
         let ended = {
             let mut state = self.state.lock().await;
             if state.active.as_ref().is_some_and(|a| a.id == id) {
@@ -732,8 +772,11 @@ impl Calls {
             // Closing the devices joins their thread: off the async workers.
             let _ = tokio::task::spawn_blocking(move || drop(active)).await;
         }
-        paths::debug_log(&format!("call: ended ({reason})"));
-        (self.notify)(CallUpdate::Ended { id, reason });
+        paths::debug_log(&format!("call: ended ({})", ending.logged()));
+        (self.notify)(CallUpdate::Ended {
+            id,
+            reason: ending.shown().to_owned(),
+        });
     }
 
     /// Reacts to one engine event; returns why the call ended when it says so.
@@ -742,7 +785,7 @@ impl Calls {
         handle: &Arc<CallHandle>,
         event: CallEvent,
         connected: &AtomicBool,
-    ) -> Option<String> {
+    ) -> Option<Ending> {
         match event {
             CallEvent::MediaConnected => {
                 connected.store(true, Ordering::Relaxed);
@@ -806,15 +849,15 @@ impl Calls {
             }
             CallEvent::RelayAllocateFailed(code) => {
                 paths::debug_log(&format!("call: relay refused ({code})"));
-                return Some("Could not connect the call".to_owned());
+                return Some(Ending::NotConnected);
             }
             CallEvent::RelayAllocateTimedOut | CallEvent::RelayReconnectTimedOut => {
                 paths::debug_log("call: relay timed out");
-                return Some("Connection lost".to_owned());
+                return Some(Ending::ConnectionLost);
             }
             CallEvent::MediaSetupFailed(why) => {
                 paths::debug_log(&format!("call: media setup failed: {why}"));
-                return Some("Could not connect the call".to_owned());
+                return Some(Ending::NotConnected);
             }
             CallEvent::Closed(why) => {
                 paths::debug_log(&format!("call: closed: {why:?}"));
@@ -837,7 +880,7 @@ impl Calls {
         if let Some(ringing) = ringing {
             (self.notify)(CallUpdate::Ended {
                 id: ringing.call.action.call_id().to_owned(),
-                reason: "Disconnected".to_owned(),
+                reason: t!("Disconnected").to_owned(),
             });
         }
         if let Some(handle) = handle {
@@ -926,15 +969,16 @@ impl Calls {
         let screen = crate::video::capture::monitors()
             .into_iter()
             .nth(monitor)
-            .ok_or_else(|| anyhow!("That screen is gone."))?;
+            .ok_or_else(|| anyhow!(said!("That screen is gone.")))?;
         let source = tokio::task::spawn_blocking(move || {
             StreamSource::screen(&screen, ShareSettings::default())
         })
         .await
-        .context("screen capture")??;
+        .context("screen capture")?
+        .context(said!("Could not share the screen"))?;
         self.send_video(&handle, source, Outgoing::Screen)
             .await
-            .map_err(|error| anyhow!("Could not share the screen: {error}"))?;
+            .context(said!("Could not share the screen"))?;
         paths::debug_log("call: sharing the screen");
         Ok(())
     }
@@ -943,15 +987,19 @@ impl Calls {
         let Some(handle) = self.handle().await else {
             return Ok(());
         };
-        let source = self.open_camera().await?;
+        let source = self
+            .open_camera()
+            .await
+            .context(said!("Could not turn on the camera"))?;
         self.send_video(&handle, source, Outgoing::Camera)
             .await
-            .map_err(|error| anyhow!("Could not send the camera: {error}"))?;
+            .context(said!("Could not send the camera"))?;
         paths::debug_log("call: camera on");
         Ok(())
     }
 
-    /// Turns the camera on (off the async workers: it takes a moment to start).
+    /// Turns the camera on (off the async workers: it takes a moment to start). The caller
+    /// says it could not, in its own words.
     async fn open_camera(&self) -> Result<crate::video::call::StreamSource> {
         use crate::video::call::StreamSource;
         use crate::video::share::{MAX_FPS, ShareSettings};
@@ -963,7 +1011,6 @@ impl Calls {
         tokio::task::spawn_blocking(move || StreamSource::camera(None, settings, move || repaint()))
             .await
             .context("camera")?
-            .map_err(|error| anyhow!("Could not turn on the camera: {error:#}"))
     }
 
     /// The camera for a call being placed or answered; when it cannot start, the call goes on
@@ -972,9 +1019,10 @@ impl Calls {
         match self.open_camera().await {
             Ok(camera) => Some(camera),
             Err(error) => {
-                paths::debug_log(&format!("call: {error:#}"));
-                (self.notify)(CallUpdate::Problem(format!(
-                    "{error:#}. The call goes on without video."
+                paths::debug_log(&format!("call: could not turn on the camera: {error:#}"));
+                (self.notify)(CallUpdate::Problem(t!(
+                    "Could not turn on the camera: {error}. The call goes on without video.",
+                    error = on_screen(&error)
                 )));
                 None
             }
@@ -1124,12 +1172,21 @@ impl Calls {
                 if control.is_running() {
                     continue;
                 }
-                let why = control.error().unwrap_or_else(|| "it stopped".to_owned());
-                paths::debug_log(&format!("call: our video stopped: {why}"));
+                let why = control.error();
+                match &why {
+                    Some(why) => paths::debug_log(&format!("call: our video stopped: {why}")),
+                    None => paths::debug_log("call: our video stopped"),
+                }
                 let _ = calls.stop_sending(what).await;
-                (calls.notify)(CallUpdate::Problem(match what {
-                    Outgoing::Screen => format!("Screen sharing stopped: {why}"),
-                    Outgoing::Camera => format!("The camera stopped: {why}"),
+                (calls.notify)(CallUpdate::Problem(match (what, why) {
+                    (Outgoing::Screen, Some(why)) => {
+                        t!("Screen sharing stopped: {error}", error = on_screen(&why))
+                    }
+                    (Outgoing::Screen, None) => t!("Screen sharing stopped").to_owned(),
+                    (Outgoing::Camera, Some(why)) => {
+                        t!("The camera stopped: {error}", error = on_screen(&why))
+                    }
+                    (Outgoing::Camera, None) => t!("The camera stopped").to_owned(),
                 }));
                 return;
             }

@@ -10,6 +10,7 @@ mod i18n;
 mod app;
 mod badge;
 mod call;
+mod channels;
 mod clipboard;
 mod convert;
 mod db;

@@ -1,5 +1,5 @@
-//! The chat list's right-click menu (pin, archive, mute, mark as read, clear, delete, exit a
-//! group) and the question asked before what cannot be undone.
+//! The chat list's right-click menu (pin, archive, mute, mark as read, favorites and lists,
+//! clear, delete, exit a group) and the question asked before what cannot be undone.
 
 use egui::{
     Align2, Color32, CornerRadius, Frame, Key, Margin, Pos2, RichText, Sense, Ui, Vec2, vec2,
@@ -19,8 +19,8 @@ pub struct Pending {
     pub action: ChatAction,
 }
 
-/// The menu's entries for a chat, top to bottom.
-pub fn entries(chat: &Chat, now: i64) -> Vec<(&'static str, Entry)> {
+/// The menu's entries for a chat, top to bottom. `favorite`: the chat is one of the favorites.
+pub fn entries(chat: &Chat, now: i64, favorite: bool) -> Vec<(&'static str, Entry)> {
     let mut entries = vec![
         if chat.archived {
             ("Unarchive chat", Entry::Do(ChatAction::Archive(false)))
@@ -41,6 +41,12 @@ pub fn entries(chat: &Chat, now: i64) -> Vec<(&'static str, Entry)> {
     if chat.unread > 0 {
         entries.push(("Mark as read", Entry::Do(ChatAction::MarkRead)));
     }
+    entries.push(if favorite {
+        ("Remove from favorites", Entry::Favorite(false))
+    } else {
+        ("Add to favorites", Entry::Favorite(true))
+    });
+    entries.push(("Add to list", Entry::Lists));
     entries.push(("Clear chat", Entry::Ask(ChatAction::Clear)));
     // As on the phone: a group is exited first, and only then deleted.
     if chat.kind == ChatKind::Group && !chat.left {
@@ -61,13 +67,18 @@ pub enum Entry {
     Ask(ChatAction),
     /// Opens the mute lengths.
     Mute,
+    /// Adds the chat to the favorites (`true`) or takes it out (`crate::ui::lists`).
+    Favorite(bool),
+    /// Opens the chat lists, to put the chat in one or take it out.
+    Lists,
 }
 
 /// The menu's contents.
 pub fn menu(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
     ui.set_min_width(190.0);
     let now = paths::now_secs();
-    for (label, entry) in entries(chat, now) {
+    let favorite = app.lists.is_favorite(&chat.id);
+    for (label, entry) in entries(chat, now, favorite) {
         let danger = matches!(entry, Entry::Ask(ChatAction::Delete | ChatAction::Exit));
         let text = RichText::new(label).color(if danger { theme::RED } else { theme::TEXT });
         match entry {
@@ -91,6 +102,15 @@ pub fn menu(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
                     act(app, &chat.id, action);
                     ui.close();
                 }
+            }
+            Entry::Favorite(add) => {
+                if ui.button(text).clicked() {
+                    crate::ui::lists::set_favorite(app, &chat.id, add);
+                    ui.close();
+                }
+            }
+            Entry::Lists => {
+                ui.menu_button(text, |ui| crate::ui::lists::list_menu(app, ui, chat));
             }
             Entry::Ask(action) => {
                 if action == ChatAction::Clear || danger {
@@ -231,7 +251,7 @@ mod tests {
     use super::*;
 
     fn labels(chat: &Chat) -> Vec<&'static str> {
-        entries(chat, 1_000)
+        entries(chat, 1_000, false)
             .into_iter()
             .map(|(label, _)| label)
             .collect()
@@ -274,6 +294,22 @@ mod tests {
         // A mute that ran out offers muting again.
         chat.muted_until = 500;
         assert!(labels(&chat).contains(&"Mute notifications"));
+    }
+
+    #[test]
+    fn favorites_and_lists_come_before_clearing() {
+        let chat = Chat::new("1@s.whatsapp.net".to_owned());
+        let labels = |favorite| -> Vec<&'static str> {
+            entries(&chat, 1_000, favorite)
+                .into_iter()
+                .map(|(label, _)| label)
+                .collect()
+        };
+        let plain = labels(false);
+        let clear = plain.iter().position(|l| *l == "Clear chat").unwrap();
+        assert_eq!(plain[clear - 2..clear], ["Add to favorites", "Add to list"]);
+        assert!(labels(true).contains(&"Remove from favorites"));
+        assert!(!labels(true).contains(&"Add to favorites"));
     }
 
     #[test]

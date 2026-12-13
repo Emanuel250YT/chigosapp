@@ -29,6 +29,8 @@ use crate::share::{Card, Place};
 
 mod autodownload;
 mod chat_actions;
+mod lists;
+mod pins;
 mod reupload;
 mod status;
 mod stickers;
@@ -133,6 +135,14 @@ pub enum Command {
     EditProfile(ProfileEdit),
     /// Statuses: a download, or one seen.
     Status(StatusCommand),
+    /// Creates, changes or deletes a chat list, or changes the favorites, here and on the phone.
+    Lists(crate::lists::ListCommand),
+    /// Pins a message for everyone for this long, or with `None` unpins it.
+    Pin {
+        chat: ChatId,
+        target: String,
+        pin: Option<crate::pins::PinFor>,
+    },
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -266,6 +276,10 @@ pub enum Event {
     /// GIFs found among older stored messages: the GIF panel's list changed.
     GifsFound,
     Status(StatusEvent),
+    /// The chat lists or the favorites changed.
+    Lists,
+    /// A message was pinned or unpinned in this chat (`None`: in any chat).
+    Pins(Option<ChatId>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -456,6 +470,14 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
     if !stickers::synced() && db.chats().map(|c| c.is_empty()).unwrap_or(true) {
         stickers::mark_synced();
     }
+    // And for favorite chats.
+    if !lists::synced() && db.chats().map(|c| c.is_empty()).unwrap_or(true) {
+        lists::mark_synced();
+    }
+    tokio::task::spawn_blocking({
+        let (db, out) = (db.clone(), out.clone());
+        move || pins::scan_stored(&db, &out)
+    });
     tokio::task::spawn_blocking({
         let (db, out) = (db.clone(), out.clone());
         move || index_gifs(&db, &out)
@@ -472,6 +494,7 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
                 let _ = std::fs::remove_dir_all(paths::stickers_dir());
                 mark_contacts_repaired();
                 stickers::mark_synced();
+                lists::mark_synced();
                 out.send(Event::LoggedOut);
             }
             Ok(Ended::Closed) => return,
@@ -788,6 +811,7 @@ impl Ingest {
                     if !stickers::synced() {
                         stickers::sync_favorites(&client).await;
                     }
+                    ingest.sync_lists(&client).await;
                 });
             }
             Event_::PairSuccess(_) => {
@@ -980,6 +1004,9 @@ impl Ingest {
                 }
                 self.out.send(Event::Stickers);
             }
+            Event_::LabelEditUpdate(_)
+            | Event_::LabelAssociationUpdate(_)
+            | Event_::FavoritesUpdate(_) => self.list_event(client, event).await,
             Event_::RemoveRecentStickerUpdate(update) => {
                 let sent = update.action.last_sticker_sent_ts;
                 let _ = self
@@ -1189,6 +1216,7 @@ impl Ingest {
         let id = info.id.to_string();
         let ts = info.timestamp.as_secs();
         let push_name = Some(info.push_name.as_str()).filter(|n| !n.is_empty());
+        self.track_pin(&chat, &sender, ts, message);
         let changed = match convert::parse(message) {
             Parsed::Content { body, .. } => {
                 // A notice ("Ana pinned a message") is not a message to read.
@@ -1611,6 +1639,13 @@ impl Ingest {
             Command::FetchSticker(hash) => self.fetch_sticker(client, &hash).await,
             Command::DeleteSticker(hash) => self.delete_sticker(client, &hash).await,
             Command::Status(command) => self.status_command(client, command).await,
+            Command::Lists(command) => {
+                self.list_command(client, command).await;
+                Ok(())
+            }
+            Command::Pin { chat, target, pin } => {
+                self.pin_command(client, &chat, &target, pin).await
+            }
             Command::StickerSound { chat, id } => {
                 let result = self
                     .sticker_sound(client, &chat, &id)
@@ -2725,6 +2760,7 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
                         }
                     }
                 }
+                pins::store_history_pins(b, &chat, &sender, me, info)?;
                 for reaction in &info.reactions {
                     let Some(rkey) = reaction.key.as_option() else {
                         continue;

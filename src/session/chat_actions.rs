@@ -205,7 +205,11 @@ impl Ingest {
         delete: bool,
         from_full_sync: bool,
     ) {
-        let up_to = range.and_then(|r| r.last_message_timestamp);
+        // Seconds, as WhatsApp sends them; a value in milliseconds would cover everything, even
+        // what came after the deletion, so it is read as milliseconds.
+        let up_to = range
+            .and_then(|r| r.last_message_timestamp)
+            .map(|t| if t > 100_000_000_000 { t / 1000 } else { t });
         // A snapshot replayed long after cannot say what "everything" meant then.
         if up_to.is_none() && from_full_sync {
             return;

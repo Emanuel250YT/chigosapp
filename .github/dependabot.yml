@@ -1,0 +1,27 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+    ignore:
+      # A 0.x crate breaks on every minor bump: those are taken by hand.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # whatsapp-rust is pinned to a commit that fixes group sends, and only one SQLite can be
+      # linked: rusqlite has to match the libsqlite3-sys that whatsapp-rust is built on.
+      - dependency-name: "whatsapp-rust"
+      - dependency-name: "rusqlite"
+      - dependency-name: "libsqlite3-sys"
+    open-pull-requests-limit: 5
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]

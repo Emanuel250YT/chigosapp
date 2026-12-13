@@ -1,0 +1,49 @@
+name: Bug report
+description: Something does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Never paste a QR or pairing code, phone numbers, names, message text or anything else that identifies you or the people you talk to.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a group chat
+        2. Record a voice message
+        3. ...
+  - type: input
+    id: version
+    attributes:
+      label: Chigosapp version
+      description: The release you downloaded, or the commit you built.
+      placeholder: v0.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 24H2
+  - type: dropdown
+    id: account
+    attributes:
+      label: Account type
+      options:
+        - Personal
+        - Business
+  - type: textarea
+    id: log
+    attributes:
+      label: debug.log
+      description: The relevant lines of `%LOCALAPPDATA%\Chigosapp\debug.log`. It holds states and errors only, never message text, names or numbers. Do not attach `hang-*.dmp` files here; ask for a private way to share one.
+      render: text

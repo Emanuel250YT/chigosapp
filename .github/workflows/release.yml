@@ -94,7 +94,11 @@ jobs:
 
       - name: Release notes
         run: |
-          $notes = "## Install`n`nExtract the zip and run ``chigosapp.exe`` (Windows 10 or 11, 64-bit). It is not signed, so SmartScreen may warn: choose **More info**, then **Run anyway**. Copies already installed update themselves.`n`nSHA-256 of ``${{ steps.package.outputs.name }}.zip``: ``${{ steps.package.outputs.hash }}```n`n> Chigosapp is unofficial and not endorsed by WhatsApp or Meta. Unofficial clients are against WhatsApp's Terms of Service; use it at your own risk."
+          $version = $env:TAG.TrimStart("v")
+          $changelog = Get-Content CHANGELOG.md -Raw
+          $pattern = "(?s)## \[$([regex]::Escape($version))\][^\n]*\n(.*?)(?=\n## |\n\[[^\]]+\]: |\z)"
+          $notes = if ($changelog -match $pattern) { $Matches[1].Trim() } else { "Chigosapp $version." }
+          $notes += "`n`n## Install`n`nExtract the zip and run ``chigosapp.exe`` (Windows 10 or 11, 64-bit). It is not signed, so SmartScreen may warn: choose **More info**, then **Run anyway**. Copies already installed update themselves.`n`nSHA-256 of ``${{ steps.package.outputs.name }}.zip``: ``${{ steps.package.outputs.hash }}```n`n> Chigosapp is unofficial and not endorsed by WhatsApp or Meta. Unofficial clients are against WhatsApp's Terms of Service; use it at your own risk."
           $notes | Out-File -Encoding utf8 dist/notes.md
 
       - name: Publish
@@ -103,4 +107,4 @@ jobs:
         run: |
           $name = "${{ steps.package.outputs.name }}"
           gh release create $env:TAG "dist/$name.zip" "dist/$name.zip.sha256" "dist/$name.zip.sig" `
-            --title "Chigosapp $env:TAG" --notes-file dist/notes.md --generate-notes
+            --title "Chigosapp $env:TAG" --notes-file dist/notes.md

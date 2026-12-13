@@ -1,0 +1,40 @@
+# Changelog
+
+All notable changes to Chigosapp are listed here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+The first public release.
+
+### Added
+
+- Linking as a companion device with a QR code, or with your phone number and an 8-character
+  code. History syncs from the phone into a local store, so the next start opens on your chats
+  before it connects.
+- Chats: WhatsApp formatting while you type, replies, reactions, edits and deletions, mentions,
+  pinned messages, disappearing messages, starred messages, search inside a chat (Ctrl+F) and
+  across Media, Docs and Links.
+- Photos, videos, GIFs, voice notes, audio, documents (PDFs and text files open inside the app),
+  stickers (favorites from the phone, a sticker maker, sound stickers), locations, contacts and
+  polls. Photos and stickers download as they arrive; expired media is asked from the phone again.
+- Voice messages recorded in the app, with a waveform you can seek, and transcripts made on your
+  computer by whisper.cpp once you agree to download its model.
+- Voice and video calls, one to one and in groups, with per-person volume and screen sharing; the
+  Calls section with history, favorites, call links, a dial pad and scheduled calls.
+- Statuses with a viewer (pause, mute, replies and reactions), Channels (follow, explore, react,
+  create your own), Communities with their announcements and groups, an Archived page, lists and
+  favorites, selecting several chats at once, and Media of every chat in one place.
+- Business tools for business accounts: profile and opening hours, catalog, orders and quick
+  replies (typed with "/").
+- New chats, groups, communities and contacts; your profile, About and photo; privacy, blocked
+  contacts, a default message timer, an app lock with a password, wallpapers, Windows
+  notifications, start with Windows, keyboard shortcuts (Ctrl+N for a new chat) and device
+  pickers for calls.
+- The interface in English, Spanish, Brazilian Portuguese, French, German, Italian, Polish,
+  Russian and Turkish, following Windows or the language picked in Settings.
+- One copy at a time, the notification area when the window closes, an unread count on the
+  taskbar icon, zoom with Ctrl and the mouse wheel, and signed automatic updates from GitHub.
+
+[Unreleased]: https://github.com/Emanuel250YT/chigosapp/commits/main

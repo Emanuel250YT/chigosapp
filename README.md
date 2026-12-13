@@ -1,16 +1,102 @@
+<div align="center">
+
+<img src="assets/icon.png" width="104" alt="Chigosapp logo">
+
 # Chigosapp
 
-A native WhatsApp client for Windows, written in Rust. No Electron, no browser engine: one small
-executable drawing its own window with [egui](https://github.com/emilk/egui), talking to WhatsApp
-through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust).
+**A native WhatsApp client for Windows, written in Rust.**<br>
+No Electron, no browser engine: one executable that draws its own window.
 
-![Chigosapp showing a chat (demo data)](docs/screenshot.png)
+[![CI](https://github.com/Emanuel250YT/chigosapp/actions/workflows/ci.yml/badge.svg)](https://github.com/Emanuel250YT/chigosapp/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/Emanuel250YT/chigosapp?label=release&color=2ea043)](https://github.com/Emanuel250YT/chigosapp/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Emanuel250YT/chigosapp/total?color=2ea043)](https://github.com/Emanuel250YT/chigosapp/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-1.95%2B-CE422B?logo=rust&logoColor=white)
 
-> Unofficial client, not affiliated with WhatsApp or Meta. Using it may break Meta's terms of
-> service and could get the account suspended. Messages stay end-to-end encrypted: the Signal keys
-> live on this computer only.
+[**Download for Windows**](https://github.com/Emanuel250YT/chigosapp/releases/latest) ·
+[Website](https://chigosapp.dev.ar/) ·
+[Build from source](#build-from-source) ·
+[Changelog](CHANGELOG.md)
 
-## What works
+<img src="docs/screenshots/chat.png" width="920" alt="Chigosapp showing a chat with made-up demo data">
+
+</div>
+
+> [!WARNING]
+> **Unofficial.** Chigosapp is not made or endorsed by WhatsApp or Meta. Unofficial clients are
+> against WhatsApp's Terms of Service and an account that uses one can be suspended. Use it at your
+> own risk. Messages stay end-to-end encrypted: the Signal keys live on this computer only.
+
+Chigosapp draws its window with [egui](https://github.com/emilk/egui) and talks to WhatsApp as a
+linked device through the multi-device protocol of
+[whatsapp-rust](https://github.com/oxidezap/whatsapp-rust).
+
+## Highlights
+
+|  |  |
+|---|---|
+| **Native and light** | egui on OpenGL, no browser engine: one process with about a seventh of the WhatsApp app's memory. |
+| **Your chats right away** | History syncs into a local store, so the next start opens on your chats before it connects. |
+| **Calls and screen sharing** | Voice and video calls, one to one and in groups, with per-person volume and screen sharing. |
+| **Voice notes with transcripts** | Record with a live waveform; transcripts are made on your computer by whisper.cpp, nothing is uploaded. |
+| **More than chats** | Statuses, channels, communities, business tools, lists, starred messages, media of every chat, an app lock and nine languages. |
+
+## Next to the WhatsApp app
+
+Measured on one Windows 11 PC on 2026-12-13, with both apps open at the same time:
+
+**7× less memory and 4.5× less disk space than the WhatsApp app.**
+
+|  | Chigosapp | WhatsApp app | Chigosapp uses |
+|---|---:|---:|---:|
+| Memory | **235 MB** | 1,646 MB | **7× less** (−86%) |
+| Size on disk | **49 MB** | 219 MB | **4.5× less** (−78%) |
+| Processes | **1** | 9 | **9× fewer** (−89%) |
+| Threads | **20** | 346 | **17× fewer** (−94%) |
+
+Memory is the private memory summed over each app's processes: Chigosapp after an hour and a half
+open with a linked account and its whole history, the WhatsApp app (WhatsApp Desktop 2.2647.101.0,
+which runs on WebView2) after seven and a half hours. Size on disk compares `chigosapp.exe`, which
+carries the speech-to-text engine (its 190 MB model downloads only if you turn transcripts on), with
+WhatsApp's package folder, not counting the WebView2 runtime it also needs.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/calls.png" alt="A video call in a small card over the chat, with mute, camera, screen sharing and hang-up buttons"></td>
+    <td><img src="docs/screenshots/transcripts.png" alt="Voice messages in a chat, one with its transcript underneath"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/channels.png" alt="A followed channel's updates with reaction counts and poll results"></td>
+    <td><img src="docs/screenshots/business.png" alt="Business tools with the catalog open: six products with prices, one out of stock"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/status.png" alt="The status viewer showing a photo with its caption, a reply box and quick reactions"></td>
+    <td><img src="docs/screenshots/settings.png" alt="The Settings section"></td>
+  </tr>
+</table>
+
+## Download
+
+1. Download `Chigosapp-<version>-windows-x64.zip` from the
+   [latest release](https://github.com/Emanuel250YT/chigosapp/releases/latest) and extract it.
+2. Run `chigosapp.exe`. The executable is not signed, so Windows SmartScreen may warn you:
+   choose **More info**, then **Run anyway**.
+3. On your phone, open WhatsApp, go to **Settings > Linked devices > Link a device** and scan the
+   QR code, or choose to link with your phone number and type the code Chigosapp shows.
+
+Needs 64-bit Windows 10 or 11. The Visual C++ runtime is in the zip, so nothing else has to be
+installed. Everything is kept in `%LOCALAPPDATA%\Chigosapp`; closing the window keeps Chigosapp in
+the notification area.
+
+Chigosapp updates itself: it checks the GitHub releases, downloads a newer version and installs it
+only if it carries a valid ed25519 signature by the release key built into Chigosapp. The folder
+has to be writable, so keep it out of `Program Files`.
+
+## Features
+
 
 - Linking as a companion device with a QR code or with a phone number and an 8-character code.
 - History sync: chats, names, unread counts, pins, mutes and archives arrive from the phone and are
@@ -301,9 +387,10 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   and Ctrl+Backspace are the message box's (monospace, delete a word) while something is typed
   in it.
 
-## Run
+## Build from source
 
-Needs Rust 1.95 or newer and the MSVC toolchain on Windows.
+You need Rust 1.95 or newer, Visual Studio 2022 with the C++ tools, and CMake (calls build
+Opus with it, transcripts build whisper.cpp).
 
 ```powershell
 cargo run --release
@@ -417,7 +504,9 @@ another language, without saving it.
 Releases are built, signed and published by GitHub Actions (`.github/workflows/release.yml`) when
 a `v*` tag is pushed:
 
-1. Set the new version in `Cargo.toml` (and run `cargo check` so `Cargo.lock` follows), commit.
+1. Set the new version in `Cargo.toml` (and run `cargo check` so `Cargo.lock` follows), move the
+   notes under `[Unreleased]` in `CHANGELOG.md` to a `## [X.Y.Z] - <date>` heading (they become the
+   release's notes), commit.
 2. Tag the commit `vX.Y.Z` (the workflow refuses a tag that is not `Cargo.toml`'s version) and
    push the tag.
 3. The workflow runs the tests, builds the release executable, packs
@@ -457,6 +546,12 @@ $env:CHIGOSAPP_WHISPER_AUDIO = "<path>\speech.wav"
 cargo test transcribes_a_real_file -- --ignored --nocapture
 ```
 
+## Contributing
+
+Issues and pull requests are welcome; read [CONTRIBUTING.md](CONTRIBUTING.md) first. Report
+security problems privately, as [SECURITY.md](SECURITY.md) explains, and never paste phone
+numbers, QR or pairing codes, or message text anywhere.
+
 ## License
 
 MIT for the code. The icon (`assets/icon.png`, `assets/chigosapp.ico`) is artwork by @you_tonnn
@@ -464,3 +559,5 @@ and is not covered by the MIT license.
 
 `third_party/whisper.cpp/` is whisper.cpp and ggml by the ggml authors, under their own MIT license
 (`third_party/whisper.cpp/LICENSE`).
+
+WhatsApp is a trademark of WhatsApp LLC; this project is not affiliated with it or with Meta.

@@ -555,6 +555,11 @@ fn copy_into(path: &std::path::Path, folder: &std::path::Path) -> std::io::Resul
         .unwrap_or_else(|| "file".to_owned());
     let target = free_name(folder, &name);
     std::fs::copy(path, &target)?;
+    // Windows copies the mark of the web along with the file (an alternate stream); macOS' copy
+    // is not promised to keep extended attributes, so the copy is quarantined itself.
+    if cfg!(target_os = "macos") {
+        crate::session::mark_from_internet(&target);
+    }
     Ok(target)
 }
 

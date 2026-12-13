@@ -112,6 +112,12 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Linux and macOS: the user's home and id (the data folder must be theirs alone), files opened
+# without following links, and macOS' quarantine mark on downloads. Already built by many
+# dependencies.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Elsewhere: the interface's language from the system's locale, and audio messages other than
 # Ogg Opus (MP3, AAC/M4A, WAV), which Windows decodes with Media Foundation.
 [target.'cfg(not(windows))'.dependencies]

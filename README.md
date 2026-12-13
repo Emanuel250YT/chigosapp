@@ -110,6 +110,7 @@ location services falls back as this table says.
 | Voice calls, one to one and in groups | Yes | Yes |
 | Camera, screen sharing and the other side's video in calls | No: voice only, the buttons say why | No: voice only, the buttons say why |
 | Videos, GIFs and PDFs inside the app | "Open in another app" (`xdg-open`) | "Open in another app" (`open`) |
+| Opening a downloaded file | Only when its first bytes match its name's kind (a script named `.pdf` is not opened); otherwise its folder opens | Marked as downloaded (`com.apple.quarantine`), as browsers do, so Gatekeeper checks it |
 | Sending a video or a moving GIF | Sent as a file | Sent as a file |
 | Notifications | The desktop's notifications (D-Bus); a click opens the chat | Notification Center; a click does nothing |
 | Icon that keeps it running when the window closes | On X11, where the panel shows StatusNotifierItem icons (KDE Plasma, or GNOME with the AppIndicator extension, among others). On Wayland, or without such a panel, closing the window quits | Menu bar icon |
@@ -442,9 +443,9 @@ cargo run --release
 ```
 
 Data lives in `%LOCALAPPDATA%\Chigosapp` on Windows, `$XDG_DATA_HOME/chigosapp` (usually
-`~/.local/share/chigosapp`, readable only by you) on Linux and `~/Library/Application
-Support/Chigosapp` on macOS: `session.db` holds the linked-device keys, `messages.db`
-the chats, `media\` the downloads, `stickers\` the stickers made here and the ones the stickers tab
+`~/.local/share/chigosapp`) on Linux and `~/Library/Application Support/Chigosapp` on macOS,
+where it is readable only by you (the app checks that, and does not start without a home
+folder): `session.db` holds the linked-device keys, `messages.db` the chats, `media\` the downloads, `stickers\` the stickers made here and the ones the stickers tab
 downloaded, `update\` a verified new version waiting to be installed, `models\` the speech model
 for transcripts (once you agree to download it), `zoom.txt` and `language.txt` the interface's size
 and language, `settings.json` the Settings section's choices (and the app lock's salted hash),
@@ -521,7 +522,7 @@ another language, without saving it.
 | `src/badge.rs` | The unread count on the taskbar button (a Windows overlay icon), or on the Dock icon on macOS. |
 | `src/status.rs`, `src/ui/status.rs` | Status updates: what one shows, the pane's sections and order, the viewer's place and timing, their downloads; the header button, the Status pane and the full-window viewer. |
 | `src/db/status.rs`, `src/session/status.rs` | The statuses store (apart from the chats; expiry after 24 hours, deletions, LID posters filed under their number) and statuses on the wire: live and history sync, downloads and their recovery, view receipts. |
-| `src/instance.rs`, `src/tray.rs` | One copy at a time (a named mutex and events for "show" and "quit" on Windows; a locked file and a Unix socket in the data folder elsewhere), and the notification-area icon. |
+| `src/instance.rs`, `src/tray.rs` | One copy at a time (a named mutex and events for "show" and "quit" on Windows; a locked file and a Unix socket in `$XDG_RUNTIME_DIR/chigosapp` or the data folder elsewhere), and the notification-area icon. |
 | `src/clipboard.rs` | Clipboard keys; Ctrl+V reads files, pictures and text from the latest copy. |
 | `src/markup.rs` | WhatsApp text formatting and links. |
 | `src/ui/formatting.rs` | The composer's formatting shortcuts, menu and live formatting. |

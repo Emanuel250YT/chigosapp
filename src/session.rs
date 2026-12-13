@@ -2792,12 +2792,54 @@ fn gif_scratch_path() -> Result<PathBuf> {
     Ok(dir.join(format!("{}-{n}.mp4", std::process::id())))
 }
 
-fn mark_from_internet(path: &Path) {
+/// Marks a file as downloaded from the internet, so the system treats it as such when it is
+/// opened: Windows' mark of the web (Office opens it in Protected View, SmartScreen checks
+/// programs) and macOS' quarantine (Gatekeeper checks it). Linux has no such mark; opening a
+/// file there checks its content instead (`crate::app::open_file`).
+pub(crate) fn mark_from_internet(path: &Path) {
     if cfg!(windows) {
         let mut stream = path.as_os_str().to_owned();
         stream.push(":Zone.Identifier");
         let _ = std::fs::write(PathBuf::from(stream), "[ZoneTransfer]\r\nZoneId=3\r\n");
     }
+    #[cfg(target_os = "macos")]
+    if let Err(error) = quarantine(path) {
+        crate::paths::debug_log(&format!("could not quarantine a download: {error}"));
+    }
+}
+
+/// Sets macOS' `com.apple.quarantine` attribute as browsers do ("downloaded, not yet approved",
+/// the time, the app), unless the file already carries one: a copy of a marked file, or one
+/// the person already approved, keeps its own.
+#[cfg(target_os = "macos")]
+fn quarantine(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let value = format!("0081;{seconds:08x};Chigosapp;");
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: both strings are NUL-terminated and live across the call; `value` is read for
+    // `value.len()` bytes only.
+    let done = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            c"com.apple.quarantine".as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            libc::XATTR_CREATE | libc::XATTR_NOFOLLOW,
+        )
+    };
+    if done == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::EEXIST) {
+        return Ok(());
+    }
+    Err(error)
 }
 
 /// The edited content inside an edit, whichever wrapper carried it.
@@ -3330,6 +3372,28 @@ mod tests {
         let mark = std::fs::read_to_string(std::path::PathBuf::from(stream)).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(mark.contains("ZoneId=3"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn downloads_are_quarantined() {
+        let path = std::env::temp_dir().join(format!(
+            "chigosapp-quarantine-test-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&path, "x").unwrap();
+        crate::session::mark_from_internet(&path);
+        // A second mark leaves the first (and anything Gatekeeper added to it) alone.
+        crate::session::mark_from_internet(&path);
+        let shown = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let mark = String::from_utf8_lossy(&shown.stdout);
+        assert!(mark.starts_with("0081;"), "{mark}");
+        assert!(mark.trim_end().ends_with(";Chigosapp;"), "{mark}");
     }
 
     #[test]

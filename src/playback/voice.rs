@@ -387,7 +387,8 @@ fn media_foundation(path: &Path) -> Result<Vec<i16>> {
 }
 
 /// MP3, AAC (also in M4A and MP4 files) and WAV with symphonia's pure-Rust decoders, mixed to
-/// mono and brought to [`RATE`].
+/// mono and brought to [`RATE`] as they decode, so what is kept never depends on the rate the
+/// file states.
 #[cfg(not(windows))]
 fn symphonia(path: &Path) -> Result<Vec<i16>> {
     use symphonia::core::audio::SampleBuffer;
@@ -397,6 +398,8 @@ fn symphonia(path: &Path) -> Result<Vec<i16>> {
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::probe::Hint;
+
+    use crate::playback::sound::{MAX_CHANNELS, RATES, plausible_format};
 
     let file = std::fs::File::open(path).context("open audio")?;
     let stream = MediaSourceStream::new(Box::new(file), Default::default());
@@ -419,13 +422,28 @@ fn symphonia(path: &Path) -> Result<Vec<i16>> {
         .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)
         .context("no sound in this file")?;
     let track_id = track.id;
+    // A rate or channel count no recording uses comes from a broken or hostile header: refuse
+    // it before decoding anything (every decoded block is checked again below).
+    let params = &track.codec_params;
+    if params
+        .sample_rate
+        .is_some_and(|rate| !RATES.contains(&rate))
+    {
+        bail!("unsupported audio sample rate");
+    }
+    if params
+        .channels
+        .is_some_and(|channels| channels.count() > MAX_CHANNELS)
+    {
+        bail!("too many audio channels");
+    }
     let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make(params, &DecoderOptions::default())
         .context("no decoder for this audio")?;
-    let mut rate = track.codec_params.sample_rate.unwrap_or(RATE).max(1);
-    let mut mono: Vec<f32> = Vec::new();
+    let mut output: Option<ToRate> = None;
     let mut buffer: Option<SampleBuffer<f32>> = None;
-    loop {
+    // The output has a fixed ceiling (MAX_SAMPLES at RATE), checked before every block.
+    while !output.as_ref().is_some_and(ToRate::full) {
         let packet = match format.next_packet() {
             Ok(packet) => packet,
             // The end of the file.
@@ -445,8 +463,15 @@ fn symphonia(path: &Path) -> Result<Vec<i16>> {
             Err(error) => return Err(error).context("decode audio"),
         };
         let spec = *decoded.spec();
-        rate = spec.rate.max(1);
-        let channels = spec.channels.count().max(1);
+        let channels = spec.channels.count();
+        if !plausible_format(spec.rate, channels) {
+            bail!("unsupported audio format");
+        }
+        let to_rate = output.get_or_insert_with(|| ToRate::new(spec.rate));
+        // A stream switching rate midway is damaged: keep what came before.
+        if to_rate.from != spec.rate {
+            break;
+        }
         let needed = decoded.capacity() * channels;
         let samples = match &mut buffer {
             Some(samples) if samples.capacity() >= needed => samples,
@@ -454,30 +479,64 @@ fn symphonia(path: &Path) -> Result<Vec<i16>> {
         };
         samples.copy_interleaved_ref(decoded);
         for frame in samples.samples().chunks(channels) {
-            mono.push(frame.iter().sum::<f32>() / frame.len() as f32);
-        }
-        // As long as MAX_SAMPLES at RATE.
-        let most = (MAX_SAMPLES as u64 * u64::from(rate) / u64::from(RATE)) as usize;
-        if mono.len() >= most {
-            mono.truncate(most);
-            break;
+            to_rate.push(frame.iter().sum::<f32>() / frame.len() as f32);
         }
     }
-    if mono.is_empty() {
-        bail!("no sound in this file");
+    match output {
+        Some(output) if !output.pcm.is_empty() => Ok(output.pcm),
+        _ => bail!("no sound in this file"),
     }
-    // To RATE, between neighbouring samples.
-    let step = f64::from(rate) / f64::from(RATE);
-    let count = ((mono.len() as f64 / step) as usize).min(MAX_SAMPLES);
-    Ok((0..count)
-        .map(|i| {
-            let at = i as f64 * step;
-            let index = at as usize;
-            let next = mono[(index + 1).min(mono.len() - 1)];
-            let value = mono[index] + (next - mono[index]) * (at - index as f64) as f32;
-            (value.clamp(-1.0, 1.0) * 32_767.0) as i16
-        })
-        .collect())
+}
+
+/// Brings mono samples at `from` Hz to [`RATE`], between neighbouring samples, one sample at a
+/// time; it keeps at most [`MAX_SAMPLES`], whatever `from` is.
+#[cfg(not(windows))]
+struct ToRate {
+    from: u32,
+    /// Input samples per output sample.
+    step: f64,
+    /// How many input samples came so far.
+    taken: u64,
+    /// The input sample before the next one.
+    last: f32,
+    pcm: Vec<i16>,
+}
+
+#[cfg(not(windows))]
+impl ToRate {
+    fn new(from: u32) -> Self {
+        Self {
+            from,
+            step: f64::from(from) / f64::from(RATE),
+            taken: 0,
+            last: 0.0,
+            pcm: Vec::new(),
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.pcm.len() >= MAX_SAMPLES
+    }
+
+    fn push(&mut self, sample: f32) {
+        let index = self.taken as f64;
+        // The first sample stands alone; any other is joined to the one before it.
+        let last = if self.taken == 0 { sample } else { self.last };
+        loop {
+            // Computed from the count (not summed) so the position does not drift.
+            let at = self.pcm.len() as f64 * self.step;
+            if at > index || self.full() {
+                break;
+            }
+            // Earlier output samples took every position up to the previous input sample, so
+            // `at` lies between it (index - 1) and this one.
+            let along = (at - (index - 1.0)) as f32;
+            let value = last + (sample - last) * along;
+            self.pcm.push((value.clamp(-1.0, 1.0) * 32_767.0) as i16);
+        }
+        self.last = sample;
+        self.taken += 1;
+    }
 }
 
 #[cfg(test)]
@@ -544,6 +603,74 @@ mod tests {
         let seconds = pcm.len() as f64 / f64::from(RATE);
         assert!((seconds - 1.0).abs() < 0.1, "{seconds}");
         assert!(pcm.iter().any(|s| s.unsigned_abs() > 1_000));
+    }
+
+    /// A 16-bit PCM WAV file whose header states `rate` and `channels`, holding `frames` frames
+    /// of a tone.
+    #[cfg(not(windows))]
+    fn wav(rate: u32, channels: u16, frames: u32) -> Vec<u8> {
+        let data_len = frames * u32::from(channels) * 2;
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&rate.wrapping_mul(u32::from(channels) * 2).to_le_bytes());
+        out.extend_from_slice(&(channels * 2).to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames * u32::from(channels) {
+            let value = ((i as f32 * 0.05).sin() * 8_000.0) as i16;
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn hostile_audio_headers_are_refused_before_decoding() {
+        let dir = std::env::temp_dir().join(format!("chigosapp-voice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: Vec<u8>| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        // A sane file decodes: one second at 48 kHz stereo is one second at RATE.
+        let pcm = decode(&file("fine.wav", wav(48_000, 2, 48_000))).unwrap();
+        assert_eq!(pcm.len(), RATE as usize);
+        // A huge stated rate used to lift the length cap with it.
+        let error = decode(&file("fast.wav", wav(4_000_000_000, 1, 1_000))).unwrap_err();
+        assert!(error.to_string().contains("sample rate"), "{error}");
+        // 1 Hz used to stretch a few bytes into the longest output.
+        let error = decode(&file("slow.wav", wav(1, 1, 1_000))).unwrap_err();
+        assert!(error.to_string().contains("sample rate"), "{error}");
+        // More channels than any layout the player knows (symphonia itself takes up to 26).
+        let error = decode(&file("wide.wav", wav(48_000, 16, 100))).unwrap_err();
+        assert!(error.to_string().contains("channels"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn audio_is_brought_to_the_rate_between_neighbours() {
+        let mut down = ToRate::new(48_000);
+        for _ in 0..48_000 {
+            down.push(0.5);
+        }
+        assert_eq!(down.pcm.len(), RATE as usize);
+        // 8 kHz is a third of RATE: two samples give the first, two in between and the second.
+        let mut up = ToRate::new(8_000);
+        up.push(0.0);
+        up.push(0.3);
+        let expected = [0.0, 0.1, 0.2, 0.3].map(|v: f32| (v * 32_767.0) as i16);
+        assert_eq!(up.pcm.len(), expected.len());
+        for (got, want) in up.pcm.iter().zip(expected) {
+            assert!(got.abs_diff(want) <= 1, "{got} vs {want}");
+        }
     }
 
     #[test]

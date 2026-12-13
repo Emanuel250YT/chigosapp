@@ -72,10 +72,12 @@ fn main() -> eframe::Result {
     if demo || demo_login {
         paths::log_to_temp();
     }
-    // Private before anything is written into it: it will hold the linked device's keys.
+    // Found, and private, before anything is written into it: it will hold the linked device's
+    // keys. Without a safe place for them, not starting at all is the safe choice.
     #[cfg(unix)]
-    if !demo && !demo_login {
-        paths::make_data_dir();
+    if let Err(error) = paths::prepare_data_dir(demo || demo_login) {
+        eprintln!("Chigosapp cannot start: {error:#}");
+        std::process::exit(1);
     }
     i18n::start();
     // Release builds have no console: a panic would close the window without a trace.

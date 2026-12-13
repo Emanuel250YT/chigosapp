@@ -1566,8 +1566,13 @@ pub(super) fn save_as(path: &std::path::Path) {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if let Some(target) = rfd::FileDialog::new().set_file_name(name).save_file() {
-        let _ = std::fs::copy(path, target);
+    if let Some(target) = rfd::FileDialog::new().set_file_name(name).save_file()
+        && std::fs::copy(path, &target).is_ok()
+        // Windows copies the mark of the web along with the file (an alternate stream); macOS'
+        // copy is not promised to keep extended attributes, so the copy is quarantined itself.
+        && cfg!(target_os = "macos")
+    {
+        crate::session::mark_from_internet(&target);
     }
 }
 

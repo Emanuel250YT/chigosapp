@@ -1754,25 +1754,103 @@ const SAFE_TO_OPEN: &[&str] = &[
 /// Opens a downloaded file with its usual program when its kind is harmless; otherwise selects it
 /// in the file manager and leaves the decision to the person.
 pub fn open_file(path: &std::path::Path) {
-    if safe_to_open(path) {
-        #[cfg(windows)]
-        let program = "explorer";
-        #[cfg(target_os = "macos")]
-        let program = "open";
-        #[cfg(all(unix, not(target_os = "macos")))]
-        let program = "xdg-open";
-        let mut command = std::process::Command::new(program);
-        command.arg(path);
-        spawn_detached(command);
-    } else {
+    if !opens_directly(path) {
         reveal_file(path);
+        return;
     }
+    // Files kept by versions that did not quarantine downloads yet get the mark before
+    // Gatekeeper sees them (one already marked keeps its own).
+    #[cfg(target_os = "macos")]
+    crate::session::mark_from_internet(path);
+    #[cfg(windows)]
+    let program = "explorer";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let program = "xdg-open";
+    let mut command = std::process::Command::new(program);
+    command.arg(path);
+    spawn_detached(command);
 }
 
 pub fn safe_to_open(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| SAFE_TO_OPEN.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Whether a click hands the file to its usual program. On Linux the kind must also show in the
+/// file's first bytes: `xdg-open` picks the program from the content as well as the name, so a
+/// script or a desktop entry named `.txt` or `.pdf` could otherwise reach a program that runs it.
+fn opens_directly(path: &std::path::Path) -> bool {
+    if !safe_to_open(path) {
+        return false;
+    }
+    if !cfg!(all(unix, not(target_os = "macos"))) {
+        return true;
+    }
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut head = Vec::with_capacity(SNIFFED);
+    let read = std::fs::File::open(path).and_then(|file| {
+        use std::io::Read as _;
+        file.take(SNIFFED as u64).read_to_end(&mut head)
+    });
+    read.is_ok() && content_matches(&extension, &head)
+}
+
+/// How much of a file is read to tell its kind.
+const SNIFFED: usize = 4096;
+
+/// Whether `head`, a file's first bytes (up to [`SNIFFED`]), looks like the kind its
+/// `extension` (lowercase, one of [`SAFE_TO_OPEN`]) names.
+fn content_matches(extension: &str, head: &[u8]) -> bool {
+    let at = |offset: usize, magic: &[u8]| head.get(offset..offset + magic.len()) == Some(magic);
+    // ISO media (MP4, MOV, M4A) starts with a box whose type is one of these.
+    let iso_media = || {
+        [b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"]
+            .iter()
+            .any(|kind| at(4, *kind))
+    };
+    // MPEG audio frames start with eleven set bits.
+    let mpeg_frame = || head.len() >= 2 && head[0] == 0xFF && head[1] & 0xE0 == 0xE0;
+    match extension {
+        "pdf" => at(0, b"%PDF-"),
+        "txt" => plain_text(head),
+        "jpg" | "jpeg" => at(0, &[0xFF, 0xD8, 0xFF]),
+        "png" => at(0, b"\x89PNG\r\n\x1a\n"),
+        "gif" => at(0, b"GIF87a") || at(0, b"GIF89a"),
+        "webp" => at(0, b"RIFF") && at(8, b"WEBP"),
+        "bmp" => at(0, b"BM"),
+        "mp4" | "mov" | "m4a" => iso_media(),
+        "webm" | "mkv" => at(0, &[0x1A, 0x45, 0xDF, 0xA3]),
+        "ogg" | "opus" => at(0, b"OggS"),
+        "mp3" => at(0, b"ID3") || mpeg_frame(),
+        "aac" => at(0, b"ID3") || at(0, b"ADIF") || mpeg_frame(),
+        "wav" => at(0, b"RIFF") && at(8, b"WAVE"),
+        "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" => at(0, b"PK\x03\x04"),
+        _ => false,
+    }
+}
+
+/// Text a text editor would show as such: UTF-8 (the last character may be cut by the read),
+/// no NUL bytes, and not a script (`#!`) or a desktop entry, which desktops may offer to run,
+/// nor markup (`<`: HTML, SVG, XML), which would go to a browser instead.
+fn plain_text(head: &[u8]) -> bool {
+    let utf8 = match std::str::from_utf8(head) {
+        Ok(_) => true,
+        Err(error) => error.error_len().is_none(),
+    };
+    let head = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    utf8 && !head.contains(&0)
+        && !head.starts_with(b"#!")
+        && !head.trim_ascii_start().starts_with(b"<")
+        && !head
+            .windows(b"[Desktop Entry]".len())
+            .any(|w| w == b"[Desktop Entry]")
 }
 
 /// Opens the file's folder in the file manager, with the file selected where the system can.
@@ -1891,5 +1969,55 @@ mod tests {
         ] {
             assert!(!super::safe_to_open(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn files_open_only_when_their_content_matches_their_name() {
+        use crate::app::content_matches;
+
+        let mp4 = b"\0\0\0\x20ftypisom\0\0\x02\0";
+        let wav = b"RIFF\x24\0\0\0WAVEfmt ";
+        for (extension, head) in [
+            ("pdf", &b"%PDF-1.7\n"[..]),
+            ("txt", "Hola, ¿qué tal?\n".as_bytes()),
+            ("txt", b""),
+            ("jpg", b"\xFF\xD8\xFF\xE0\0\x10JFIF"),
+            ("png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"),
+            ("gif", b"GIF89a\x01\0\x01\0"),
+            ("webp", b"RIFF\x24\0\0\0WEBPVP8 "),
+            ("mp4", mp4),
+            ("m4a", mp4),
+            ("mkv", b"\x1A\x45\xDF\xA3\x9F"),
+            ("ogg", b"OggS\0\x02"),
+            ("mp3", b"ID3\x04\0"),
+            ("mp3", b"\xFF\xFB\x90\x64"),
+            ("wav", wav),
+            ("docx", b"PK\x03\x04\x14\0"),
+        ] {
+            assert!(content_matches(extension, head), "{extension}");
+        }
+        for (extension, head) in [
+            // A shell script or a desktop entry in disguise.
+            ("txt", &b"#!/bin/sh\nrm -rf ~\n"[..]),
+            ("pdf", b"#!/bin/sh\n"),
+            ("txt", b"\xEF\xBB\xBF#!/usr/bin/env python3\n"),
+            ("txt", b"[Desktop Entry]\nType=Application\nExec=sh -c x\n"),
+            ("pdf", b"[Desktop Entry]\nExec=x\n"),
+            // A web page named as text would open in the browser.
+            ("txt", b"\n  <html><script>alert(1)</script>"),
+            // An ELF program under harmless names.
+            ("txt", b"\x7FELF\x02\x01\x01\0"),
+            ("png", b"\x7FELF\x02\x01\x01\0"),
+            ("mp4", b"\x7FELF\x02\x01\x01\0"),
+            // Another harmless kind than the name says is still not what was asked for.
+            ("jpg", b"\x89PNG\r\n\x1a\n"),
+            ("wav", b"RIFF\x24\0\0\0WEBPVP8 "),
+            ("pdf", b""),
+            ("exe", b"MZ\x90\0"),
+        ] {
+            assert!(!content_matches(extension, head), "{extension}: {head:?}");
+        }
+        // A UTF-8 character cut by the read is still text.
+        assert!(content_matches("txt", &"añ".as_bytes()[..2]));
     }
 }

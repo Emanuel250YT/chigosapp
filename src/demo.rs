@@ -2,6 +2,7 @@
 
 pub mod business;
 mod calls;
+mod channels;
 pub mod docs;
 mod lists;
 mod status;
@@ -845,6 +846,7 @@ pub fn fill(db: &Db) {
     lists::fill(db);
     calls::fill(db);
     business::fill(db);
+    channels::fill(db);
 }
 
 /// Puts the window in the state screenshots show: linked, a chat open, someone typing.
@@ -861,7 +863,8 @@ pub fn fill(db: &Db) {
 /// `update-downloading` show an update ready or on its way (see `crate::ui::updates::demo`).
 /// `voice-record` records a voice message for Mamá, `voice-group` shows voice messages and an
 /// audio file in the football group, `voice-transcript` a transcript and one being made,
-/// `voice-model` the speech model question. `me` opens your profile page.
+/// `voice-model` the speech model question. `me` opens your profile page. `channels` and the
+/// `channel-*` scenes show the Channels section (see `channels::enter`).
 pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.demo = true;
     // Screenshots at the normal size, unless CHIGOSAPP_DEMO_ZOOM asks for another.
@@ -926,6 +929,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         Some(scene) if scene.starts_with("business") || scene == "quick-reply-picker" => {
             business::enter(app, ctx, scene)
         }
+        Some(scene) if scene.starts_with("channel") => channels::enter(app, ctx, scene),
         Some("status") => status::pane(app),
         Some("me") => app.open_my_profile(),
         Some("status-viewer") => status::viewer(app),

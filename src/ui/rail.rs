@@ -71,6 +71,7 @@ pub fn sync(app: &mut App) {
 pub fn show(app: &mut App, ui: &mut Ui) {
     sync(app);
     crate::calls::refresh(app);
+    crate::ui::channels::follow_section(app, ui.ctx());
     let full = ui.max_rect();
     ui.painter().vline(
         full.right() - 0.5,
@@ -82,7 +83,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let unread_chats = app
         .chats
         .iter()
-        .filter(|c| !c.archived && c.unread > 0)
+        .filter(|c| !c.archived && c.unread > 0 && !crate::channels::is_channel(&c.id))
         .count() as u32;
     let unread_archived = app
         .chats
@@ -120,7 +121,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             Section::Channels,
             Icon::Glyph(glyph::CHANNELS),
             t!("Channels"),
-            Badge::None,
+            if crate::ui::channels::has_news(app) {
+                Badge::Dot
+            } else {
+                Badge::None
+            },
         ),
         (
             Section::Communities,

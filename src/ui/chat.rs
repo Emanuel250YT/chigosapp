@@ -47,7 +47,13 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             .resizable(false)
             .show_separator_line(false)
             .frame(fill(theme::LIST))
-            .show(ui, |ui| crate::ui::profile::panel(app, ui, &chat, &title));
+            .show(ui, |ui| {
+                if chat.kind == ChatKind::Channel {
+                    crate::ui::channels::info(app, ui, &chat, &title);
+                } else {
+                    crate::ui::profile::panel(app, ui, &chat, &title);
+                }
+            });
     } else if app
         .message_search
         .as_ref()
@@ -266,7 +272,7 @@ fn subtitle(app: &App, chat: &Chat) -> Option<(String, Color32)> {
     }
     match chat.kind {
         ChatKind::Group => Some((t!("Group").to_owned(), theme::MUTED)),
-        ChatKind::Channel => Some((t!("Channel").to_owned(), theme::MUTED)),
+        ChatKind::Channel => Some((crate::ui::channels::subtitle(app, &chat.id), theme::MUTED)),
         ChatKind::Broadcast => None,
         ChatKind::Direct => match app.presence.get(&chat.id) {
             Some((true, _)) => Some((t!("online").to_owned(), theme::ACCENT)),
@@ -631,7 +637,8 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         Body::Poll { question, options } => {
             let mut text = format!("📊 *{question}*");
             for option in options {
-                text.push_str(&format!("\n○ {option}"));
+                let votes = crate::ui::channels::poll_votes(app, m, option);
+                text.push_str(&format!("\n○ {option}{votes}"));
             }
             (Some(text), theme::TEXT, false)
         }
@@ -800,7 +807,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
     width = width.max(60.0);
     let bubble_size = vec2(width + pad.x * 2.0, height);
 
-    let has_reactions = !m.reactions.is_empty();
+    let has_reactions = !m.reactions.is_empty() || crate::ui::channels::has_counts(app, m);
     let reactions_h = if has_reactions { 20.0 } else { 0.0 };
     let (row_rect, _) =
         ui.allocate_exact_size(vec2(available, bubble_size.y + reactions_h), Sense::hover());
@@ -1017,7 +1024,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         );
     }
 
-    if has_reactions {
+    if has_reactions && !crate::ui::channels::counts_pill(app, ui, m, rect, outgoing) {
         reactions_pill(app, ui, m, rect, outgoing);
     }
 
@@ -1470,7 +1477,8 @@ fn reactions_pill(app: &App, ui: &Ui, m: &Message, bubble: Rect, outgoing: bool)
 }
 
 fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
-    if !matches!(m.body, Body::Deleted) {
+    // A channel update takes reactions only (no replies), counted by the channel.
+    if !matches!(m.body, Body::Deleted) && !crate::ui::channels::reaction_row(app, ui, m) {
         ui.horizontal(|ui| {
             let mine = m
                 .reactions
@@ -1548,7 +1556,10 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
         }
     }
     crate::ui::stickers::menu_entry(app, ui, m);
-    crate::ui::pins::menu_entry(app, ui, m);
+    // Channel updates cannot be pinned.
+    if !crate::channels::is_channel(&m.chat) {
+        crate::ui::pins::menu_entry(app, ui, m);
+    }
     crate::ui::voice::menu_entry(app, ui, m);
     ui.separator();
     let when = Local
@@ -1593,6 +1604,9 @@ pub(crate) fn composer_id(chat_id: &str) -> egui::Id {
 }
 
 fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
+    if crate::ui::channels::footer(app, ui, chat_id) {
+        return;
+    }
     // Escape closes the expressions panel first, then the reply, and only then the pending
     // files (the viewer, drawn over everything, takes it before all of them).
     if app.expressions.is_open_in(chat_id)

@@ -914,6 +914,8 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
         .chats
         .iter()
         .enumerate()
+        // Channels have a section of their own.
+        .filter(|(_, chat)| chat.kind != ChatKind::Channel)
         .filter(|(_, chat)| match app.filter {
             Filter::All => !chat.archived,
             Filter::Unread => !chat.archived && chat.unread > 0,

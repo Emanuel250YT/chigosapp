@@ -31,6 +31,7 @@ use crate::share::{Card, Place};
 mod autodownload;
 mod business;
 mod calls;
+mod channels;
 mod chat_actions;
 mod lists;
 mod pins;
@@ -154,6 +155,8 @@ pub enum Command {
     Calls(crate::calls::CallsCommand),
     /// The business tools: profile, catalog, orders, quick replies.
     Business(crate::business::BusinessCommand),
+    /// Channels: reading them when the section opens, and what the person does to one.
+    Channels(crate::channels::ChannelCommand),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -173,6 +176,14 @@ impl Command {
                 | Command::Status(_)
         ) || matches!(self, Command::Voice(voice) if voice.is_background())
             || matches!(self, Command::Business(business) if business.is_background())
+            || matches!(
+                self,
+                Command::Channels(
+                    crate::channels::ChannelCommand::Refresh
+                        | crate::channels::ChannelCommand::Open(_)
+                        | crate::channels::ChannelCommand::Live(_)
+                )
+            )
     }
 }
 
@@ -297,6 +308,7 @@ pub enum Event {
     Calls(crate::calls::CallsEvent),
     /// The business tools' answers and changes.
     Business(crate::business::BusinessEvent),
+    Channels(crate::channels::ChannelEvent),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1134,6 +1146,7 @@ impl Ingest {
             }
             Event_::CallLogSync(sync) => self.call_log_synced(client, sync).await,
             Event_::CallLogHistory(history) => self.call_log_history(client, history).await,
+            Event_::NewsletterLiveUpdate(update) => self.channel_counts(update),
             Event_::PictureUpdate(update) => {
                 let jid = self.chat_key(client, &update.jid).await;
                 let _ = std::fs::remove_file(avatar_dir().join(avatar_file(&jid)));
@@ -1357,6 +1370,9 @@ impl Ingest {
                     }
                     Ok(inserted)
                 })?;
+                if let Some(server_id) = info.newsletter_server_id {
+                    self.note_channel_update(&chat, &id, server_id);
+                }
                 if inserted && let Some(stored) = self.db.message(&chat, &id)? {
                     self.out.send(Event::Message(Box::new(stored)));
                 }
@@ -1647,7 +1663,8 @@ impl Ingest {
             Command::MarkRead { chat, messages } => {
                 self.db.write(|b| b.clear_unread(&chat))?;
                 self.out.send(Event::ChatChanged);
-                if messages.is_empty() {
+                // Channel updates are read here only: nothing goes out for them.
+                if messages.is_empty() || ChatKind::of(&chat) == ChatKind::Channel {
                     return Ok(());
                 }
                 let jid: Jid = chat.parse().context("chat id")?;
@@ -1763,6 +1780,7 @@ impl Ingest {
             }
             Command::Voice(command) => self.voice_command(client, command).await,
             Command::Business(command) => self.business_command(client, command).await,
+            Command::Channels(command) => self.channel_command(client, command).await,
             Command::StickerSound { chat, id } => {
                 let result = self
                     .sticker_sound(client, &chat, &id)
@@ -2417,6 +2435,9 @@ impl Ingest {
                 .lookup(ProfilePictureRequest::new(target, kind))
                 .await
         };
+        if ChatKind::of(chat) == ChatKind::Channel {
+            return self.channel_picture_url(chat);
+        }
         if ChatKind::of(chat) != ChatKind::Group {
             return Ok(ask(ProfilePictureTarget::Contact(jid))
                 .await?

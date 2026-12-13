@@ -202,6 +202,8 @@ pub struct App {
     pub pins: crate::pins::PinBar,
     /// The Calls section: the call history and its panels.
     pub calls: crate::calls::CallsState,
+    /// The channels section: followed channels, suggestions, the directory and the forms.
+    pub channels: crate::channels::Channels,
     /// The language picked on the profile page; `None` follows Windows' (`crate::i18n`).
     pub language: Option<crate::i18n::Language>,
     /// The business tools: the account's kind, their pages and quick replies.
@@ -419,6 +421,7 @@ impl App {
             lists: Default::default(),
             pins: Default::default(),
             calls: Default::default(),
+            channels: Default::default(),
             language: crate::i18n::chosen(),
             business: Default::default(),
         };
@@ -539,7 +542,7 @@ impl App {
         self.recount_community_pictures();
     }
 
-    fn reload_soon(&mut self) {
+    pub(crate) fn reload_soon(&mut self) {
         if self.reload_due.is_none() {
             self.reload_due = Some(Instant::now() + Duration::from_millis(250));
         }
@@ -736,6 +739,7 @@ impl App {
             Event::Pins(chat) => self.pins.changed(chat.as_deref()),
             Event::Calls(event) => crate::calls::event(self, event),
             Event::Business(event) => self.business_event(event),
+            Event::Channels(event) => self.channel_event(ctx, event),
         }
     }
 
@@ -751,7 +755,9 @@ impl App {
                 .iter()
                 .find(|c| c.id == message.chat)
                 .is_some_and(|c| c.is_muted(paths::now_secs()));
-            if !self.focused && !muted {
+            // Channel updates do not call for attention, as on the phone.
+            let channel = crate::channels::is_channel(&message.chat);
+            if !self.focused && !muted && !channel {
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                     egui::UserAttentionType::Informational,
                 ));
@@ -1309,9 +1315,12 @@ impl App {
 
     pub fn chat_title(&self, chat: &Chat) -> String {
         match chat.kind {
-            ChatKind::Group | ChatKind::Channel => {
-                chat.name.clone().unwrap_or_else(|| t!("Group").to_owned())
-            }
+            ChatKind::Group => chat.name.clone().unwrap_or_else(|| t!("Group").to_owned()),
+            ChatKind::Channel => chat
+                .name
+                .clone()
+                .or_else(|| self.channels.get(&chat.id).map(|c| c.name.clone()))
+                .unwrap_or_else(|| t!("Channel").to_owned()),
             ChatKind::Broadcast => chat
                 .name
                 .clone()
@@ -1518,7 +1527,7 @@ impl App {
         let unread: u32 = self
             .chats
             .iter()
-            .filter(|c| !c.archived && !c.is_muted(now))
+            .filter(|c| !c.archived && !c.is_muted(now) && !crate::channels::is_channel(&c.id))
             .map(|c| c.unread)
             .sum();
         if let Some(tray) = &mut self.tray {

@@ -12,6 +12,7 @@ mod badge;
 mod business;
 mod call;
 mod calls;
+mod channels;
 mod clipboard;
 mod convert;
 mod db;

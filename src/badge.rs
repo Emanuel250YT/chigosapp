@@ -1,7 +1,9 @@
 //! The number of unread messages on the app's taskbar button: a small round badge Windows draws
 //! over the icon (an overlay icon, `ITaskbarList3::SetOverlayIcon`), like the phone's app icon.
+//! On macOS the Dock draws it (the Dock tile's badge label); Linux has no common place for it.
 
 /// What the badge says: nothing for 0, the count up to 99, then "99+".
+#[cfg(any(windows, target_os = "macos", test))]
 pub fn label(unread: u32) -> Option<String> {
     match unread {
         0 => None,
@@ -12,6 +14,7 @@ pub fn label(unread: u32) -> Option<String> {
 
 /// The badge drawn at `side` pixels: a green circle (the app's unread colour) with the count in
 /// dark bold digits, as in the chat list.
+#[cfg(any(windows, test))]
 pub fn draw(text: &str, side: u32) -> image::RgbaImage {
     use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 
@@ -77,10 +80,15 @@ pub fn draw(text: &str, side: u32) -> image::RgbaImage {
     image
 }
 
-/// Windows' bold UI font, read once from the system's font folder.
+/// Windows' bold UI font, read once from the system's font folder. Elsewhere the app draws no
+/// badge (the test then checks only the circle).
+#[cfg(any(windows, test))]
 fn font() -> Option<std::sync::Arc<Vec<u8>>> {
     static FONT: std::sync::OnceLock<Option<std::sync::Arc<Vec<u8>>>> = std::sync::OnceLock::new();
     FONT.get_or_init(|| {
+        if !cfg!(windows) {
+            return None;
+        }
         let windows = std::env::var_os("WINDIR").map_or_else(
             || std::path::PathBuf::from("C:\\Windows"),
             std::path::PathBuf::from,
@@ -213,11 +221,44 @@ mod imp {
     }
 }
 
-/// Elsewhere there is no taskbar badge.
-#[cfg(not(windows))]
+/// The Dock icon's badge. The Dock tile belongs to the app rather than the window, and AppKit
+/// wants it touched on the main thread, where eframe runs the window's code.
+#[cfg(target_os = "macos")]
+pub struct Badge {
+    shown: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl Badge {
+    pub fn new(_window: isize) -> Option<Self> {
+        objc2::MainThreadMarker::new()?;
+        Some(Self { shown: None })
+    }
+
+    pub fn set(&mut self, unread: u32) {
+        let text = label(unread);
+        if text == self.shown {
+            return;
+        }
+        let Some(main_thread) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        let tile = objc2_app_kit::NSApplication::sharedApplication(main_thread).dockTile();
+        let text_ns = text.as_deref().map(objc2_foundation::NSString::from_str);
+        tile.setBadgeLabel(text_ns.as_deref());
+        self.shown = text;
+    }
+
+    pub fn forget(&mut self) {
+        self.set(0);
+    }
+}
+
+/// Linux has no common place for an unread count on the app's icon.
+#[cfg(all(unix, not(target_os = "macos")))]
 pub struct Badge;
 
-#[cfg(not(windows))]
+#[cfg(all(unix, not(target_os = "macos")))]
 impl Badge {
     pub fn new(_window: isize) -> Option<Self> {
         None

@@ -415,8 +415,9 @@ pub fn next_minor() -> String {
 
 /// Release builds update themselves; builds from source do not: debug builds, and executables
 /// inside a Cargo target folder (it holds a CACHEDIR.TAG), which `cargo build` replaces anyway.
+/// Only on Windows: the releases and their signatures are made for Windows alone.
 fn updates_itself(exe: &Path) -> bool {
-    !cfg!(debug_assertions) && !in_cargo_target(exe)
+    cfg!(windows) && !cfg!(debug_assertions) && !in_cargo_target(exe)
 }
 
 fn in_cargo_target(exe: &Path) -> bool {

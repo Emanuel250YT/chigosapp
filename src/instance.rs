@@ -3,7 +3,8 @@
 //! brings the running window back, also from the notification area, and leaves. `--quit` asks
 //! the running copy to quit and waits until it has saved everything.
 //!
-//! A named mutex marks the running copy; named events carry the requests between copies.
+//! On Windows a named mutex marks the running copy and named events carry the requests between
+//! copies; on Linux and macOS a file lock and a Unix socket do the same.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -35,6 +36,7 @@ pub fn mark_quitting() {
 
 /// The names of one scope's mutex and events. The demo has a scope of its own, so trying it
 /// never touches the real app.
+#[cfg(windows)]
 struct Names {
     instance: String,
     show: String,
@@ -42,6 +44,7 @@ struct Names {
     quit: String,
 }
 
+#[cfg(windows)]
 impl Names {
     fn of(scope: &str) -> Self {
         // `Local\`: this Windows session only, like the per-user data folder.
@@ -250,28 +253,232 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
-pub use other::{Guard, claim, listen, quit_running};
+#[cfg(unix)]
+pub use unix::{Guard, claim, listen, quit_running};
 
-/// Elsewhere there is no notification-area handoff yet: every launch runs.
-#[cfg(not(windows))]
-mod other {
-    use super::{Claim, Sender, Signal};
+/// Linux and macOS: a lock on `<scope>.lock` marks the running copy (the system lets it go when
+/// the process ends, even by a crash), and `<scope>.sock`, a Unix socket beside it, carries the
+/// requests between copies: a line `show` (answered `shown`) or `quit`.
+#[cfg(unix)]
+mod unix {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
-    pub struct Guard;
+    use crate::instance::{Claim, QUITTING, Sender, Signal};
+    use crate::paths;
 
-    pub fn claim(_scope: &str) -> Claim {
-        Claim::First(Guard)
+    /// How long a launch waits for the running copy to bring its window back.
+    const SHOW_ANSWER: Duration = Duration::from_secs(3);
+    /// How long a copy on its way out may take to save its session and stores.
+    const LEAVING: Duration = Duration::from_secs(45);
+    /// How often a waiting launch tries the lock again.
+    const POLL: Duration = Duration::from_millis(100);
+
+    /// The socket the running copy listens on, bound when it took the lock so a launch's request
+    /// made before the window is up already waits there; [`listen`] takes it over.
+    static LISTENER: Mutex<Option<UnixListener>> = Mutex::new(None);
+
+    /// Holds the lock (and with it the socket's path) until the app has saved everything; dropped
+    /// at the very end of `main`.
+    pub struct Guard {
+        lock: Option<std::fs::File>,
+        socket: Option<PathBuf>,
     }
 
-    pub fn listen(_scope: &str, _ctx: egui::Context, _signals: Sender<Signal>) {}
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(socket) = self.socket.take() {
+                let _ = std::fs::remove_file(socket);
+            }
+            // Closing the file lets the lock go.
+            self.lock.take();
+        }
+    }
 
-    pub fn quit_running(_scope: &str) -> bool {
-        true
+    /// The scope's files: in the data folder, or the temporary folder for the demo, which never
+    /// touches a real session's folder.
+    fn files(scope: &str) -> (PathBuf, PathBuf) {
+        let dir = if paths::demo_run() {
+            std::env::temp_dir().join("chigosapp-demo")
+        } else {
+            paths::data_dir()
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        (
+            dir.join(format!("{scope}.lock")),
+            dir.join(format!("{scope}.sock")),
+        )
+    }
+
+    fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+    }
+
+    enum Lock {
+        Taken,
+        /// Another copy holds it.
+        Held,
+        /// The file system does not lock files (some network ones): nothing can be told.
+        Unsupported,
+    }
+
+    /// Takes the lock within `wait`.
+    fn take(file: &std::fs::File, wait: Duration) -> Lock {
+        let until = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Lock::Taken,
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(POLL);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Lock::Held,
+                Err(std::fs::TryLockError::Error(error)) => {
+                    paths::debug_log(&format!("instance: no lock: {error}"));
+                    return Lock::Unsupported;
+                }
+            }
+        }
+    }
+
+    /// Sends one request and reads the one-line answer, if any comes within `wait`.
+    fn ask(socket: &Path, request: &str, wait: Duration) -> Option<String> {
+        let mut stream = UnixStream::connect(socket).ok()?;
+        stream.set_read_timeout(Some(wait)).ok()?;
+        stream.set_write_timeout(Some(wait)).ok()?;
+        stream.write_all(format!("{request}\n").as_bytes()).ok()?;
+        let mut answer = String::new();
+        BufReader::new(stream).read_line(&mut answer).ok()?;
+        Some(answer.trim().to_owned()).filter(|answer| !answer.is_empty())
+    }
+
+    /// Becomes the running copy: binds the socket, replacing one a crashed copy left behind.
+    fn first(lock: std::fs::File, socket: PathBuf) -> Claim {
+        let _ = std::fs::remove_file(&socket);
+        match UnixListener::bind(&socket) {
+            Ok(listener) => {
+                *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
+                Claim::First(Guard {
+                    lock: Some(lock),
+                    socket: Some(socket),
+                })
+            }
+            Err(error) => {
+                paths::debug_log(&format!("instance: no socket: {error}"));
+                Claim::First(Guard {
+                    lock: Some(lock),
+                    socket: None,
+                })
+            }
+        }
+    }
+
+    pub fn claim(scope: &str) -> Claim {
+        let (lock_path, socket) = files(scope);
+        let lock = match open_lock(&lock_path) {
+            Ok(lock) => lock,
+            Err(error) => {
+                // Without the lock there is no way to tell; run rather than refuse to start.
+                paths::debug_log(&format!("instance: no lock file: {error}"));
+                return Claim::First(Guard {
+                    lock: None,
+                    socket: None,
+                });
+            }
+        };
+        let held = take(&lock, Duration::ZERO);
+        if matches!(held, Lock::Taken) {
+            return first(lock, socket);
+        }
+        // Held, or no lock to go by: a running copy answers on the socket.
+        if ask(&socket, "show", SHOW_ANSWER).as_deref() == Some("shown") {
+            return Claim::Shown;
+        }
+        if matches!(held, Lock::Unsupported) {
+            return first(lock, socket);
+        }
+        // No answer: it is on its way out. Take its place once it has saved everything.
+        paths::debug_log("instance: the running copy is quitting; waiting for it");
+        match take(&lock, LEAVING) {
+            Lock::Held => Claim::Busy,
+            Lock::Taken | Lock::Unsupported => first(lock, socket),
+        }
+    }
+
+    /// Hands the other launches' requests to the window, waking it even while it is hidden.
+    pub fn listen(_scope: &str, ctx: egui::Context, signals: Sender<Signal>) {
+        let Some(listener) = LISTENER.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("chigosapp-instance".into())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else {
+                        continue;
+                    };
+                    let _ = stream.set_read_timeout(Some(SHOW_ANSWER));
+                    let mut request = String::new();
+                    let Ok(reader) = stream.try_clone() else {
+                        continue;
+                    };
+                    if BufReader::new(reader).read_line(&mut request).is_err() {
+                        continue;
+                    }
+                    let signal = match request.trim() {
+                        "show" => {
+                            if QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+                                // The launch waits for this copy to leave and starts in its place.
+                                continue;
+                            }
+                            let _ = stream.write_all(b"shown\n");
+                            Signal::Show
+                        }
+                        "quit" => {
+                            let _ = stream.write_all(b"quitting\n");
+                            Signal::Quit
+                        }
+                        _ => continue,
+                    };
+                    if signals.send(signal).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        if let Err(error) = spawned {
+            paths::debug_log(&format!("instance: no listener: {error}"));
+        }
+    }
+
+    /// Asks the running copy to quit and waits until it has. True when none runs any more.
+    pub fn quit_running(scope: &str) -> bool {
+        let (lock_path, socket) = files(scope);
+        let Ok(lock) = open_lock(&lock_path) else {
+            return false;
+        };
+        match take(&lock, Duration::ZERO) {
+            Lock::Taken => true,
+            Lock::Held => {
+                let _ = ask(&socket, "quit", SHOW_ANSWER);
+                matches!(take(&lock, LEAVING), Lock::Taken)
+            }
+            // Nothing to wait on: ask, and take the answer as done.
+            Lock::Unsupported => {
+                let _ = ask(&socket, "quit", SHOW_ANSWER);
+                true
+            }
+        }
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

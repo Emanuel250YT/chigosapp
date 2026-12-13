@@ -72,6 +72,11 @@ fn main() -> eframe::Result {
     if demo || demo_login {
         paths::log_to_temp();
     }
+    // Private before anything is written into it: it will hold the linked device's keys.
+    #[cfg(unix)]
+    if !demo && !demo_login {
+        paths::make_data_dir();
+    }
     i18n::start();
     // Release builds have no console: a panic would close the window without a trace.
     let default_hook = std::panic::take_hook();
@@ -245,7 +250,11 @@ fn main() -> eframe::Result {
             app.no_focus = args.iter().any(|a| a == "--no-focus");
             if background {
                 let (signals, receiver) = std::sync::mpsc::channel();
-                app.tray = tray::Tray::new(&cc.egui_ctx, signals.clone());
+                // A Wayland window can neither hide nor come back from minimized by itself, so
+                // the icon could never bring it back: there closing the window quits.
+                if !on_wayland(cc) {
+                    app.tray = tray::Tray::new(&cc.egui_ctx, signals.clone());
+                }
                 let window = window_handle(cc);
                 app.badge = window.and_then(badge::Badge::new);
                 if let Some(window) = window {
@@ -310,13 +319,22 @@ async fn probe_qr() -> anyhow::Result<()> {
     }
 }
 
-/// The main window's native handle (an HWND on Windows), for its taskbar button.
+/// The main window's native handle (an HWND on Windows, its NSView on macOS), for its taskbar
+/// button or Dock icon.
 fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match cc.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        RawWindowHandle::AppKit(handle) => Some(handle.ns_view.as_ptr() as isize),
         _ => None,
     }
+}
+
+/// Whether the window is a Wayland one (not X11, also not through XWayland).
+fn on_wayland(cc: &eframe::CreationContext<'_>) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    cc.window_handle()
+        .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
 }
 
 /// The window and taskbar icon, decoded from the PNG built into the executable.

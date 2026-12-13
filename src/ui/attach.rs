@@ -719,6 +719,13 @@ fn status(
                         });
                     });
                 }
+                (_, Some(Fix::Unavailable)) => {
+                    status_icon(ui, glyph::MAP_PIN, theme::MUTED);
+                    ui.vertical(|ui| {
+                        strong(ui, t!("Paste a map link or coordinates below"));
+                        muted(ui, t!("Finding your position works on Windows only."));
+                    });
+                }
                 (_, Some(Fix::Failed(why))) => {
                     status_icon(ui, glyph::ERROR, theme::YELLOW);
                     ui.vertical(|ui| {

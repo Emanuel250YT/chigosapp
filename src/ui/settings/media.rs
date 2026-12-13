@@ -19,6 +19,8 @@ const UNSEEN: Duration = Duration::from_millis(1500);
 /// The devices on this computer, listed off the window's thread.
 #[derive(Clone, Default)]
 struct Devices {
+    // Cameras are listed on Windows only.
+    #[cfg_attr(not(windows), allow(dead_code))]
     cameras: Vec<String>,
     /// (cpal device id, name)
     microphones: Vec<(String, String)>,
@@ -34,10 +36,15 @@ fn list() -> Devices {
             .filter_map(|device| Some((device.id().ok()?.to_string(), device.to_string())))
             .collect()
     };
+    // Cameras are read through Media Foundation, which only Windows has.
+    #[cfg(windows)]
+    let cameras = crate::video::camera::cameras()
+        .map(|cameras| cameras.into_iter().map(|c| c.name).collect())
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let cameras = Vec::new();
     Devices {
-        cameras: crate::video::camera::cameras()
-            .map(|cameras| cameras.into_iter().map(|c| c.name).collect())
-            .unwrap_or_default(),
+        cameras,
         microphones: named(
             host.input_devices()
                 .map(Iterator::collect)
@@ -182,6 +189,7 @@ impl Drop for Meter {
 }
 
 /// The camera's preview while its test runs.
+#[cfg(windows)]
 struct CameraTest {
     seen: Seen,
     frames: crate::video::call::PeerFrames,
@@ -189,6 +197,7 @@ struct CameraTest {
     failed: Arc<AtomicBool>,
 }
 
+#[cfg(windows)]
 impl CameraTest {
     fn start(ctx: &egui::Context) -> Self {
         let seen = Seen::new();
@@ -261,6 +270,7 @@ impl CameraTest {
     }
 }
 
+#[cfg(windows)]
 impl Drop for CameraTest {
     fn drop(&mut self) {
         self.seen.stop();
@@ -272,6 +282,7 @@ pub struct MediaPage {
     listing: Option<Receiver<Devices>>,
     devices: Option<Devices>,
     meter: Option<Meter>,
+    #[cfg(windows)]
     camera: Option<CameraTest>,
 }
 
@@ -279,13 +290,16 @@ impl MediaPage {
     /// Lists the devices afresh; tests start off.
     pub fn opened(&mut self) {
         self.meter = None;
-        self.camera = None;
+        #[cfg(windows)]
+        {
+            self.camera = None;
+        }
         self.devices = None;
         self.listing = None;
     }
 }
 
-/// A dropdown of devices: Windows' default first, then each by name. `picked` is the stored
+/// A dropdown of devices: the system's default first, then each by name. `picked` is the stored
 /// choice; returns the new one when another was picked (`Some(None)`: the default).
 fn device_choice(
     ui: &mut Ui,
@@ -296,7 +310,11 @@ fn device_choice(
     picked: Option<&str>,
     loading: bool,
 ) -> Option<Option<String>> {
-    let mut choices = vec![(0usize, t!("Windows default").to_owned())];
+    #[cfg(windows)]
+    let default = t!("Windows default");
+    #[cfg(not(windows))]
+    let default = t!("System default");
+    let mut choices = vec![(0usize, default.to_owned())];
     choices.extend(
         devices
             .iter()
@@ -363,64 +381,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         let devices = page.devices.clone().unwrap_or_default();
 
         // ---- Camera
-        widgets::heading(ui, t!("Camera"));
-        let cameras: Vec<(String, String)> = devices
-            .cameras
-            .iter()
-            .map(|name| (name.clone(), name.clone()))
-            .collect();
-        let picked = crate::settings::with(|s| s.camera.clone());
-        if let Some(camera) = device_choice(
-            ui,
-            "camera",
-            t!("Camera"),
-            t!("Used for video calls."),
-            &cameras,
-            picked.as_deref(),
-            loading,
-        ) {
-            crate::settings::change(|s| s.camera = camera);
-            page.camera = None;
-        }
-        ui.add_space(4.0);
-        let testing = page.camera.is_some();
-        if widgets::button(
-            ui,
-            if testing {
-                t!("Stop camera")
-            } else {
-                t!("Test camera")
-            },
-        )
-        .clicked()
-        {
-            page.camera = if testing || demo {
-                None
-            } else {
-                Some(CameraTest::start(&ctx))
-            };
-        }
-        if let Some(test) = &mut page.camera {
-            test.seen.touch();
-            ui.add_space(10.0);
-            let width = ui.available_width().min(360.0);
-            let (rect, _) = ui.allocate_exact_size(vec2(width, width * 9.0 / 16.0), Sense::hover());
-            ui.painter().rect_filled(rect, 12.0, theme::BAR);
-            if test.failed.load(Ordering::Relaxed) {
-                widgets_center(ui, rect, t!("The camera could not start."));
-            } else if let Some(texture) = test.texture(&ctx) {
-                let size = texture.resolution_vec2();
-                // Fit inside, mirrored like a mirror.
-                let scale = (rect.width() / size.x).min(rect.height() / size.y);
-                let shown = Rect::from_center_size(rect.center(), size * scale);
-                egui::Image::new((texture.id(), shown.size()))
-                    .uv(Rect::from_min_max(pos2(1.0, 0.0), pos2(0.0, 1.0)))
-                    .corner_radius(12.0)
-                    .paint_at(ui, shown);
-            } else {
-                widgets_center(ui, rect, t!("Starting the camera…"));
-            }
-        }
+        camera(page, ui, &ctx, &devices, loading, demo);
         widgets::separator(ui);
 
         // ---- Microphone
@@ -517,7 +478,93 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// The camera calls use, and its test with a preview.
+#[cfg(windows)]
+fn camera(
+    page: &mut MediaPage,
+    ui: &mut Ui,
+    ctx: &egui::Context,
+    devices: &Devices,
+    loading: bool,
+    demo: bool,
+) {
+    widgets::heading(ui, t!("Camera"));
+    let cameras: Vec<(String, String)> = devices
+        .cameras
+        .iter()
+        .map(|name| (name.clone(), name.clone()))
+        .collect();
+    let picked = crate::settings::with(|s| s.camera.clone());
+    if let Some(camera) = device_choice(
+        ui,
+        "camera",
+        t!("Camera"),
+        t!("Used for video calls."),
+        &cameras,
+        picked.as_deref(),
+        loading,
+    ) {
+        crate::settings::change(|s| s.camera = camera);
+        page.camera = None;
+    }
+    ui.add_space(4.0);
+    let testing = page.camera.is_some();
+    if widgets::button(
+        ui,
+        if testing {
+            t!("Stop camera")
+        } else {
+            t!("Test camera")
+        },
+    )
+    .clicked()
+    {
+        page.camera = if testing || demo {
+            None
+        } else {
+            Some(CameraTest::start(ctx))
+        };
+    }
+    if let Some(test) = &mut page.camera {
+        test.seen.touch();
+        ui.add_space(10.0);
+        let width = ui.available_width().min(360.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, width * 9.0 / 16.0), Sense::hover());
+        ui.painter().rect_filled(rect, 12.0, theme::BAR);
+        if test.failed.load(Ordering::Relaxed) {
+            widgets_center(ui, rect, t!("The camera could not start."));
+        } else if let Some(texture) = test.texture(ctx) {
+            let size = texture.resolution_vec2();
+            // Fit inside, mirrored like a mirror.
+            let scale = (rect.width() / size.x).min(rect.height() / size.y);
+            let shown = Rect::from_center_size(rect.center(), size * scale);
+            egui::Image::new((texture.id(), shown.size()))
+                .uv(Rect::from_min_max(pos2(1.0, 0.0), pos2(0.0, 1.0)))
+                .corner_radius(12.0)
+                .paint_at(ui, shown);
+        } else {
+            widgets_center(ui, rect, t!("Starting the camera…"));
+        }
+    }
+}
+
+/// Calls take no camera here: video goes through Media Foundation, which only Windows has.
+#[cfg(not(windows))]
+fn camera(
+    _page: &mut MediaPage,
+    ui: &mut Ui,
+    _ctx: &egui::Context,
+    _devices: &Devices,
+    _loading: bool,
+    _demo: bool,
+) {
+    widgets::heading(ui, t!("Camera"));
+    widgets::note(ui, t!("The camera needs Windows."));
+}
+
 /// A muted line centered in `rect`.
+// The camera preview's text, on Windows only.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn widgets_center(ui: &Ui, rect: Rect, text: &str) {
     ui.painter().text(
         rect.center(),

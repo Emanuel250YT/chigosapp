@@ -112,6 +112,28 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Elsewhere: the interface's language from the system's locale, and audio messages other than
+# Ogg Opus (MP3, AAC/M4A, WAV), which Windows decodes with Media Foundation.
+[target.'cfg(not(windows))'.dependencies]
+sys-locale = "0.3"
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mp3", "pcm", "wav"] }
+
+# Linux (and the BSDs): the notification-area icon through the StatusNotifierItem D-Bus backend,
+# which runs its own thread, so it needs neither GTK nor an event loop of its own, and fails to
+# start (the window then quits when closed) where no panel shows such icons. Notifications go
+# over D-Bus too, with the zbus the tray already builds.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+# Notifications through the system's notification center, and the unread count on the Dock icon
+# (the same objc2 crates winit and the tray icon already build).
+[target.'cfg(target_os = "macos")'.dependencies]
+notify-rust = { version = "~4.18", default-features = false }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+
 # The screen share test reports the process's CPU time and memory.
 [target.'cfg(windows)'.dev-dependencies]
 windows = { version = "0.62", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }

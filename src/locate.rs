@@ -1,6 +1,7 @@
 //! Where this computer is, from Windows location services (Wi-Fi, a GPS, whatever Windows uses).
 //! Asked on a thread of its own and only when the person opens the location dialog: Windows may
-//! ask them first whether Chigosapp may know.
+//! ask them first whether Chigosapp may know. Linux and macOS have no such service an app can
+//! simply ask, so there a location is only sent from a pasted map link or coordinates.
 
 use std::sync::{Arc, Mutex};
 
@@ -17,9 +18,15 @@ pub struct Located {
 pub enum Fix {
     Found(Located),
     /// Location is off in Windows settings, or desktop apps may not use it.
+    // Only Windows location services answer these.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Blocked,
     /// Windows could not tell; the text says why.
+    #[cfg_attr(not(windows), allow(dead_code))]
     Failed(String),
+    /// Nothing to ask on this system (Linux, macOS): only a pasted link or coordinates.
+    #[cfg_attr(windows, allow(dead_code))]
+    Unavailable,
 }
 
 /// A position being asked for; the answer arrives on its own and wakes the window.
@@ -29,6 +36,20 @@ pub struct Lookup {
 
 impl Lookup {
     pub fn start(ctx: &egui::Context) -> Self {
+        // Nothing to wait for: the dialog shows the manual way at once.
+        #[cfg(not(windows))]
+        {
+            let _ = ctx;
+            Self {
+                answer: Arc::new(Mutex::new(Some(locate()))),
+            }
+        }
+        #[cfg(windows)]
+        Self::ask_windows(ctx)
+    }
+
+    #[cfg(windows)]
+    fn ask_windows(ctx: &egui::Context) -> Self {
         let answer = Arc::new(Mutex::new(None));
         let (slot, ctx) = (answer.clone(), ctx.clone());
         let started = std::thread::Builder::new()
@@ -142,10 +163,10 @@ fn ask_windows() -> Fix {
 
 #[cfg(not(windows))]
 fn locate() -> Fix {
-    Fix::Failed(t!("Finding your position needs Windows location services.").to_owned())
+    Fix::Unavailable
 }
 
-/// Opens the Location page of Windows settings.
+/// Opens the Location page of Windows settings (offered only on Windows, after [`Fix::Blocked`]).
 pub fn open_settings() {
     #[cfg(windows)]
     let _ = std::process::Command::new("explorer")

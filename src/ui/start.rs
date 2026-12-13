@@ -87,12 +87,19 @@ pub fn empty(app: &mut App, ui: &mut Ui) {
         }
     }
     let wrap = (rect.width() - 40.0).max(120.0);
-    let mut job = egui::text::LayoutJob::simple(
-        t!("Your WhatsApp, native on Windows. Pick a chat to start.").to_owned(),
-        FontId::proportional(14.0),
-        theme::FAINT,
-        wrap,
+    #[cfg(windows)]
+    let welcome = t!("Your WhatsApp, native on Windows. Pick a chat to start.").to_owned();
+    #[cfg(not(windows))]
+    let welcome = t!(
+        "Your WhatsApp, native on {system}. Pick a chat to start.",
+        system = if cfg!(target_os = "macos") {
+            "macOS"
+        } else {
+            "Linux"
+        }
     );
+    let mut job =
+        egui::text::LayoutJob::simple(welcome, FontId::proportional(14.0), theme::FAINT, wrap);
     job.halign = egui::Align::Center;
     let galley = ui.painter().layout_job(job);
     ui.painter()

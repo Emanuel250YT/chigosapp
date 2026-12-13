@@ -1624,6 +1624,18 @@ impl Ingest {
                 document,
                 view_once,
             } => {
+                // Elsewhere a moving .gif cannot become the MP4 WhatsApp plays as a GIF (that
+                // takes Media Foundation's encoder): it goes as a file.
+                #[cfg(not(windows))]
+                let document = document
+                    || (!view_once && is_gif_file(&path) && {
+                        let probed = path.clone();
+                        let animated = tokio::task::spawn_blocking(move || {
+                            crate::playback::transcode::is_animated(&probed)
+                        })
+                        .await;
+                        matches!(animated, Ok(Ok(true)))
+                    });
                 // A moving .gif goes as a GIF, like the phone sends it; a still one as a photo.
                 if !document && !view_once && is_gif_file(&path) {
                     let probed = path.clone();
@@ -2210,10 +2222,18 @@ impl Ingest {
                 }
                 Err(why) => {
                     paths::debug_log(&format!("video sent as a document: {why:#}"));
-                    self.out.send(Event::Notice(t!(
+                    #[cfg(windows)]
+                    let notice = t!(
                         "{name} goes as a document: WhatsApp plays only MP4 videos in H.264",
                         name = name
-                    )));
+                    );
+                    // Reading a video's length, size and thumbnail takes Media Foundation.
+                    #[cfg(not(windows))]
+                    let notice = t!(
+                        "{name} goes as a document: sending it as a video needs Windows",
+                        name = name
+                    );
+                    self.out.send(Event::Notice(notice));
                 }
             }
         }
@@ -3295,7 +3315,9 @@ mod tests {
             image::load_from_memory(&super::profile_jpeg(&picture(500, 300)).unwrap()).unwrap();
         assert_eq!((small.width(), small.height()), (300, 300));
     }
-    use super::{mark_from_internet, sanitize_file_name};
+    #[cfg(windows)]
+    use crate::session::mark_from_internet;
+    use crate::session::sanitize_file_name;
 
     #[cfg(windows)]
     #[test]

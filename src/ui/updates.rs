@@ -37,6 +37,11 @@ pub fn section(app: &mut App, ui: &mut Ui) {
             ui.add_space(4.0);
             let line = match &state {
                 None if app.demo => t!("Updates are off in the demo.").to_owned(),
+                // Releases and their signatures are made for Windows only.
+                None if !cfg!(windows) => t!(
+                    "This version does not update itself: new versions are on the releases page."
+                )
+                .to_owned(),
                 None => {
                     t!("This copy was built from source and does not update itself.").to_owned()
                 }

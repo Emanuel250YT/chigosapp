@@ -444,6 +444,7 @@ another language, without saving it.
 | `src/convert.rs`, `src/convert/legacy.rs` | Protocol messages into what the window draws; group notices as kept texts, and the English ones earlier versions kept read back into them. |
 | `src/i18n.rs`, `src/i18n/composed.rs`, `src/i18n/said.rs`, `locales/` | The interface's languages: `t!("English text")` and `tn!` for plurals, one JSON file of English to translation per language built into the program, Windows' language and the one picked, dates in words; texts kept in no language (`say!`), with the English of each phrase as its key, and "you" where a notice names us; errors in the app's own words (`said!`), English in the log and translated in the window. |
 | `src/app.rs` | State between frames and the event pump. |
+| `src/images.rs` | Pictures drawn with egui's `Image`: decoded at the size they are drawn, kept only as a texture once uploaded, and let go after 20 s unused. |
 | `src/ui.rs`, `src/ui/chat.rs` | The link screen, the chat list and the chat. |
 | `src/profile.rs`, `src/ui/profile.rs` | The contact and group info panel: what WhatsApp answers, and the chat's media, docs and links from the store, page by page and searchable. |
 | `src/ui/me.rs`, `src/ui/photo.rs` | Your profile's settings and the interface's language, and profile photos full size. |

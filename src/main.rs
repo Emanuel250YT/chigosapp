@@ -21,6 +21,7 @@ mod demo;
 mod docview;
 mod emoji;
 mod gallery;
+mod images;
 mod instance;
 mod lists;
 mod locate;
@@ -184,7 +185,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let _ = repaint.set(cc.egui_ctx.clone());
             theme::install(&cc.egui_ctx);
-            egui_extras::install_image_loaders(&cc.egui_ctx);
+            crate::images::install(&cc.egui_ctx);
             let mut app = App::new(commands, events, db);
             app.updater = updater;
             if demo {

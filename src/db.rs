@@ -1226,6 +1226,7 @@ impl Row {
         let mut quote = None;
         let mut mentions = Vec::new();
         let mut link = None;
+        let mut forwarded = false;
         let body = if self.deleted {
             Body::Deleted
         } else if let Some(notice) = self.notice {
@@ -1233,6 +1234,7 @@ impl Row {
         } else {
             let raw = wa::Message::decode_from_slice(self.raw.as_deref()?).ok()?;
             link = link_of(&raw);
+            forwarded = raw.is_forwarded();
             match parse(&raw) {
                 Parsed::Content {
                     body,
@@ -1271,6 +1273,7 @@ impl Row {
             quote,
             reactions: Vec::new(),
             edited,
+            forwarded,
             mentions,
             link: link.map(std::sync::Arc::new),
         })
@@ -1373,9 +1376,16 @@ fn search_text(raw: Option<&[u8]>, edit: Option<&[u8]>) -> String {
     }
 }
 
-/// An edit carries only the new text; media keeps its file and takes it as caption.
+/// An edit carries the new text; media keeps its file and takes it as caption. A caption's edit
+/// may carry the photo or video again (as this app sends them): only its caption is new.
 fn apply_edit(original: Body, edit: Body) -> Body {
-    let Body::Text(text) = edit else { return edit };
+    let caption = match edit {
+        Body::Text(text) => Some(text),
+        Body::Image { caption, .. } if matches!(original, Body::Image { .. }) => caption,
+        Body::Video { caption, .. } if matches!(original, Body::Video { .. }) => caption,
+        Body::Document { caption, .. } if matches!(original, Body::Document { .. }) => caption,
+        edit => return edit,
+    };
     match original {
         Body::Image {
             thumb,
@@ -1383,7 +1393,7 @@ fn apply_edit(original: Body, edit: Body) -> Body {
             height,
             ..
         } => Body::Image {
-            caption: Some(text),
+            caption,
             thumb,
             width,
             height,
@@ -1394,7 +1404,7 @@ fn apply_edit(original: Body, edit: Body) -> Body {
             gif,
             ..
         } => Body::Video {
-            caption: Some(text),
+            caption,
             thumb,
             seconds,
             gif,
@@ -1408,12 +1418,26 @@ fn apply_edit(original: Body, edit: Body) -> Body {
         } => Body::Document {
             name,
             size,
-            caption: Some(text),
+            caption,
             thumb,
             pages,
         },
-        _ => Body::Text(text),
+        _ => Body::Text(caption.unwrap_or_default()),
     }
+}
+
+/// The chat list's line for a stored message, its edit applied.
+fn stored_preview(raw: Option<&[u8]>, edit: Option<&[u8]>, sender: &str) -> Option<String> {
+    let raw = wa::Message::decode_from_slice(raw?).ok()?;
+    let Parsed::Content { body, .. } = parse(&raw) else {
+        return None;
+    };
+    let body = for_sender(body, sender);
+    let body = match edit.and_then(|edit| wa::Message::decode_from_slice(edit).ok()) {
+        Some(edit) => apply_edit(body, body_of(&edit)),
+        None => body,
+    };
+    Some(body.stored_summary())
 }
 
 /// The file's SHA-256 when a message is a GIF (a video sent to play as one).
@@ -1744,12 +1768,14 @@ impl Batch<'_> {
             params![chat, target, edit],
         )? > 0;
         if changed {
-            // The new text is what the message is found by now.
-            let (ts, deleted, raw): (i64, i64, Option<Vec<u8>>) = self.conn.query_row(
-                "SELECT ts, deleted, raw FROM messages WHERE chat = ?1 AND id = ?2",
-                params![chat, target],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
+            // The new text is what the message is found by now, and what the chat list shows
+            // when it is the chat's last message.
+            let (ts, deleted, raw, sender): (i64, i64, Option<Vec<u8>>, String) =
+                self.conn.query_row(
+                    "SELECT ts, deleted, raw, sender FROM messages WHERE chat = ?1 AND id = ?2",
+                    params![chat, target],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?;
             let text = if deleted != 0 {
                 String::new()
             } else {
@@ -1759,6 +1785,14 @@ impl Batch<'_> {
                 "INSERT OR REPLACE INTO search (chat, ts, id, text) VALUES (?1, ?2, ?3, ?4)",
                 params![chat, ts, target, text],
             )?;
+            if deleted == 0
+                && let Some(preview) = stored_preview(raw.as_deref(), Some(&edit), &sender)
+            {
+                self.conn.execute(
+                    "UPDATE chats SET preview = ?3 WHERE id = ?1 AND preview_id = ?2",
+                    params![chat, target, preview],
+                )?;
+            }
         }
         Ok(changed)
     }
@@ -1941,11 +1975,12 @@ impl Batch<'_> {
             String,
             Option<String>,
             Option<Vec<u8>>,
+            Option<Vec<u8>>,
         );
         let rows: Vec<Newest> = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, ts, from_me, deleted, sender, notice, raw FROM messages WHERE chat = ?1
-                 ORDER BY ts DESC, rowid DESC LIMIT 30",
+                "SELECT id, ts, from_me, deleted, sender, notice, raw, edit FROM messages
+                 WHERE chat = ?1 ORDER BY ts DESC, rowid DESC LIMIT 30",
             )?;
             let rows = stmt.query_map([chat], |r| {
                 Ok((
@@ -1956,6 +1991,7 @@ impl Batch<'_> {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -1970,17 +2006,13 @@ impl Batch<'_> {
         };
         let shown = rows
             .iter()
-            .find_map(|(id, _, from_me, deleted, sender, notice, raw)| {
+            .find_map(|(id, _, from_me, deleted, sender, notice, raw, edit)| {
                 let preview = if *deleted != 0 {
                     Body::Deleted.stored_summary()
                 } else if let Some(notice) = notice {
                     notice.clone()
                 } else {
-                    let message = wa::Message::decode_from_slice(raw.as_deref()?).ok()?;
-                    match parse(&message) {
-                        Parsed::Content { body, .. } => for_sender(body, sender).stored_summary(),
-                        _ => return None,
-                    }
+                    stored_preview(raw.as_deref(), edit.as_deref(), sender)?
                 };
                 Some((id.clone(), *from_me, preview))
             });
@@ -2346,8 +2378,11 @@ mod tests {
         assert_eq!(messages[0].reactions.len(), 1);
         assert_eq!(messages[1].body, Body::Text("chau!".into()));
         assert!(messages[1].edited);
+        // The chat list shows the edited text, then and after its preview is made again.
         let chats = db.chats().unwrap();
-        assert_eq!(chats[0].preview, "chau");
+        assert_eq!(chats[0].preview, "chau!");
+        db.write(|b| b.refresh_preview("1@s.whatsapp.net")).unwrap();
+        assert_eq!(db.chats().unwrap()[0].preview, "chau!");
         db.write(|b| b.set_deleted("1@s.whatsapp.net", "B"))
             .unwrap();
         assert_eq!(
@@ -2579,6 +2614,57 @@ mod tests {
             ["E", "C", "B"]
         );
         assert!(db.search(chat, "nada", None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_caption_edit_keeps_the_photo_and_shows_the_new_caption_everywhere() {
+        let db = Db::memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        let mut photo = wa::Message::default();
+        let image = photo.image_message.get_or_insert_default();
+        image.caption = Some("la vista vieja".to_owned());
+        image.width = Some(640);
+        image.height = Some(480);
+        image.media_key = Some(vec![7; 32]);
+        store_raw(&db, chat, "P", 10, &photo);
+        // As this app sends it: the photo again with its new caption.
+        let edit = crate::edits::edit_content(&photo, "la vista nueva");
+        assert!(db.write(|b| b.set_edit(chat, "P", &edit)).unwrap());
+        let message = db.message(chat, "P").unwrap().unwrap();
+        assert!(message.edited);
+        match message.body {
+            Body::Image {
+                caption,
+                width,
+                height,
+                ..
+            } => {
+                assert_eq!(caption.as_deref(), Some("la vista nueva"));
+                assert_eq!((width, height), (640, 480));
+            }
+            other => panic!("{other:?}"),
+        }
+        let preview = crate::i18n::shown(&db.chats().unwrap()[0].preview).into_owned();
+        assert!(preview.contains("la vista nueva"), "{preview}");
+        let found = db
+            .search(chat, &crate::search::query("nueva"), None, 10)
+            .unwrap();
+        assert_eq!(ids(&found), ["P"]);
+        assert!(
+            db.search(chat, &crate::search::query("vieja"), None, 10)
+                .unwrap()
+                .is_empty()
+        );
+        // The phone's form, the new caption as text, reads the same.
+        db.write(|b| b.set_edit(chat, "P", &wa::Message::text("otra")))
+            .unwrap();
+        match db.message(chat, "P").unwrap().unwrap().body {
+            Body::Image { caption, width, .. } => {
+                assert_eq!(caption.as_deref(), Some("otra"));
+                assert_eq!(width, 640);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

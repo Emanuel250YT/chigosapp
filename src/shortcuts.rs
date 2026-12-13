@@ -108,6 +108,10 @@ pub const LIST: &[Shortcut] = &[
         what: || t!("New line in the message box"),
     },
     Shortcut {
+        keys: &["↑"],
+        what: || t!("Edit your last message (in an empty message box)"),
+    },
+    Shortcut {
         keys: &["Esc"],
         what: || t!("Close the open panel"),
     },

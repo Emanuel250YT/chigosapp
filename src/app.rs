@@ -111,6 +111,8 @@ pub struct App {
     /// Files waiting above the composer, per chat.
     pub pending: HashMap<ChatId, Vec<PathBuf>>,
     pub reply_to: Option<Message>,
+    /// Editing a message in the message box, and the delete dialog (`crate::edits`).
+    pub edits: crate::edits::Edits,
     pub search: String,
     pub filter: Filter,
     /// The section picked on the navigation rail.
@@ -379,6 +381,7 @@ impl App {
             drafts: HashMap::new(),
             pending: HashMap::new(),
             reply_to: None,
+            edits: Default::default(),
             search: String::new(),
             filter: Filter::All,
             section: Section::Chats,
@@ -656,6 +659,7 @@ impl App {
                 {
                     *slot = updated;
                 }
+                self.edits_follow(&chat, &id, false);
             }
             Event::ChatChanged => self.reload_soon(),
             Event::ChatRemoved(chat) => {
@@ -769,6 +773,7 @@ impl App {
             Event::Settings(event) => crate::ui::settings::event(self, ctx, event),
             Event::Starred(chat) => self.starred.changed(chat.as_deref()),
             Event::DeletedForMe { chat, ids } => self.deleted_for_me(&chat, &ids),
+            Event::GroupAdmin { chat, admin } => self.group_admin(&chat, admin),
         }
     }
 
@@ -1054,6 +1059,8 @@ impl App {
         self.playback.clear();
         self.voice = None;
         self.play_when_ready = None;
+        self.end_edit();
+        self.edits.delete = None;
         self.open = Some(chat.clone());
         self.reply_to = None;
         self.viewer = None;
@@ -1086,6 +1093,8 @@ impl App {
         self.voice = None;
         self.play_when_ready = None;
         self.reply_to = None;
+        self.end_edit();
+        self.edits.delete = None;
         self.viewer = None;
         self.expressions.close();
         self.profile = None;

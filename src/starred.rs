@@ -148,6 +148,9 @@ impl App {
         if self.open.as_deref() == Some(chat) {
             self.messages.retain(|m| !ids.contains(&m.id));
         }
+        for id in ids {
+            self.edits_follow(chat, id, true);
+        }
         if self
             .viewer
             .as_ref()

@@ -19,6 +19,7 @@ mod convert;
 mod db;
 mod demo;
 mod docview;
+mod edits;
 mod emoji;
 mod gallery;
 mod instance;

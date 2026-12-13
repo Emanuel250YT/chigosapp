@@ -335,6 +335,11 @@ pub enum Event {
         chat: ChatId,
         ids: Vec<String>,
     },
+    /// Answer to [`MessageCommand::CheckAdmin`]: whether we admin the group.
+    GroupAdmin {
+        chat: ChatId,
+        admin: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1580,7 +1585,7 @@ impl Ingest {
             Command::SendText { chat, text, quote } => {
                 let mut message = wa::Message::text(text);
                 if let Some(quoted) = quote {
-                    message = self.quoting(&chat, &quoted, message)?;
+                    message = self.quoting(client, &chat, &quoted, message).await?;
                 }
                 self.send(client, &chat, message).await
             }
@@ -1639,7 +1644,7 @@ impl Ingest {
                 let mut message = self.upload(client, &path, caption, media).await?;
                 // The quote goes on the photo or video itself, so before it is wrapped.
                 if let Some(quote) = quote {
-                    message = self.quoting(&chat, &quote, message)?;
+                    message = self.quoting(client, &chat, &quote, message).await?;
                 }
                 if view_once {
                     message = crate::view_once::for_sending(message)?;
@@ -1666,14 +1671,14 @@ impl Ingest {
             Command::SendContacts { chat, cards, quote } => {
                 let mut message = crate::share::contacts_message(&cards);
                 if let Some(quote) = quote {
-                    message = self.quoting(&chat, &quote, message)?;
+                    message = self.quoting(client, &chat, &quote, message).await?;
                 }
                 self.send(client, &chat, message).await
             }
             Command::SendLocation { chat, place, quote } => {
                 let mut message = crate::share::location_message(&place);
                 if let Some(quote) = quote {
-                    message = self.quoting(&chat, &quote, message)?;
+                    message = self.quoting(client, &chat, &quote, message).await?;
                 }
                 self.send(client, &chat, message).await
             }
@@ -1859,20 +1864,59 @@ impl Ingest {
     }
 
     /// Makes a message (text or a file) a reply to a stored message.
-    fn quoting(&self, chat: &str, quoted: &str, message: wa::Message) -> Result<wa::Message> {
+    async fn quoting(
+        &self,
+        client: &Client,
+        chat: &str,
+        quoted: &str,
+        message: wa::Message,
+    ) -> Result<wa::Message> {
         let (Some(stored), Some(raw)) =
             (self.db.message(chat, quoted)?, self.db.raw(chat, quoted)?)
         else {
             return Ok(message);
         };
-        let mut context = wa::ContextInfo::default();
-        context.stanza_id = Some(stored.id.clone());
-        context.participant = Some(stored.sender.clone());
-        context.quoted_message = MessageField::from_box(raw.prepare_for_quote());
+        let author = self.quoted_author(client, chat, &stored).await;
         // Text, photo, video or document: the quote goes on whichever the message carries.
         let mut message = message;
-        message.set_context_info(context);
+        message.set_context_info(reply_context(&stored, &raw, author));
         Ok(message)
+    }
+
+    /// The author of a quoted message as the chat addresses them, as WhatsApp Web names them:
+    /// in a group that addresses its members by LID, their LID (ours for our own messages);
+    /// otherwise their number, as stored.
+    async fn quoted_author(&self, client: &Client, chat: &str, stored: &Message) -> String {
+        let fallback = stored.sender.clone();
+        if ChatKind::of(chat) != ChatKind::Group || stored.sender.ends_with("@lid") {
+            return fallback;
+        }
+        let Ok(group) = chat.parse::<Jid>() else {
+            return fallback;
+        };
+        let by_lid = client
+            .groups()
+            .routing_info(&group)
+            .await
+            .is_ok_and(|info| {
+                info.addressing_mode == whatsapp_rust::wacore::types::message::AddressingMode::Lid
+            });
+        if !by_lid {
+            return fallback;
+        }
+        if stored.from_me {
+            return client
+                .lid()
+                .map(|lid| lid.to_non_ad_string())
+                .unwrap_or(fallback);
+        }
+        let Ok(number) = stored.sender.parse::<Jid>() else {
+            return fallback;
+        };
+        match client.get_lid_pn_entry(&number).await {
+            Ok(Some(entry)) => format!("{}@lid", entry.lid),
+            _ => fallback,
+        }
     }
 
     /// Sends and stores a message, showing it as pending until the server takes it.
@@ -1988,7 +2032,7 @@ impl Ingest {
             }
         };
         let message = match quote {
-            Some(quote) => self.quoting(chat, &quote, message)?,
+            Some(quote) => self.quoting(client, chat, &quote, message).await?,
             None => message,
         };
         let id = client.generate_message_id();
@@ -2747,6 +2791,17 @@ fn edited_message(message: &wa::Message) -> wa::Message {
         .unwrap_or_default()
 }
 
+/// A reply's quote: the quoted message's id, its author (`author`, as the chat addresses them)
+/// and its content as it reads now (an edit applied), without its own quotes and mentions.
+fn reply_context(stored: &Message, raw: &wa::Message, author: String) -> wa::ContextInfo {
+    let mut context = wa::ContextInfo::default();
+    context.stanza_id = Some(stored.id.clone());
+    context.participant = Some(author);
+    context.quoted_message =
+        MessageField::from_box(crate::edits::current_content(stored, raw).prepare_for_quote());
+    context
+}
+
 fn message_key(chat: &str, message: &Message) -> wa::MessageKey {
     let mut key = wa::MessageKey::default();
     key.remote_jid = Some(chat.to_owned());
@@ -3035,6 +3090,76 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_reply_quotes_the_id_the_author_and_the_message_as_it_reads_now() {
+        use whatsapp_rust::prelude::{MessageBuilderExt, MessageExt};
+        use whatsapp_rust::waproto::whatsapp as wa;
+
+        use crate::model::{Body, Message, Status};
+
+        let mut stored = Message {
+            chat: "120363000000000001@g.us".to_owned(),
+            id: "3EB0QUOTED".to_owned(),
+            sender: "5491111111111@s.whatsapp.net".to_owned(),
+            push_name: None,
+            from_me: false,
+            ts: 1_800_000_000,
+            body: Body::Text("nos vemos a las 10".to_owned()),
+            status: Status::None,
+            quote: None,
+            reactions: Vec::new(),
+            edited: false,
+            forwarded: false,
+            mentions: Vec::new(),
+            link: None,
+        };
+        // What it said first, itself a reply.
+        let mut raw = wa::Message::text("nos vemos a las 9");
+        let mut earlier = wa::ContextInfo::default();
+        earlier.stanza_id = Some("3EB0OLDER".to_owned());
+        raw.set_context_info(earlier);
+
+        let author = "100000000000001@lid".to_owned();
+        let context = crate::session::reply_context(&stored, &raw, author.clone());
+        assert_eq!(context.stanza_id.as_deref(), Some("3EB0QUOTED"));
+        assert_eq!(context.participant.as_deref(), Some(author.as_str()));
+        let quoted = context
+            .quoted_message
+            .as_option()
+            .expect("the quoted message");
+        assert_eq!(quoted.text_content(), Some("nos vemos a las 9"));
+        assert!(
+            quoted
+                .extended_text_message
+                .as_option()
+                .and_then(|text| text.context_info.as_option())
+                .is_none_or(|earlier| earlier.stanza_id.is_none()),
+            "a quote carries no quote of its own"
+        );
+
+        // Edited since: the quote carries what it says now.
+        stored.edited = true;
+        let context = crate::session::reply_context(&stored, &raw, author);
+        let quoted = context
+            .quoted_message
+            .as_option()
+            .expect("the quoted message");
+        assert_eq!(quoted.text_content(), Some("nos vemos a las 10"));
+
+        // A reply in a text: the text becomes an extended one that carries the quote.
+        let mut reply = wa::Message::text("dale");
+        reply.set_context_info(context);
+        let text = reply.extended_text_message.as_option().expect("extended");
+        assert_eq!(text.text.as_deref(), Some("dale"));
+        assert_eq!(
+            text.context_info
+                .as_option()
+                .and_then(|c| c.stanza_id.as_deref()),
+            Some("3EB0QUOTED")
+        );
+        assert!(reply.conversation.is_none());
+    }
 
     #[test]
     fn a_failed_request_never_repeats_its_address() {

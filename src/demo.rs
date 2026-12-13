@@ -917,6 +917,9 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             crate::ui::attach::demo(app, scene)
         }
         Some(scene @ ("pdf" | "pdf-broken" | "textfile" | "file")) => docs::open(app, scene),
+        Some(scene @ ("message-menu" | "edit" | "delete" | "reply")) => {
+            crate::ui::edits::demo(app, scene)
+        }
         Some("formatting") => {
             app.drafts.insert(
                 TRABAJO.to_owned(),

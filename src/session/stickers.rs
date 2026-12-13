@@ -440,7 +440,7 @@ impl Ingest {
         let sent_ms = chrono::Utc::now().timestamp_millis();
         let mut message = stickers::sticker_message(&Uploaded::from(&upload), &sticker, sent_ms);
         if let Some(quote) = quote {
-            message = self.quoting(chat, &quote, message)?;
+            message = self.quoting(client, chat, &quote, message).await?;
         }
         if let Some(sound) = &sticker.sound {
             let sound_path = self.sticker_sound_file(client, &sticker).await?;

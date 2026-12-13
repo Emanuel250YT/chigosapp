@@ -628,6 +628,7 @@ mod tests {
             quote: None,
             reactions: Vec::new(),
             edited: false,
+            forwarded: false,
             mentions: Vec::new(),
             link: None,
         }

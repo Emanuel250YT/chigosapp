@@ -65,6 +65,13 @@ pub mod glyph {
     pub const CHEVRON_RIGHT: &str = "\u{E76C}";
     pub const CHEVRON_DOWN: &str = "\u{E70D}";
     pub const GLOBE: &str = "\u{E774}";
+    // The navigation rail and the sections behind it (checked in Segoe Fluent Icons).
+    pub const CHATS: &str = "\u{E8BD}";
+    pub const CHANNELS: &str = "\u{E789}";
+    pub const ARCHIVE: &str = "\u{E7B8}";
+    pub const BUSINESS: &str = "\u{E821}";
+    pub const GALLERY: &str = "\u{E91B}";
+    pub const SETTINGS: &str = "\u{E713}";
     pub const ATTACH: &str = "\u{E723}";
     pub const SEND: &str = "\u{E724}";
     pub const CLOSE: &str = "\u{E711}";

@@ -9,25 +9,32 @@ use egui::{
 
 use std::collections::{HashMap, HashSet};
 
-use crate::app::{App, Auth, Connection, Filter, LinkMode, avatar_uri};
+use crate::app::{App, Auth, Connection, Filter, LinkMode, Section, avatar_uri};
 use crate::model::{Chat, ChatKind, Status};
 use crate::session::{Activity, Command};
 use crate::theme::{self, glyph};
 
 pub mod attach;
+mod business;
 mod call;
+mod calls;
+mod channels;
 mod chat;
 pub mod chat_menu;
+mod communities;
 mod docview;
 pub mod expressions;
 mod formatting;
+mod gallery;
 pub mod lists;
 mod me;
 mod photo;
 mod pins;
 mod player;
 mod profile;
+pub mod rail;
 mod search;
+mod settings;
 mod status;
 pub mod stickers;
 pub mod updates;
@@ -677,24 +684,109 @@ fn phone_panel(app: &mut App, ui: &mut Ui, rect: Rect) {
 // ---- Main view -----------------------------------------------------------------------------
 
 fn main_view(app: &mut App, ui: &mut Ui) {
+    egui::Panel::left("rail")
+        .exact_size(rail::WIDTH)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(fill(theme::BAR))
+        .show(ui, |ui| rail::show(app, ui));
     let width = (ui.max_rect().width() * 0.32).clamp(300.0, 420.0);
     egui::Panel::left("chats")
         .exact_size(width)
         .resizable(false)
         .show_separator_line(false)
         .frame(fill(theme::LIST))
-        .show(ui, |ui| {
-            if app.my_profile.is_some() {
-                me::view(app, ui);
-            } else if app.statuses.pane {
-                status::pane(app, ui);
-            } else {
-                chat_list(app, ui);
-            }
+        .show(ui, |ui| match app.section {
+            Section::Chats | Section::Archived => chat_list(app, ui),
+            Section::Status => status::pane(app, ui),
+            Section::Profile => me::view(app, ui),
+            Section::Calls => calls::pane(app, ui),
+            Section::Channels => channels::pane(app, ui),
+            Section::Communities => communities::pane(app, ui),
+            Section::Business => business::pane(app, ui),
+            Section::Media => gallery::pane(app, ui),
+            Section::Settings => settings::pane(app, ui),
         });
     egui::CentralPanel::no_frame()
         .frame(fill(theme::CHAT))
-        .show(ui, |ui| chat::view(app, ui));
+        .show(ui, |ui| {
+            if app.open.is_some() {
+                return chat::view(app, ui);
+            }
+            match app.section {
+                Section::Calls => calls::empty(app, ui),
+                Section::Channels => channels::empty(app, ui),
+                Section::Communities => communities::empty(app, ui),
+                Section::Business => business::empty(app, ui),
+                Section::Media => gallery::empty(app, ui),
+                Section::Settings => settings::empty(app, ui),
+                Section::Chats | Section::Archived | Section::Status | Section::Profile => {
+                    chat::view(app, ui)
+                }
+            }
+        });
+}
+
+/// A section's header on the left side: its title, as the chat list's, and the line that parts
+/// the left side from the right.
+pub(crate) fn pane_header(ui: &mut Ui, title: &str) -> Rect {
+    let full = ui.max_rect();
+    ui.painter().vline(
+        full.right() - 0.5,
+        full.y_range(),
+        Stroke::new(1.0, theme::LINE),
+    );
+    let (header, _) = ui.allocate_exact_size(vec2(full.width(), 60.0), Sense::hover());
+    ui.painter().rect_filled(header, 0.0, theme::BAR);
+    paint_text(
+        ui,
+        pos2(header.left() + 20.0, header.center().y),
+        title,
+        theme::bold(19.0),
+        theme::BRIGHT,
+        full.width() - 40.0,
+    );
+    header
+}
+
+/// The right side of a section while nothing is open in it: its icon, a title and a line of
+/// text, and the encryption note at the foot.
+pub(crate) fn empty_pane(ui: &mut Ui, icon: &str, title: &str, text: &str) {
+    let rect = ui.max_rect();
+    ui.painter().rect_filled(rect, 0.0, theme::CHAT);
+    let c = rect.center();
+    ui.painter().text(
+        c - vec2(0.0, 64.0),
+        Align2::CENTER_CENTER,
+        icon,
+        theme::icon(44.0),
+        theme::FAINT,
+    );
+    ui.painter().text(
+        c - vec2(0.0, 12.0),
+        Align2::CENTER_CENTER,
+        title,
+        FontId::proportional(26.0),
+        theme::BRIGHT,
+    );
+    let wrap = (rect.width() - 80.0).clamp(120.0, 520.0);
+    let mut job = LayoutJob::simple(
+        text.to_owned(),
+        FontId::proportional(14.0),
+        theme::MUTED,
+        wrap,
+    );
+    job.halign = egui::Align::Center;
+    let galley = ui.painter().layout_job(job);
+    ui.painter()
+        .galley(pos2(c.x, c.y + 18.0), galley, theme::MUTED);
+    ui.painter().text(
+        pos2(c.x, rect.bottom() - 36.0),
+        Align2::CENTER_CENTER,
+        t!("🔒 Your personal messages are end-to-end encrypted"),
+        FontId::proportional(12.5),
+        theme::FAINT,
+    );
 }
 
 fn chat_list(app: &mut App, ui: &mut Ui) {
@@ -767,7 +859,6 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
     if icon_button(&mut menu_ui, glyph::SIGN_OUT, t!("Log out"), 34.0).clicked() {
         app.confirm_logout = true;
     }
-    status::header_button(app, ui, pos2(header.right() - 68.0, header.center().y));
 
     // Search.
     ui.add_space(8.0);

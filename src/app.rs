@@ -113,6 +113,8 @@ pub struct App {
     pub reply_to: Option<Message>,
     pub search: String,
     pub filter: Filter,
+    /// The section picked on the navigation rail.
+    pub section: Section,
     pub typing: HashMap<ChatId, (String, Activity, Instant)>,
     pub presence: HashMap<String, (bool, Option<i64>)>,
     /// Profile pictures: `None` while asked for or when there is none.
@@ -232,6 +234,24 @@ fn wanted_zoom(ctx: &egui::Context, zoom: f32) -> f32 {
     })
 }
 
+/// What the window's left side shows, picked on the navigation rail (`crate::ui::rail`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Section {
+    #[default]
+    Chats,
+    Calls,
+    Status,
+    Channels,
+    Communities,
+    Archived,
+    /// The business tools (business profile, catalog, orders, quick replies...).
+    Business,
+    /// Photos, videos, documents and links of every chat.
+    Media,
+    Settings,
+    Profile,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallPhase {
     /// Someone is calling us.
@@ -342,6 +362,7 @@ impl App {
             reply_to: None,
             search: String::new(),
             filter: Filter::All,
+            section: Section::Chats,
             typing: HashMap::new(),
             presence: HashMap::new(),
             avatars: HashMap::new(),

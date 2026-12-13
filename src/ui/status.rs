@@ -19,26 +19,8 @@ const DARK: Color32 = Color32::from_rgb(11, 13, 16);
 /// A text status's background when it names none: WhatsApp's default teal.
 const TEXT_BACKGROUND: Color32 = Color32::from_rgb(0x00, 0x80, 0x69);
 
-// ---- Header button -------------------------------------------------------------------------
-
-/// The Status button in the chat list's header, centred at `center`. A green dot marks updates
-/// not seen yet.
-pub fn header_button(app: &mut App, ui: &mut Ui, center: Pos2) {
-    let rect = Rect::from_center_size(center, vec2(34.0, 34.0));
-    let response = ui
-        .interact(rect, egui::Id::unique("status-open"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(t!("Status"));
-    if response.hovered() {
-        ui.painter().circle_filled(center, 17.0, theme::HOVER);
-    }
-    let color = if response.hovered() {
-        theme::BRIGHT
-    } else {
-        theme::MUTED
-    };
-    // WhatsApp's status mark: a ring, its last quarter dashed, around a dot.
-    let painter = ui.painter();
+/// WhatsApp's status mark: a ring, its last quarter dashed, around a dot.
+pub fn mark(painter: &egui::Painter, center: Pos2, color: Color32) {
     let stroke = Stroke::new(1.6, color);
     arc(painter, center, 8.5, -PI / 2.0, PI, stroke);
     for step in 0..3 {
@@ -46,14 +28,6 @@ pub fn header_button(app: &mut App, ui: &mut Ui, center: Pos2) {
         arc(painter, center, 8.5, from, from + PI / 6.0 - 0.24, stroke);
     }
     painter.circle_filled(center, 3.6, color);
-    if story::has_unviewed(&app.statuses.updates, paths::now_secs()) {
-        let dot = center + vec2(9.0, -9.0);
-        painter.circle_filled(dot, 4.6, theme::BAR);
-        painter.circle_filled(dot, 3.4, theme::ACCENT);
-    }
-    if response.clicked() {
-        app.open_status_pane();
-    }
 }
 
 /// An arc of a circle from angle `from` to `to` (radians, clockwise from three o'clock).

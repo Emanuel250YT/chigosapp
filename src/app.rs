@@ -204,6 +204,10 @@ pub struct App {
     pub calls: crate::calls::CallsState,
     /// The channels section: followed channels, suggestions, the directory and the forms.
     pub channels: crate::channels::Channels,
+    /// Starred messages: the open chat's, and the "Starred messages" list.
+    pub starred: crate::starred::Starred,
+    /// The media of every chat (the Media section), once shown.
+    pub gallery: Option<crate::gallery::Gallery>,
     /// The language picked on the profile page; `None` follows Windows' (`crate::i18n`).
     pub language: Option<crate::i18n::Language>,
     /// The business tools: the account's kind, their pages and quick replies.
@@ -431,6 +435,8 @@ impl App {
             pins: Default::default(),
             calls: Default::default(),
             channels: Default::default(),
+            starred: Default::default(),
+            gallery: None,
             language: crate::i18n::chosen(),
             business: Default::default(),
             tools: Default::default(),
@@ -626,6 +632,8 @@ impl App {
                 self.statuses = Default::default();
                 self.calls = Default::default();
                 self.business = Default::default();
+                self.starred = Default::default();
+                self.gallery = None;
                 self.names = Names::default();
                 self.qr = None;
                 self.pair_code = None;
@@ -759,6 +767,8 @@ impl App {
             Event::Channels(event) => self.channel_event(ctx, event),
             Event::Groups(event) => crate::ui::new_chat::event(self, ctx, event),
             Event::Settings(event) => crate::ui::settings::event(self, ctx, event),
+            Event::Starred(chat) => self.starred.changed(chat.as_deref()),
+            Event::DeletedForMe { chat, ids } => self.deleted_for_me(&chat, &ids),
         }
     }
 
@@ -1024,9 +1034,6 @@ impl App {
     pub fn notify(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now()));
     }
-
-    /// Opens the starred messages (the chat list's menu): filled by the starred messages view.
-    pub fn open_starred(&mut self) {}
 
     pub fn open_chat(&mut self, ctx: &egui::Context, chat: ChatId) {
         if self.open.as_deref() == Some(chat.as_str()) {

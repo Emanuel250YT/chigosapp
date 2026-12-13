@@ -22,8 +22,10 @@ mod business;
 mod calls;
 mod channels;
 mod chats;
+mod gallery;
 mod lists;
 mod pins;
+mod starred;
 mod status;
 mod stickers;
 use crate::model::{
@@ -31,6 +33,7 @@ use crate::model::{
     bare_jid, is_masked_number,
 };
 pub use audio::Transcript;
+pub use gallery::{Cursor, GalleryFilter, Order};
 pub use pins::Pin;
 pub use status::NewStatus;
 pub use stickers::{Section, Sighting};
@@ -129,6 +132,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(calls::SCHEMA)?;
     conn.execute_batch(business::SCHEMA)?;
     conn.execute_batch(channels::SCHEMA)?;
+    conn.execute_batch(starred::SCHEMA)?;
     if new_stickers {
         stickers::backfill(conn)?;
     }
@@ -160,6 +164,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS messages_shared ON messages (chat, shared, ts) WHERE shared > 0",
     )?;
+    conn.execute_batch(gallery::SCHEMA)?;
     let has_table = |table: &str| -> Result<bool> {
         Ok(conn
             .query_row(
@@ -1169,12 +1174,14 @@ impl Db {
             "DELETE FROM search; DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities; DELETE FROM stickers; DELETE FROM gifs; DELETE FROM gif_scan; DELETE FROM statuses;",
         )?;
         self.lock().execute_batch(&format!(
-            "{}{}{}{}{}",
+            "{}{}{}{}{}{}{}",
             lists::WIPE,
             pins::WIPE,
             calls::WIPE,
             business::WIPE,
-            channels::WIPE
+            channels::WIPE,
+            starred::WIPE,
+            status::WIPE
         ))?;
         Ok(())
     }

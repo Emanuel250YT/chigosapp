@@ -29,7 +29,17 @@ CREATE TABLE IF NOT EXISTS statuses (
     viewed INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS statuses_by_time ON statuses (ts);
+-- People whose status updates are muted (here or on the phone), as chats are keyed; the newest
+-- change wins.
+CREATE TABLE IF NOT EXISTS status_mutes (
+    jid TEXT PRIMARY KEY,
+    muted INTEGER NOT NULL,
+    -- Unix milliseconds of the change.
+    at INTEGER NOT NULL
+);
 ";
+
+pub(super) const WIPE: &str = "DELETE FROM status_mutes;";
 
 /// One status to store.
 pub struct NewStatus<'a> {
@@ -51,7 +61,9 @@ impl Db {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT id, sender, participant, from_me, ts, kind, text, background, text_color,
-                    font, raw, viewed
+                    font, raw, viewed,
+                    EXISTS (SELECT 1 FROM status_mutes m WHERE m.jid = statuses.sender
+                            AND m.muted = 1)
              FROM statuses WHERE ts > ?1 ORDER BY ts, rowid",
         )?;
         let rows = stmt.query_map([now - LIFETIME], |row| {
@@ -69,6 +81,7 @@ impl Db {
                     font: row.get::<_, Option<i64>>(9)?.map(|f| f as i32),
                 },
                 viewed: row.get::<_, i64>(11)? != 0,
+                muted: row.get::<_, i64>(12)? != 0,
                 ..Default::default()
             };
             Ok((update, row.get::<_, Vec<u8>>(10)?))
@@ -139,6 +152,17 @@ impl Batch<'_> {
                 s.raw.encode_to_vec(),
                 (s.viewed || s.from_me) as i64,
             ],
+        )? > 0)
+    }
+
+    /// Mutes or unmutes a person's status updates, unless a newer change is stored. Returns
+    /// whether anything changed.
+    pub fn set_status_mute(&self, jid: &str, muted: bool, at: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT INTO status_mutes (jid, muted, at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (jid) DO UPDATE SET muted = excluded.muted, at = excluded.at
+             WHERE excluded.at >= status_mutes.at AND excluded.muted <> status_mutes.muted",
+            params![jid, muted as i64, at],
         )? > 0)
     }
 
@@ -215,6 +239,16 @@ impl Batch<'_> {
             "UPDATE statuses SET sender = ?2 WHERE sender = ?1",
             params![lid, pn],
         )?;
+        // A mute under the number already: the newer change of the two wins.
+        self.conn.execute(
+            "INSERT INTO status_mutes (jid, muted, at)
+             SELECT ?2, muted, at FROM status_mutes WHERE jid = ?1
+             ON CONFLICT(jid) DO UPDATE SET muted = excluded.muted, at = excluded.at
+             WHERE excluded.at > status_mutes.at",
+            params![lid, pn],
+        )?;
+        self.conn
+            .execute("DELETE FROM status_mutes WHERE jid = ?1", params![lid])?;
         Ok(())
     }
 
@@ -358,6 +392,40 @@ mod tests {
         assert!(db.write(|b| b.set_status_viewed("S1")).unwrap());
         assert!(!db.write(|b| b.set_status_viewed("S1")).unwrap());
         assert!(db.statuses(NOW).unwrap()[0].viewed);
+    }
+
+    #[test]
+    fn muting_a_poster_marks_their_statuses_and_the_newest_change_wins() {
+        let db = Db::memory().unwrap();
+        put(&db, "S1", ANA, NOW - 60);
+        put(&db, "S2", LEO, NOW - 30);
+        assert!(db.write(|b| b.set_status_mute(ANA, true, 2_000)).unwrap());
+        assert!(
+            !db.write(|b| b.set_status_mute(ANA, true, 2_500)).unwrap(),
+            "no change"
+        );
+        assert!(
+            !db.write(|b| b.set_status_mute(ANA, false, 1_000)).unwrap(),
+            "an older unmute loses"
+        );
+        let muted = |id: &str| {
+            db.statuses(NOW)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == id)
+                .unwrap()
+                .muted
+        };
+        assert!(muted("S1"));
+        assert!(!muted("S2"));
+        assert!(db.write(|b| b.set_status_mute(ANA, false, 3_000)).unwrap());
+        assert!(!muted("S1"));
+        // A mute filed under a LID follows the person to their number.
+        db.write(|b| b.set_status_mute(ANA_LID, true, 4_000))
+            .unwrap();
+        put(&db, "S3", ANA_LID, NOW - 10);
+        db.write(|b| b.set_alias(ANA_LID, ANA)).unwrap();
+        assert!(muted("S3"));
     }
 
     #[test]

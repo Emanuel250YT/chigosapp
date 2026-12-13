@@ -19,6 +19,7 @@ use crate::db::{Batch, Db, NewStatus};
 use crate::i18n::{Said, on_screen};
 use crate::model::bare_jid;
 use crate::paths;
+use crate::session::message_actions::plain;
 use crate::session::reupload::{self, Unavailable};
 use crate::session::{Event, Ingest, Out, mark_from_internet, me, said_nothing_to_download};
 use crate::status::{self as story, Kind};
@@ -36,6 +37,17 @@ pub enum StatusCommand {
     /// The status was shown: mark it seen, and send its view receipt unless read receipts are
     /// off.
     Viewed(String),
+    /// Answers a status in its poster's chat, quoting it.
+    Reply { id: String, text: String },
+    /// Reacts to a status (an empty emoji takes the reaction back).
+    React { id: String, emoji: String },
+    /// Mutes or unmutes a person's status updates, here and on the phone. `participant` names
+    /// them as their updates do.
+    Mute {
+        sender: String,
+        participant: String,
+        muted: bool,
+    },
 }
 
 /// What the session tells the window about statuses.
@@ -354,6 +366,29 @@ impl Ingest {
                 .status_viewed(client, &id)
                 .await
                 .map_err(|_| anyhow::anyhow!("status view receipt not sent")),
+            // The library's errors may name the poster: only the app's words are reported.
+            StatusCommand::Reply { id, text } => self
+                .status_reply(client, &id, &text)
+                .await
+                .map_err(|_| plain(said!("Could not send the reply"))),
+            StatusCommand::React { id, emoji } => self
+                .status_react(client, &id, &emoji)
+                .await
+                .map_err(|_| plain(said!("Could not send the reaction"))),
+            StatusCommand::Mute {
+                sender,
+                participant,
+                muted,
+            } => {
+                let what = if muted {
+                    said!("Could not mute the status updates")
+                } else {
+                    said!("Could not unmute the status updates")
+                };
+                self.status_mute(client, &sender, &participant, muted)
+                    .await
+                    .map_err(|_| plain(what))
+            }
         }
     }
 

@@ -138,6 +138,8 @@ pub struct Update {
     pub width: u32,
     pub height: u32,
     pub viewed: bool,
+    /// Its poster's updates are muted (here or on the phone).
+    pub muted: bool,
 }
 
 impl Update {
@@ -217,6 +219,8 @@ pub struct Sections {
     pub recent: Vec<Group>,
     /// People whose updates were all seen, the newest update first.
     pub viewed: Vec<Group>,
+    /// People whose updates are muted, seen or not, the newest update first.
+    pub muted: Vec<Group>,
 }
 
 impl Sections {
@@ -225,7 +229,13 @@ impl Sections {
             .iter()
             .chain(&self.recent)
             .chain(&self.viewed)
+            .chain(&self.muted)
             .find(|g| g.sender == sender)
+    }
+
+    /// Everyone else's groups in the pane's order: recent, viewed, then muted.
+    pub fn others(&self) -> impl Iterator<Item = &Group> {
+        self.recent.iter().chain(&self.viewed).chain(&self.muted)
     }
 }
 
@@ -257,33 +267,42 @@ pub fn sections(updates: &[Update], now: i64) -> Sections {
             sender: sender.to_owned(),
             updates,
         };
-        if group.unviewed() > 0 {
+        if group.updates.iter().any(|u| u.muted) {
+            sections.muted.push(group);
+        } else if group.unviewed() > 0 {
             sections.recent.push(group);
         } else {
             sections.viewed.push(group);
         }
     }
-    for list in [&mut sections.recent, &mut sections.viewed] {
+    for list in [
+        &mut sections.recent,
+        &mut sections.viewed,
+        &mut sections.muted,
+    ] {
         list.sort_by(|a, b| b.newest().cmp(&a.newest()).then(a.sender.cmp(&b.sender)));
     }
     sections
 }
 
 /// One person's live updates for the ring around their picture, oldest first: `true` for each
-/// one not seen yet. Empty when they have none (or for our own).
+/// one not seen yet. Empty when they have none, are muted (or for our own).
 pub fn ring_of(updates: &[Update], sender: &str, now: i64) -> Vec<bool> {
     let mut theirs: Vec<(i64, bool)> = updates
         .iter()
-        .filter(|u| !u.from_me && u.sender == sender && u.live(now))
+        .filter(|u| !u.from_me && !u.muted && u.sender == sender && u.live(now))
         .map(|u| (u.ts, u.unviewed()))
         .collect();
     theirs.sort_by_key(|(ts, _)| *ts);
     theirs.into_iter().map(|(_, unseen)| unseen).collect()
 }
 
-/// Whether anyone's update waits to be seen: the dot on the Status button.
+/// Whether anyone's update waits to be seen (muted people's aside): the dot on the Status
+/// button.
 pub fn has_unviewed(updates: &[Update], now: i64) -> bool {
-    updates.iter().any(|u| u.unviewed() && u.live(now))
+    updates
+        .iter()
+        .any(|u| u.unviewed() && !u.muted && u.live(now))
 }
 
 /// "Just now", "5 minutes ago", "3 hours ago".
@@ -313,6 +332,9 @@ pub struct Viewer {
     pub order: Vec<String>,
     /// It shows our own statuses: it closes after the last one.
     pub mine: bool,
+    /// Everyone else with updates when the viewer opened, in the pane's order: where the
+    /// arrows at the window's sides lead.
+    pub people: Vec<String>,
 }
 
 /// Where a step of the viewer leads.
@@ -336,7 +358,42 @@ impl Viewer {
             paused: false,
             order: sections.recent.iter().map(|g| g.sender.clone()).collect(),
             mine: group.updates.iter().all(|u| u.from_me),
+            people: sections.others().map(|g| g.sender.clone()).collect(),
         })
+    }
+
+    /// The person before (`forward` false) or after this one in the pane's order when the
+    /// viewer opened, who still has updates up.
+    pub fn neighbour(&self, updates: &[Update], now: i64, forward: bool) -> Option<String> {
+        if self.mine {
+            return None;
+        }
+        let sections = sections(updates, now);
+        let at = self.people.iter().position(|s| *s == self.sender)?;
+        let up = |s: &&String| sections.group(s).is_some();
+        if forward {
+            self.people[at + 1..].iter().find(up).cloned()
+        } else {
+            self.people[..at].iter().rev().find(up).cloned()
+        }
+    }
+
+    /// On to another person's updates (see [`Viewer::neighbour`]); false when there is none.
+    pub fn switch_person(&mut self, updates: &[Update], now: i64, forward: bool) -> bool {
+        let Some(next) = self.neighbour(updates, now, forward) else {
+            return false;
+        };
+        let Some(viewer) = Viewer::open(&next, updates, now) else {
+            return false;
+        };
+        let order = std::mem::take(&mut self.order);
+        let people = std::mem::take(&mut self.people);
+        *self = Viewer {
+            order,
+            people,
+            ..viewer
+        };
+        true
     }
 
     pub fn current(&self) -> Option<&str> {
@@ -401,7 +458,12 @@ impl Viewer {
         match Viewer::open(&next, updates, now) {
             Some(viewer) => {
                 let order = std::mem::take(&mut self.order);
-                *self = Viewer { order, ..viewer };
+                let people = std::mem::take(&mut self.people);
+                *self = Viewer {
+                    order,
+                    people,
+                    ..viewer
+                };
                 self.paused = false;
                 Step::Open
             }
@@ -448,7 +510,21 @@ pub struct StatusState {
     /// Keys taken from the window's input while the viewer is open (see
     /// [`crate::ui::status::take_keys`]): they never reach the chat behind it.
     pub keys: Vec<egui::Key>,
+    /// What is typed in the viewer's reply field.
+    pub reply: String,
+    /// The reply field has the keyboard: keys go to it, and the status waits.
+    pub typing: bool,
+    /// Our reaction to each status reacted to here, by status id.
+    pub reactions: HashMap<String, String>,
+    /// The reaction just sent, shown big for a moment.
+    pub reacted: Option<(String, std::time::Instant)>,
 }
+
+/// The heart under a status: WhatsApp's "like" is this reaction.
+pub const LIKE: &str = "❤️";
+
+/// The quick reactions beside the reply field.
+pub const QUICK_REACTIONS: [&str; 3] = ["😍", "😂", "😮"];
 
 /// Where downloaded status media is kept: a folder of its own, emptied as statuses expire.
 pub fn media_dir() -> PathBuf {
@@ -557,7 +633,84 @@ impl App {
 
     pub fn close_status_viewer(&mut self) {
         self.statuses.viewer = None;
+        self.statuses.typing = false;
+        self.statuses.reply.clear();
+        self.statuses.reacted = None;
         self.playback.close_viewer();
+    }
+
+    /// Answers a status in its poster's chat, quoting it.
+    pub fn reply_to_status(&mut self, id: &str) {
+        let text = self.statuses.reply.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.statuses.reply.clear();
+        if self.demo {
+            return;
+        }
+        self.send(Command::Status(StatusCommand::Reply {
+            id: id.to_owned(),
+            text,
+        }));
+    }
+
+    /// Reacts to a status with `emoji`; the same reaction again takes it back.
+    pub fn react_to_status(&mut self, id: &str, emoji: &str) {
+        let again = self.statuses.reactions.get(id).map(String::as_str) == Some(emoji);
+        if again {
+            self.statuses.reactions.remove(id);
+            self.statuses.reacted = None;
+        } else {
+            self.statuses
+                .reactions
+                .insert(id.to_owned(), emoji.to_owned());
+            self.statuses.reacted = Some((emoji.to_owned(), std::time::Instant::now()));
+        }
+        if self.demo {
+            return;
+        }
+        self.send(Command::Status(StatusCommand::React {
+            id: id.to_owned(),
+            emoji: if again {
+                String::new()
+            } else {
+                emoji.to_owned()
+            },
+        }));
+    }
+
+    /// Mutes or unmutes a person's status updates, here at once and on the phone.
+    pub fn mute_status_updates(&mut self, sender: &str, muted: bool) {
+        let mut participant = None;
+        for update in self.statuses.updates.iter_mut() {
+            if update.sender == sender && !update.from_me {
+                update.muted = muted;
+                participant.get_or_insert_with(|| update.participant.clone());
+            }
+        }
+        let Some(participant) = participant else {
+            return;
+        };
+        if self.demo {
+            let at = chrono::Utc::now().timestamp_millis();
+            if let Err(error) = self.db.write(|b| b.set_status_mute(sender, muted, at)) {
+                paths::debug_log(&format!("statuses: {error:#}"));
+            }
+            return;
+        }
+        self.send(Command::Status(StatusCommand::Mute {
+            sender: sender.to_owned(),
+            participant,
+            muted,
+        }));
+    }
+
+    /// Closes the viewer and opens the chat with a status's poster.
+    pub fn open_poster_chat(&mut self, ctx: &egui::Context, sender: &str) {
+        self.close_status_viewer();
+        crate::ui::rail::go(self, crate::app::Section::Chats);
+        self.open_chat(ctx, sender.to_owned());
     }
 
     /// Marks a status seen: here at once, in the store and, when the account sends read
@@ -736,6 +889,46 @@ mod tests {
         updates[2].viewed = true;
         assert_eq!(viewer.ahead(&updates, NOW), None);
         assert_eq!(viewer.next(&updates, NOW), Step::Close);
+    }
+
+    #[test]
+    fn muted_people_are_listed_apart_and_skipped() {
+        let mut updates = vec![
+            update("a1", ANA, NOW - 300, false),
+            update("s1", SOFI, NOW - 200, false),
+            update("l1", LEO, NOW - 100, true),
+            update("n1", NICO, NOW - 50, false),
+        ];
+        updates[1].muted = true;
+        let sections = sections(&updates, NOW);
+        let senders =
+            |groups: &[Group]| -> Vec<String> { groups.iter().map(|g| g.sender.clone()).collect() };
+        assert_eq!(senders(&sections.recent), [NICO, ANA]);
+        assert_eq!(senders(&sections.viewed), [LEO]);
+        assert_eq!(senders(&sections.muted), [SOFI]);
+        assert!(ring_of(&updates, SOFI, NOW).is_empty(), "no ring for muted");
+        // Moving on skips the muted; the arrows still reach everyone, in the pane's order.
+        let mut viewer = Viewer::open(ANA, &updates, NOW).unwrap();
+        assert_eq!(viewer.people, [NICO, ANA, LEO, SOFI]);
+        assert_eq!(
+            viewer.next(&updates, NOW),
+            Step::Close,
+            "only Nico was before"
+        );
+        let mut viewer = Viewer::open(ANA, &updates, NOW).unwrap();
+        assert_eq!(
+            viewer.neighbour(&updates, NOW, false).as_deref(),
+            Some(NICO)
+        );
+        assert!(viewer.switch_person(&updates, NOW, true));
+        assert_eq!(viewer.sender, LEO);
+        assert!(viewer.switch_person(&updates, NOW, true));
+        assert_eq!(viewer.sender, SOFI);
+        assert!(!viewer.switch_person(&updates, NOW, true), "the last one");
+        assert_eq!(viewer.people, [NICO, ANA, LEO, SOFI], "kept on the way");
+        // Unseen updates of the muted do not light the Status button.
+        updates.retain(|u| u.sender == SOFI);
+        assert!(!has_unviewed(&updates, NOW));
     }
 
     #[test]

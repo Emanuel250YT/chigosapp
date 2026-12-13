@@ -102,6 +102,14 @@ fn paste(app: &mut App, ctx: &egui::Context, raw: &mut RawInput) {
     }
 }
 
+/// The clipboard's text, if it holds any (for a field that takes only text).
+pub fn text() -> Option<String> {
+    match read(false) {
+        Pasted::Text(text) => Some(text),
+        _ => None,
+    }
+}
+
 /// The clipboard's content. Windows keeps one copy at a time, in several formats; this picks the
 /// one that copy meant: files, then a picture unless real text came with it, then text.
 fn read(attachments: bool) -> Pasted {

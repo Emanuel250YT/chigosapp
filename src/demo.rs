@@ -4,6 +4,7 @@ pub mod business;
 mod calls;
 mod channels;
 mod chat_tools;
+mod collections;
 pub mod docs;
 mod lists;
 mod status;
@@ -955,6 +956,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         {
             crate::ui::settings::demo(app, scene)
         }
+        Some(scene) if collections::handles(scene) => collections::enter(app, ctx, scene),
         _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));

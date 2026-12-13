@@ -39,6 +39,7 @@ pub mod rail;
 mod search;
 pub mod select;
 pub mod settings;
+mod starred;
 pub mod start;
 mod status;
 pub mod stickers;
@@ -711,6 +712,13 @@ fn main_view(app: &mut App, ui: &mut Ui) {
         .show_separator_line(false)
         .frame(fill(theme::BAR))
         .show(ui, |ui| rail::show(app, ui));
+    // The media of every chat takes the whole width beside the rail.
+    if app.section == Section::Media {
+        egui::CentralPanel::no_frame()
+            .frame(fill(theme::CHAT))
+            .show(ui, |ui| gallery::view(app, ui));
+        return;
+    }
     let width = (ui.max_rect().width() * 0.32).clamp(300.0, 420.0);
     egui::Panel::left("chats")
         .exact_size(width)
@@ -723,6 +731,9 @@ fn main_view(app: &mut App, ui: &mut Ui) {
                 return new_chat::show(app, ui);
             }
             match app.section {
+                Section::Chats | Section::Archived if app.starred.view.is_some() => {
+                    starred::pane(app, ui)
+                }
                 Section::Chats | Section::Archived => chat_list(app, ui),
                 Section::Status => status::pane(app, ui),
                 Section::Profile => me::view(app, ui),
@@ -730,7 +741,8 @@ fn main_view(app: &mut App, ui: &mut Ui) {
                 Section::Channels => channels::pane(app, ui),
                 Section::Communities => communities::pane(app, ui),
                 Section::Business => business::pane(app, ui),
-                Section::Media => gallery::pane(app, ui),
+                // The media of every chat takes the whole width (above).
+                Section::Media => {}
                 Section::Settings => settings::pane(app, ui),
             }
         });
@@ -745,7 +757,7 @@ fn main_view(app: &mut App, ui: &mut Ui) {
                 Section::Channels => channels::empty(app, ui),
                 Section::Communities => communities::empty(app, ui),
                 Section::Business => business::empty(app, ui),
-                Section::Media => gallery::empty(app, ui),
+                Section::Media => {}
                 Section::Settings => settings::empty(app, ui),
                 Section::Chats | Section::Archived | Section::Status | Section::Profile => {
                     chat::view(app, ui)

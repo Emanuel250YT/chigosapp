@@ -35,10 +35,12 @@ mod channels;
 mod chat_actions;
 mod groups_create;
 mod lists;
+mod message_actions;
 mod pins;
 mod reupload;
 pub mod settings;
 mod status;
+mod status_actions;
 mod stickers;
 mod voice;
 pub use chat_actions::{ChatAction, EIGHT_HOURS, ONE_WEEK};
@@ -46,6 +48,7 @@ pub use groups_create::{
     CommunitySpec, ContactSpec, Found, GroupSpec, GroupsCommand, GroupsEvent, Joined, Subgroup,
     looks_like_number, phone_digits,
 };
+pub use message_actions::{FORWARD_TO_AT_MOST, MessageCommand};
 pub use status::{StatusCommand, StatusEvent};
 pub use stickers::delete_files as delete_sticker_files;
 pub use voice::{Samples, VoiceCommand};
@@ -167,6 +170,8 @@ pub enum Command {
     Groups(GroupsCommand),
     /// Settings: privacy, blocked contacts, the default timer, link previews, mark unread.
     Settings(settings::SettingsCommand),
+    /// Starring, deleting for me and forwarding stored messages.
+    Messages(MessageCommand),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -323,6 +328,13 @@ pub enum Event {
     Groups(GroupsEvent),
     /// Answers to [`Command::Settings`], settings synced from the phone, reactions.
     Settings(settings::SettingsEvent),
+    /// A message was starred or unstarred in this chat (`None`: in any chat).
+    Starred(Option<ChatId>),
+    /// These messages of a chat were deleted for me, here or on the phone.
+    DeletedForMe {
+        chat: ChatId,
+        ids: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1135,6 +1147,11 @@ impl Ingest {
                 }
                 self.out.send(Event::Stickers);
             }
+            Event_::StarUpdate(update) => self.star_update(client, update).await,
+            Event_::DeleteMessageForMeUpdate(update) => {
+                self.deleted_for_me_elsewhere(client, update).await
+            }
+            Event_::UserStatusMuteUpdate(update) => self.status_mute_update(client, update).await,
             Event_::LabelEditUpdate(_)
             | Event_::LabelAssociationUpdate(_)
             | Event_::FavoritesUpdate(_) => self.list_event(client, event).await,
@@ -1810,6 +1827,7 @@ impl Ingest {
                 self.settings_command(client, command).await;
                 Ok(())
             }
+            Command::Messages(command) => self.message_command(client, command).await,
             Command::StickerSound { chat, id } => {
                 let result = self
                     .sticker_sound(client, &chat, &id)
@@ -2951,6 +2969,7 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
                     }
                 }
                 pins::store_history_pins(b, &chat, &sender, me, info)?;
+                message_actions::store_history_star(b, &chat, id, info)?;
                 for reaction in &info.reactions {
                     let Some(rkey) = reaction.key.as_option() else {
                         continue;

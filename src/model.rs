@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::Composed;
+
 /// A chat's JID as text (`5491112345678@s.whatsapp.net`, `1203...@g.us`, `...@lid`).
 pub type ChatId = String;
 
@@ -193,42 +195,78 @@ pub enum ViewOnceKind {
 }
 
 impl ViewOnceKind {
-    /// "View once photo", or "View once message" when the kind is not known.
+    /// "View once photo", or "View once message" when the kind is not known, kept in no
+    /// language.
+    pub fn phrase(self) -> Composed {
+        match self {
+            ViewOnceKind::Photo => say!("View once photo"),
+            ViewOnceKind::Video => say!("View once video"),
+            ViewOnceKind::Voice => say!("View once voice message"),
+            ViewOnceKind::Unknown => say!("View once message"),
+        }
+    }
+
+    /// [`ViewOnceKind::phrase`] in the interface's language.
     pub fn label(self) -> &'static str {
         match self {
-            ViewOnceKind::Photo => "View once photo",
-            ViewOnceKind::Video => "View once video",
-            ViewOnceKind::Voice => "View once voice message",
-            ViewOnceKind::Unknown => "View once message",
+            ViewOnceKind::Photo => t!("View once photo"),
+            ViewOnceKind::Video => t!("View once video"),
+            ViewOnceKind::Voice => t!("View once voice message"),
+            ViewOnceKind::Unknown => t!("View once message"),
         }
     }
 }
 
 impl Body {
-    /// The one-line summary used in the chat list and in quotes.
-    pub fn summary(&self) -> String {
+    /// The one-line summary used in the chat list and in quotes, kept in no language: what the
+    /// app says in it is put into words when it is drawn (see [`Composed`]).
+    pub fn composed_summary(&self) -> Composed {
         match self {
-            Body::Text(text) => first_line(text),
-            Body::Image { caption, .. } => with_caption("📷 Photo", caption),
-            Body::Video { caption, gif, .. } => {
-                with_caption(if *gif { "GIF" } else { "🎥 Video" }, caption)
+            Body::Text(text) => Composed::decode(text).first_line(120),
+            Body::Image { caption, .. } => {
+                with_caption(Composed::text("📷 ").and(say!("Photo")), caption)
             }
+            Body::Video { caption, gif, .. } => with_caption(
+                if *gif {
+                    say!("GIF")
+                } else {
+                    Composed::text("🎥 ").and(say!("Video"))
+                },
+                caption,
+            ),
             Body::Audio {
                 voice: true,
                 seconds,
                 ..
-            } => format!("🎤 Voice message ({})", clock(*seconds)),
-            Body::Audio { .. } => "🎵 Audio".to_owned(),
-            Body::Document { name, .. } => format!("📄 {name}"),
-            Body::Sticker { .. } => "Sticker".to_owned(),
-            Body::Location { name, .. } => with_caption("📍 Location", name),
-            Body::Contact { name } => format!("👤 {name}"),
-            Body::Poll { question, .. } => format!("📊 {question}"),
-            Body::ViewOnce { kind } => kind.label().to_owned(),
-            Body::Deleted => "This message was deleted".to_owned(),
-            Body::Notice(text) => text.clone(),
-            Body::Unsupported(what) => what.clone(),
+            } => Composed::text("🎤 ").and(say!("Voice message ({time})", time = clock(*seconds))),
+            Body::Audio { .. } => Composed::text("🎵 ").and(say!("Audio")),
+            Body::Document { name, .. } => Composed::text("📄 ").and(Composed::decode(name)),
+            Body::Sticker { .. } => say!("Sticker"),
+            Body::Location { name, .. } => {
+                let place = Composed::text("📍 ").and(say!("Location"));
+                match name.as_deref().filter(|n| !n.trim().is_empty()) {
+                    Some(name) => place
+                        .and_text(" · ")
+                        .and(Composed::decode(name).first_line(120)),
+                    None => place,
+                }
+            }
+            Body::Contact { name } => Composed::text("👤 ").and(Composed::decode(name)),
+            Body::Poll { question, .. } => Composed::text(format!("📊 {question}")),
+            Body::ViewOnce { kind } => kind.phrase(),
+            Body::Deleted => say!("This message was deleted"),
+            Body::Notice(text) | Body::Unsupported(text) => Composed::decode(text),
         }
+    }
+
+    /// The summary to keep (a chat's preview, a quote): see [`crate::i18n::shown`].
+    pub fn stored_summary(&self) -> String {
+        self.composed_summary().encode()
+    }
+
+    /// The summary in the interface's language.
+    pub fn summary(&self) -> String {
+        self.composed_summary().render()
     }
 
     pub fn has_media(&self) -> bool {
@@ -252,10 +290,11 @@ fn first_line(text: &str) -> String {
         .collect()
 }
 
-fn with_caption(label: &str, caption: &Option<String>) -> String {
+/// A label, then " · " and a caption's first line when there is one.
+fn with_caption(label: Composed, caption: &Option<String>) -> Composed {
     match caption.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        Some(caption) => format!("{label} · {}", first_line(caption)),
-        None => label.to_owned(),
+        Some(caption) => label.and_text(&format!(" · {}", first_line(caption))),
+        None => label,
     }
 }
 
@@ -417,7 +456,9 @@ impl Shared {
         match body {
             Body::Image { .. } | Body::Video { .. } => Shared::Media,
             Body::Document { .. } => Shared::Doc,
-            Body::Text(text) if !crate::markup::links(text).is_empty() => Shared::Link,
+            Body::Text(text) if !crate::markup::links(&crate::i18n::written(text)).is_empty() => {
+                Shared::Link
+            }
             _ => Shared::Nothing,
         }
     }
@@ -484,7 +525,7 @@ pub fn phone_label(jid: &str) -> String {
     if jid.ends_with("@s.whatsapp.net") && user.chars().all(|c| c.is_ascii_digit()) {
         format!("+{user}")
     } else if jid.ends_with("@lid") {
-        "Unknown contact".to_owned()
+        t!("Unknown contact").to_owned()
     } else {
         user.to_owned()
     }

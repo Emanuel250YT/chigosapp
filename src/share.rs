@@ -194,13 +194,19 @@ pub fn contacts_message(cards: &[Card]) -> wa::Message {
     message
 }
 
-/// "Ana and 2 other contacts", what the bubble of several contacts says.
+/// "Ana and 2 other contacts", what the bubble of several contacts says (on both sides: it
+/// goes in the message, in the sender's language, as phones send it).
 fn contacts_title(cards: &[Card]) -> String {
-    let first = cards.first().map_or("Contacts", |card| card.name.as_str());
+    let first = cards
+        .first()
+        .map_or(t!("Contacts"), |card| card.name.as_str());
     match cards.len() {
         0 | 1 => first.to_owned(),
-        2 => format!("{first} and 1 other contact"),
-        n => format!("{first} and {} other contacts", n - 1),
+        n => tn!(
+            "{first} and {n} other contact|{first} and {n} other contacts",
+            n = n - 1,
+            first = first
+        ),
     }
 }
 
@@ -258,17 +264,17 @@ pub enum PasteError {
 impl PasteError {
     pub fn message(self) -> &'static str {
         match self {
-            PasteError::ShortLink => {
+            PasteError::ShortLink => t!(
                 "Short links (goo.gl) only say where they lead online, and nothing here goes \
                  online. Open it in your browser and paste the long link from the address bar, or \
                  the coordinates."
-            }
-            PasteError::NoCoordinates => {
+            ),
+            PasteError::NoCoordinates => t!(
                 "This link has no coordinates in it. Open it in your browser, right-click the \
                  place and copy its coordinates."
-            }
+            ),
             PasteError::NotRecognized => {
-                "Paste a Google Maps link or coordinates like -34.6037, -58.3816."
+                t!("Paste a Google Maps link or coordinates like -34.6037, -58.3816.")
             }
         }
     }

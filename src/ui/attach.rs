@@ -35,23 +35,35 @@ pub fn can_go_view_once(path: &std::path::Path) -> bool {
     )
 }
 
-/// The menu's entries, each with its glyph and colour.
-const ENTRIES: [(Entry, &str, &str, Color32); 4] = [
-    (
-        Entry::Document,
-        glyph::DOCUMENT,
-        "Document",
-        theme::NAME_COLORS[2],
-    ),
-    (Entry::Media, glyph::PHOTOS, "Photos & videos", theme::LINK),
-    (
-        Entry::Contact,
-        glyph::CONTACT,
-        "Contact",
-        theme::NAME_COLORS[6],
-    ),
-    (Entry::Location, glyph::MAP_PIN, "Location", theme::ACCENT),
-];
+/// The menu's entries, each with its glyph, label and colour.
+fn entries() -> [(Entry, &'static str, &'static str, Color32); 4] {
+    [
+        (
+            Entry::Document,
+            glyph::DOCUMENT,
+            t!("Document"),
+            theme::NAME_COLORS[2],
+        ),
+        (
+            Entry::Media,
+            glyph::PHOTOS,
+            t!("Photos & videos"),
+            theme::LINK,
+        ),
+        (
+            Entry::Contact,
+            glyph::CONTACT,
+            t!("Contact"),
+            theme::NAME_COLORS[6],
+        ),
+        (
+            Entry::Location,
+            glyph::MAP_PIN,
+            t!("Location"),
+            theme::ACCENT,
+        ),
+    ]
+}
 
 /// Where `--demo-chat location` says we are: made up, Windows is never asked in demos.
 const DEMO_SPOT: Located = Located {
@@ -131,7 +143,7 @@ pub fn button(app: &mut App, ui: &mut Ui) {
     let response = if open {
         response
     } else {
-        response.on_hover_text("Attach")
+        response.on_hover_text(t!("Attach"))
     };
     if response.clicked() {
         app.attach_menu.open = !open;
@@ -224,10 +236,21 @@ fn menu(app: &mut App, ctx: &egui::Context, chat: &str) {
         .fixed_pos(pos2(anchor.left(), anchor.top() - 10.0))
         .pivot(Align2::LEFT_BOTTOM)
         .show(ctx, |ui| {
+            let entries = entries();
+            // Wider than usual when a language's labels need it.
+            let widest = entries
+                .iter()
+                .map(|(_, _, label, _)| {
+                    ui.painter()
+                        .layout_no_wrap((*label).to_owned(), menu_font(), Color32::PLACEHOLDER)
+                        .size()
+                        .x
+                })
+                .fold(0.0, f32::max);
             card_frame().inner_margin(6.0).show(ui, |ui| {
-                ui.set_width(MENU_WIDTH);
+                ui.set_width(MENU_WIDTH.max(widest + LABEL_LEFT + 16.0));
                 ui.spacing_mut().item_spacing.y = 2.0;
-                for (entry, icon, label, color) in ENTRIES {
+                for (entry, icon, label, color) in entries {
                     if menu_row(ui, icon, label, color).clicked() {
                         picked = Some(entry);
                     }
@@ -265,20 +288,27 @@ fn menu_row(ui: &mut Ui, icon: &str, label: &str, color: Color32) -> egui::Respo
         color,
     );
     ui.painter().text(
-        pos2(rect.left() + 46.0, rect.center().y),
+        pos2(rect.left() + LABEL_LEFT, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(14.5),
+        menu_font(),
         theme::TEXT,
     );
     response
+}
+
+/// Where a menu row's label starts, right of its glyph.
+const LABEL_LEFT: f32 = 46.0;
+
+fn menu_font() -> FontId {
+    FontId::proportional(14.5)
 }
 
 fn run(app: &mut App, ctx: &egui::Context, chat: &str, entry: Entry) {
     match entry {
         Entry::Document => {
             if let Some(files) = rfd::FileDialog::new()
-                .set_title("Send documents")
+                .set_title(t!("Send documents"))
                 .pick_files()
             {
                 app.attach_menu.documents.extend(files.iter().cloned());
@@ -295,8 +325,8 @@ fn run(app: &mut App, ctx: &egui::Context, chat: &str, entry: Entry) {
                 .copied()
                 .collect();
             if let Some(files) = rfd::FileDialog::new()
-                .set_title("Send photos and videos")
-                .add_filter("Photos and videos", &kinds)
+                .set_title(t!("Send photos and videos"))
+                .add_filter(t!("Photos and videos"), &kinds)
                 .pick_files()
             {
                 for file in &files {
@@ -340,7 +370,7 @@ fn contacts(app: &mut App, ctx: &egui::Context) {
     let mut send = false;
     let list_height = (ctx.content_rect().height() - 300.0).clamp(150.0, 380.0);
     modal(ctx, "attach-contacts", 400.0, |ui| {
-        close = title(ui, "Send contacts");
+        close = title(ui, t!("Send contacts"));
         ui.add_space(10.0);
         search_field(ui, &mut picker.query, &mut picker.focus);
         ui.add_space(8.0);
@@ -359,9 +389,9 @@ fn contacts(app: &mut App, ctx: &egui::Context) {
                     ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
                         let text = if picker.people.is_empty() {
-                            "Nobody with a phone number yet"
+                            t!("Nobody with a phone number yet")
                         } else {
-                            "No contacts match"
+                            t!("No contacts match")
                         };
                         ui.label(RichText::new(text).color(theme::MUTED));
                     });
@@ -393,7 +423,7 @@ fn contacts(app: &mut App, ctx: &egui::Context) {
                 send = send_button(ui, !names.is_empty()).clicked();
                 ui.add_space(8.0);
                 let summary = if names.is_empty() {
-                    "Pick one or more people".to_owned()
+                    t!("Pick one or more people").to_owned()
                 } else {
                     names.join(", ")
                 };
@@ -531,14 +561,14 @@ fn location(app: &mut App, ctx: &egui::Context) {
     let mut send = false;
     let mut action = None;
     modal(ctx, "attach-location", 420.0, |ui| {
-        close = title(ui, "Send location");
+        close = title(ui, t!("Send location"));
         ui.add_space(10.0);
         status(ui, &dialog, pasted.as_ref(), &mut action);
         ui.add_space(14.0);
-        caption(ui, "Or paste a map link or coordinates");
+        caption(ui, t!("Or paste a map link or coordinates"));
         let field = ui.add(
             TextEdit::singleline(&mut dialog.pasted)
-                .hint_text("maps.google.com/?q=… or -34.6037, -58.3816")
+                .hint_text(t!("maps.google.com/?q=… or -34.6037, -58.3816"))
                 .desired_width(f32::INFINITY)
                 .margin(Margin::symmetric(10, 7)),
         );
@@ -554,14 +584,14 @@ fn location(app: &mut App, ctx: &egui::Context) {
             );
         }
         ui.add_space(10.0);
-        caption(ui, "Place name (optional)");
+        caption(ui, t!("Place name (optional)"));
         ui.add(
             TextEdit::singleline(&mut dialog.name)
                 .desired_width(f32::INFINITY)
                 .margin(Margin::symmetric(10, 7)),
         );
         ui.add_space(8.0);
-        caption(ui, "Address (optional)");
+        caption(ui, t!("Address (optional)"));
         ui.add(
             TextEdit::singleline(&mut dialog.address)
                 .desired_width(f32::INFINITY)
@@ -574,7 +604,7 @@ fn location(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(8.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new("Only the message leaves this computer")
+                        RichText::new(t!("Only the message leaves this computer"))
                             .size(12.0)
                             .color(theme::FAINT),
                     )
@@ -638,9 +668,9 @@ fn status(
                     status_icon(ui, glyph::MAP_PIN, theme::ACCENT);
                     ui.vertical(|ui| {
                         strong(ui, &coordinates(latitude, longitude));
-                        muted(ui, "From the pasted link");
+                        muted(ui, t!("From the pasted link"));
                         ui.add_space(6.0);
-                        if small_button(ui, "View on map").clicked() {
+                        if small_button(ui, t!("View on map")).clicked() {
                             *action = Some(Action::Map(latitude, longitude));
                         }
                     });
@@ -651,14 +681,17 @@ fn status(
                         strong(ui, &coordinates(spot.latitude, spot.longitude));
                         muted(
                             ui,
-                            &format!("Your position, accurate to {}", distance(spot.accuracy)),
+                            &t!(
+                                "Your position, accurate to {distance}",
+                                distance = distance(spot.accuracy)
+                            ),
                         );
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if small_button(ui, "View on map").clicked() {
+                        ui.horizontal_wrapped(|ui| {
+                            if small_button(ui, t!("View on map")).clicked() {
                                 *action = Some(Action::Map(spot.latitude, spot.longitude));
                             }
-                            if small_button(ui, "Update").clicked() {
+                            if small_button(ui, t!("Update")).clicked() {
                                 *action = Some(Action::Retry);
                             }
                         });
@@ -667,18 +700,20 @@ fn status(
                 (_, Some(Fix::Blocked)) => {
                     status_icon(ui, glyph::MAP_PIN, theme::YELLOW);
                     ui.vertical(|ui| {
-                        strong(ui, "Location is off or not allowed");
+                        strong(ui, t!("Location is off or not allowed"));
                         muted(
                             ui,
-                            "Turn on Location services and “Let desktop apps access your \
-                             location” in Windows settings, then try again. Or paste a link below.",
+                            t!(
+                                "Turn on Location services and “Let desktop apps access your \
+                                 location” in Windows settings, then try again. Or paste a link below."
+                            ),
                         );
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if small_button(ui, "Open location settings").clicked() {
+                        ui.horizontal_wrapped(|ui| {
+                            if small_button(ui, t!("Open location settings")).clicked() {
                                 *action = Some(Action::Settings);
                             }
-                            if small_button(ui, "Try again").clicked() {
+                            if small_button(ui, t!("Try again")).clicked() {
                                 *action = Some(Action::Retry);
                             }
                         });
@@ -688,9 +723,9 @@ fn status(
                     status_icon(ui, glyph::ERROR, theme::YELLOW);
                     ui.vertical(|ui| {
                         strong(ui, why);
-                        muted(ui, "Try again, or paste a link below.");
+                        muted(ui, t!("Try again, or paste a link below."));
                         ui.add_space(6.0);
-                        if small_button(ui, "Try again").clicked() {
+                        if small_button(ui, t!("Try again")).clicked() {
                             *action = Some(Action::Retry);
                         }
                     });
@@ -702,8 +737,8 @@ fn status(
                         .color(theme::ACCENT)
                         .paint_at(ui, Rect::from_center_size(rect.center(), vec2(18.0, 18.0)));
                     ui.vertical(|ui| {
-                        strong(ui, "Finding your position…");
-                        muted(ui, "Windows location services");
+                        strong(ui, t!("Finding your position…"));
+                        muted(ui, t!("Windows location services"));
                     });
                 }
             });
@@ -730,9 +765,9 @@ fn coordinates(latitude: f64, longitude: f64) -> String {
 /// "about 35 m", "about 1.2 km".
 fn distance(meters: f64) -> String {
     if meters >= 1000.0 {
-        format!("about {:.1} km", meters / 1000.0)
+        t!("about {km} km", km = format!("{:.1}", meters / 1000.0))
     } else {
-        format!("about {} m", meters.round().max(1.0) as u32)
+        t!("about {m} m", m = meters.round().max(1.0) as u32)
     }
 }
 
@@ -789,7 +824,7 @@ pub(crate) fn title(ui: &mut Ui, text: &str) -> bool {
                 .color(theme::BRIGHT),
         );
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            close = icon_button(ui, glyph::CLOSE, "Close", 30.0).clicked();
+            close = icon_button(ui, glyph::CLOSE, t!("Close"), 30.0).clicked();
         });
     });
     close
@@ -811,7 +846,7 @@ fn search_field(ui: &mut Ui, query: &mut String, focus: &mut bool) {
                 );
                 let response = ui.add(
                     TextEdit::singleline(query)
-                        .hint_text("Search name or number")
+                        .hint_text(t!("Search name or number"))
                         .frame(Frame::NONE)
                         .desired_width(ui.available_width()),
                 );
@@ -826,7 +861,7 @@ pub(crate) fn send_button(ui: &mut Ui, enabled: bool) -> egui::Response {
     ui.add_enabled(
         enabled,
         egui::Button::new(
-            RichText::new("Send")
+            RichText::new(t!("Send"))
                 .font(theme::bold(14.5))
                 .color(theme::CHAT),
         )

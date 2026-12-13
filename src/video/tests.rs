@@ -540,7 +540,7 @@ fn a_source_that_fails_ends_its_stream_with_why() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let error = control.error().expect("an error");
-    assert!(error.contains("ran dry"), "{error}");
+    assert!(error.to_string().contains("ran dry"), "{error}");
     assert_eq!(receive(&rx, 3).len(), 3, "the pictures before it went out");
 }
 

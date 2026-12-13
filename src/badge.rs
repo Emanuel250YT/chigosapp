@@ -152,8 +152,7 @@ mod imp {
             let icon = super::label(unread).and_then(|text| icon(&text));
             let description = match unread {
                 0 => HSTRING::new(),
-                1 => HSTRING::from("1 unread message"),
-                n => HSTRING::from(format!("{n} unread messages")),
+                n => HSTRING::from(tn!("{n} unread message|{n} unread messages", n = n)),
             };
             let result = unsafe {
                 self.taskbar

@@ -10,7 +10,7 @@ use egui::{
 use std::collections::{HashMap, HashSet};
 
 use crate::app::{App, Auth, Connection, Filter, LinkMode, avatar_uri};
-use crate::model::{Chat, ChatKind, Status, resolve_people};
+use crate::model::{Chat, ChatKind, Status};
 use crate::session::{Activity, Command};
 use crate::theme::{self, glyph};
 
@@ -209,9 +209,9 @@ pub fn list_time(ts: i64) -> String {
     if days == 0 {
         time.format("%H:%M").to_string()
     } else if days == 1 {
-        "Yesterday".to_owned()
+        t!("Yesterday").to_owned()
     } else if (2..7).contains(&days) {
-        time.format("%A").to_string()
+        crate::i18n::weekday(&date).to_owned()
     } else if date.year() == today.year() {
         time.format("%d/%m").to_string()
     } else {
@@ -357,7 +357,7 @@ fn splash(app: &App, ui: &mut Ui) {
     ui.painter().text(
         rect.center() + vec2(0.0, 30.0),
         Align2::CENTER_CENTER,
-        "Connecting…",
+        t!("Connecting…"),
         FontId::proportional(14.0),
         theme::MUTED,
     );
@@ -389,40 +389,41 @@ fn login_view(app: &mut App, ui: &mut Ui) {
 
     let mut text_ui = ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
     text_ui.label(
-        RichText::new("Use Chigosapp on your computer")
+        RichText::new(t!("Use Chigosapp on your computer"))
             .font(theme::bold(26.0))
             .color(theme::BRIGHT),
     );
     text_ui.add_space(22.0);
-    let steps: &[&str] = match app.link_mode {
-        LinkMode::Qr => &[
-            "Open WhatsApp on your phone",
-            "Tap Menu or Settings and select Linked devices",
-            "Tap Link a device",
-            "Point your phone at this screen to scan the code",
+    let steps: [&str; 4] = match app.link_mode {
+        LinkMode::Qr => [
+            t!("Open WhatsApp on your phone"),
+            t!("Tap Menu or Settings and select Linked devices"),
+            t!("Tap Link a device"),
+            t!("Point your phone at this screen to scan the code"),
         ],
-        LinkMode::Phone => &[
-            "Type your phone number with the country code",
-            "On your phone: Linked devices > Link a device",
-            "Tap Link with phone number instead",
-            "Enter the 8-character code shown here",
+        LinkMode::Phone => [
+            t!("Type your phone number with the country code"),
+            t!("On your phone: Linked devices > Link a device"),
+            t!("Tap Link with phone number instead"),
+            t!("Enter the 8-character code shown here"),
         ],
     };
     for (i, step) in steps.iter().enumerate() {
-        text_ui.horizontal(|ui| {
+        // Longer languages wrap under the step instead of running into the code.
+        text_ui.horizontal_top(|ui| {
             ui.label(
                 RichText::new(format!("{}.", i + 1))
                     .font(theme::bold(16.0))
                     .color(theme::ACCENT),
             );
-            ui.label(RichText::new(*step).size(16.0).color(theme::TEXT));
+            ui.add(egui::Label::new(RichText::new(*step).size(16.0).color(theme::TEXT)).wrap());
         });
         text_ui.add_space(8.0);
     }
     text_ui.add_space(18.0);
     let switch = match app.link_mode {
-        LinkMode::Qr => "Link with phone number instead",
-        LinkMode::Phone => "Link with a QR code instead",
+        LinkMode::Qr => t!("Link with phone number instead"),
+        LinkMode::Phone => t!("Link with a QR code instead"),
     };
     if text_ui
         .link(RichText::new(switch).size(15.0).color(theme::ACCENT))
@@ -435,14 +436,15 @@ fn login_view(app: &mut App, ui: &mut Ui) {
         };
         app.pair_error = None;
     }
-    let foot = pos2(text_rect.left(), inner.bottom() - 8.0);
-    ui.painter().text(
-        foot,
-        Align2::LEFT_BOTTOM,
-        "Unofficial client, not affiliated with WhatsApp or Meta. Messages stay end-to-end encrypted.",
+    // Wrapped to the card, growing upwards, so a longer language stays inside it.
+    let foot = ui.painter().layout(
+        t!("Unofficial client, not affiliated with WhatsApp or Meta. Messages stay end-to-end encrypted.").to_owned(),
         FontId::proportional(12.0),
         theme::FAINT,
+        inner.width(),
     );
+    let foot_pos = pos2(text_rect.left(), inner.bottom() - 8.0 - foot.size().y);
+    ui.painter().galley(foot_pos, foot, theme::FAINT);
 
     match app.link_mode {
         LinkMode::Qr => qr_panel(app, ui, qr_rect),
@@ -460,7 +462,7 @@ fn qr_panel(app: &mut App, ui: &mut Ui, rect: Rect) {
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "Getting a code…",
+            t!("Getting a code…"),
             FontId::proportional(14.0),
             Color32::DARK_GRAY,
         );
@@ -497,7 +499,7 @@ fn qr_image(code: &str) -> Option<egui::ColorImage> {
 
 fn phone_panel(app: &mut App, ui: &mut Ui, rect: Rect) {
     let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    panel.label(RichText::new("Phone number").color(theme::MUTED));
+    panel.label(RichText::new(t!("Phone number")).color(theme::MUTED));
     panel.add_space(4.0);
     let response = panel.add(
         TextEdit::singleline(&mut app.phone_input)
@@ -512,7 +514,7 @@ fn phone_panel(app: &mut App, ui: &mut Ui, rect: Rect) {
     let button = panel.add_enabled(
         digits >= 8,
         egui::Button::new(
-            RichText::new("Get code")
+            RichText::new(t!("Get code"))
                 .font(theme::bold(15.0))
                 .color(theme::CHAT),
         )
@@ -532,7 +534,7 @@ fn phone_panel(app: &mut App, ui: &mut Ui, rect: Rect) {
         } else {
             code.clone()
         };
-        panel.label(RichText::new("Enter this code on your phone").color(theme::MUTED));
+        panel.label(RichText::new(t!("Enter this code on your phone")).color(theme::MUTED));
         panel.label(
             RichText::new(shown)
                 .font(FontId::monospace(34.0))
@@ -580,7 +582,7 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
     ui.painter().rect_filled(header, 0.0, theme::BAR);
     let me = app.me.clone().unwrap_or_default();
     let my_name = if app.my_name.is_empty() {
-        "You".to_owned()
+        t!("You").to_owned()
     } else {
         app.my_name.clone()
     };
@@ -594,20 +596,22 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
         &me,
         &my_name,
     );
-    ui.painter().text(
+    paint_text(
+        ui,
         pos2(header.left() + 64.0, header.center().y - 8.0),
-        Align2::LEFT_CENTER,
-        "Chats",
+        t!("Chats"),
         theme::bold(19.0),
         theme::BRIGHT,
+        full.width() - 160.0,
     );
     let (status, color) = match (&app.connection, app.syncing) {
-        (Connection::Online, Some(progress)) => {
-            (format!("Syncing history… {progress}%"), theme::ACCENT)
-        }
+        (Connection::Online, Some(progress)) => (
+            t!("Syncing history… {progress}%", progress = progress),
+            theme::ACCENT,
+        ),
         (Connection::Online, None) => (my_name, theme::MUTED),
-        (Connection::Connecting, _) => ("Connecting…".to_owned(), theme::YELLOW),
-        (Connection::Reconnecting(_), _) => ("Reconnecting…".to_owned(), theme::YELLOW),
+        (Connection::Connecting, _) => (t!("Connecting…").to_owned(), theme::YELLOW),
+        (Connection::Reconnecting(_), _) => (t!("Reconnecting…").to_owned(), theme::YELLOW),
     };
     paint_text(
         ui,
@@ -622,7 +626,7 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
     if ui
         .interact(mine, egui::Id::unique("my-profile-open"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Profile")
+        .on_hover_text(t!("Profile"))
         .clicked()
     {
         app.open_my_profile();
@@ -632,7 +636,7 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
         vec2(34.0, 34.0),
     );
     let mut menu_ui = ui.new_child(egui::UiBuilder::new().max_rect(menu_rect));
-    if icon_button(&mut menu_ui, glyph::SIGN_OUT, "Log out", 34.0).clicked() {
+    if icon_button(&mut menu_ui, glyph::SIGN_OUT, t!("Log out"), 34.0).clicked() {
         app.confirm_logout = true;
     }
     status::header_button(app, ui, pos2(header.right() - 68.0, header.center().y));
@@ -662,7 +666,7 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
                 let response = ui.add(
                     TextEdit::singleline(&mut app.search)
                         .id(egui::Id::unique("chat-search"))
-                        .hint_text("Search")
+                        .hint_text(t!("Search"))
                         .frame(Frame::NONE)
                         .desired_width(ui.available_width()),
                 );
@@ -713,9 +717,9 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
             let text = if app.chats.is_empty() {
-                "Your chats appear here as your phone sends them"
+                t!("Your chats appear here as your phone sends them")
             } else {
-                "No chats"
+                t!("No chats")
             };
             ui.label(RichText::new(text).color(theme::MUTED));
         });
@@ -799,7 +803,7 @@ fn fold_communities(app: &App, rows: Vec<(usize, String)>) -> Vec<Item> {
                 .communities
                 .get(community)
                 .cloned()
-                .unwrap_or_else(|| "Community".to_owned()),
+                .unwrap_or_else(|| t!("Community").to_owned()),
             groups,
             open,
         }));
@@ -907,14 +911,11 @@ fn folder_row(app: &mut App, ui: &mut Ui, folder: &Folder, now: i64) {
     let summary = match (folder.open, newest) {
         (false, Some(chat)) => {
             let group = &folder.groups[0].1;
-            let preview = resolve_people(&chat.preview, |jid| app.person_name(jid));
+            let preview = app.kept_text(&chat.preview);
             let preview = crate::markup::plain(&app.with_mentions(&preview, &[]));
             format!("{group}: {preview}")
         }
-        _ => {
-            let n = folder.groups.len();
-            format!("{n} group{}", if n == 1 { "" } else { "s" })
-        }
+        _ => tn!("{n} group|{n} groups", n = folder.groups.len()),
     };
     paint_text(
         ui,
@@ -938,13 +939,13 @@ fn folder_row(app: &mut App, ui: &mut Ui, folder: &Folder, now: i64) {
 /// shows.
 fn folder_menu(app: &mut App, ui: &mut Ui, folder: &Folder) {
     ui.label(
-        RichText::new("Folder picture from")
+        RichText::new(t!("Folder picture from"))
             .size(12.5)
             .color(theme::MUTED),
     );
     let picked = app.db.community_picture_from(&folder.jid).ok().flatten();
     if ui
-        .selectable_label(picked.is_none(), "The group with the most messages")
+        .selectable_label(picked.is_none(), t!("The group with the most messages"))
         .clicked()
     {
         app.pick_community_picture(&folder.jid, None);
@@ -1077,15 +1078,12 @@ fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, insi
     }
     let mut text_left = left;
     if let Some((who, activity, _)) = app.typing.get(&chat.id) {
-        let doing = if *activity == Activity::Recording {
-            "recording audio…"
-        } else {
-            "typing…"
-        };
-        let text = if chat.kind == ChatKind::Group {
-            format!("{} is {doing}", app.person_name(who))
-        } else {
-            doing.to_owned()
+        let recording = *activity == Activity::Recording;
+        let text = match (chat.kind == ChatKind::Group, recording) {
+            (true, true) => t!("{name} is recording audio…", name = app.person_name(who)),
+            (true, false) => t!("{name} is typing…", name = app.person_name(who)),
+            (false, true) => t!("recording audio…").to_owned(),
+            (false, false) => t!("typing…").to_owned(),
         };
         paint_text(
             ui,
@@ -1100,7 +1098,7 @@ fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, insi
             let width = ticks(ui, text_left + 18.0, bottom_y, chat.preview_status, 13.0);
             text_left += width + 6.0;
         }
-        let preview = resolve_people(&chat.preview, |jid| app.person_name(jid));
+        let preview = app.kept_text(&chat.preview);
         let preview = crate::markup::plain(&app.with_mentions(&preview, &[]));
         paint_text(
             ui,
@@ -1144,19 +1142,19 @@ fn confirm_logout(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             Frame::new().fill(theme::BAR).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(24)).show(ui, |ui| {
                 ui.set_width(380.0);
-                ui.label(RichText::new("Log out?").font(theme::bold(18.0)).color(theme::BRIGHT));
+                ui.label(RichText::new(t!("Log out?")).font(theme::bold(18.0)).color(theme::BRIGHT));
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("This unlinks Chigosapp from your phone and deletes the chats stored on this computer.")
+                    RichText::new(t!("This unlinks Chigosapp from your phone and deletes the chats stored on this computer."))
                         .color(theme::TEXT),
                 );
                 ui.add_space(18.0);
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Log out").color(Color32::WHITE)).fill(theme::RED).corner_radius(16.0).min_size(vec2(96.0, 32.0))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(t!("Log out")).color(Color32::WHITE)).fill(theme::RED).corner_radius(16.0).min_size(vec2(96.0, 32.0))).clicked() {
                         app.confirm_logout = false;
                         app.send(Command::Logout);
                     }
-                    if ui.add(egui::Button::new("Cancel").corner_radius(16.0).min_size(vec2(96.0, 32.0))).clicked()
+                    if ui.add(egui::Button::new(t!("Cancel")).corner_radius(16.0).min_size(vec2(96.0, 32.0))).clicked()
                         || ui.input(|i| i.key_pressed(Key::Escape))
                     {
                         app.confirm_logout = false;

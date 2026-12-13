@@ -231,10 +231,7 @@ impl Ingest {
             }
             Err(error) => {
                 paths::debug_log(&format!("lists: {} failed: {error:#}", command.kind()));
-                self.out.send(Event::Notice(format!(
-                    "Could not {}: {error}",
-                    command.label()
-                )));
+                self.out.send(Event::Notice(command.failure(&error)));
             }
         }
     }

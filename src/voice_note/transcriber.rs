@@ -196,16 +196,17 @@ fn run(
     )
 }
 
-/// What a failure says on screen.
+/// What a failure says on screen (the error itself stays in English, for the log).
 fn reason(error: &anyhow::Error) -> String {
     let text = format!("{error:#}");
-    if text.contains("AVX2") {
-        "This computer's processor cannot run the speech model.".to_owned()
+    let shown = if text.contains("AVX2") {
+        t!("This computer's processor cannot run the speech model.")
     } else if text.contains("decode") || text.contains("no sound") {
-        "This audio cannot be transcribed.".to_owned()
+        t!("This audio cannot be transcribed.")
     } else if text.contains("could not be loaded") || text.contains("speech model") {
-        "The speech model could not be loaded.".to_owned()
+        t!("The speech model could not be loaded.")
     } else {
-        "Transcription failed.".to_owned()
-    }
+        t!("Transcription failed.")
+    };
+    shown.to_owned()
 }

@@ -104,7 +104,8 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   file, contact and place names, poll questions and link titles, ignoring case and accents
   ("cancion" finds "Canción"); a result shows its message in the chat. Esc closes it.
 - Links come with the preview the sender's phone attached: picture, title and site.
-- Your profile (click your picture above the chats): change your photo, name and About.
+- Your profile (click your picture above the chats): change your photo, name and About, and the
+  interface's language.
 - A contact with status updates up has a ring around their picture in the chat list, one segment
   per update, green while unseen and grey once seen; clicking the picture opens them.
 - Status: the ring button above the chats (a green dot while updates wait) opens your contacts'
@@ -155,6 +156,12 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   second copy beside it; the request to GitHub carries a generic User-Agent and nothing else, and
   failures only reach the log. Builds from source (debug builds, or run from a Cargo `target`
   folder) never update themselves.
+- The interface speaks English, Spanish, Portuguese (Brazil), French, German, Italian, Polish,
+  Russian and Turkish. It starts in Windows' display language when it is one of those (else
+  English), and "Language" on your profile page picks another one, applied at once and kept in
+  `language.txt`. Messages are never translated. Group notices and chat previews are kept in no
+  language and put into words when drawn, so a new language changes them too; the ones earlier
+  versions kept in English are moved once when the store is opened.
 - Windows clipboard keys everywhere: Ctrl+C/X/V, Shift+Delete, Ctrl+Insert, Shift+Insert. Drag
   over messages to select their text; Ctrl+V pastes the latest copy, so copied pictures and files
   become attachments and text goes into the message box. Ctrl+F searches the chats, or the open
@@ -171,8 +178,9 @@ cargo run --release
 Data lives in `%LOCALAPPDATA%\Chigosapp`: `session.db` holds the linked-device keys, `messages.db`
 the chats, `media\` the downloads, `stickers\` the stickers made here and the ones the stickers tab
 downloaded, `update\` a verified new version waiting to be installed, `models\` the speech model
-for transcripts (once you agree to download it), and `debug.log` the client's own log (states and
-errors, never message text or transcripts).
+for transcripts (once you agree to download it), `zoom.txt` and `language.txt` the interface's size
+and language, and `debug.log` the client's own log (states and errors, never message text or
+transcripts).
 
 Logging out (the button next to "Chats") unlinks the device and deletes everything stored there.
 
@@ -194,7 +202,9 @@ In demo runs, `CHIGOSAPP_DEMO_MEDIA=<folder>` gives the media chat real files (`
 `video.mp4`, `sticker.webp`, `photo.jpg`, plus `photo.preview.png` for the bubble); without it the
 bubbles show their thumbnails. `CHIGOSAPP_DEMO_SEARCH=<text>` types another emoji search in the
 `emoji` scene (empty for the whole grid). `CHIGOSAPP_PLAYER_STATS=1` prints frames decoded,
-dropped and shown and sound frames played when a player closes.
+dropped and shown and sound frames played when a player closes. The demo runs in English;
+`CHIGOSAPP_LANG=<code>` (`es`, `pt-BR`, `fr`, `de`, `it`, `pl`, `ru`, `tr`) starts it, or the app, in
+another language, without saving it.
 
 ## Layout
 
@@ -204,11 +214,12 @@ dropped and shown and sound frames played when a player closes.
 | `src/db.rs` | The message store (SQLite, WAL): chats, messages with their decrypted protocol bytes, reactions, names, LID-to-number aliases, and each message's text folded for searching. |
 | `src/search.rs`, `src/ui/search.rs` | Searching a chat: folding case and accents, what a message is found by, snippets, and the search panel. |
 | `src/thumbs.rs` | Pictures for lists made from downloaded files (a video's frame, a PDF's first page), on their own thread. |
-| `src/convert.rs` | Protocol messages into what the window draws. |
+| `src/convert.rs`, `src/convert/legacy.rs` | Protocol messages into what the window draws; group notices as kept texts, and the English ones earlier versions kept read back into them. |
+| `src/i18n.rs`, `src/i18n/composed.rs`, `src/i18n/said.rs`, `locales/` | The interface's languages: `t!("English text")` and `tn!` for plurals, one JSON file of English to translation per language built into the program, Windows' language and the one picked, dates in words; texts kept in no language (`say!`), with the English of each phrase as its key, and "you" where a notice names us; errors in the app's own words (`said!`), English in the log and translated in the window. |
 | `src/app.rs` | State between frames and the event pump. |
 | `src/ui.rs`, `src/ui/chat.rs` | The link screen, the chat list and the chat. |
 | `src/profile.rs`, `src/ui/profile.rs` | The contact and group info panel: what WhatsApp answers, and the chat's media, docs and links from the store, page by page and searchable. |
-| `src/ui/me.rs`, `src/ui/photo.rs` | Your profile's settings, and profile photos full size. |
+| `src/ui/me.rs`, `src/ui/photo.rs` | Your profile's settings and the interface's language, and profile photos full size. |
 | `src/ui/chat_menu.rs`, `src/session/chat_actions.rs`, `src/db/chats.rs` | The chat list's right-click menu and its questions; the actions on the wire (app state, so the phone follows) and leaving groups; clearing and deleting chats in the store, which groups were left, and the JID the phone names each chat by. |
 | `src/lists.rs`, `src/ui/lists.rs` | Favorites and chat lists: what a list is and which are shown, their order, ids for new ones, the commands and the editor's changes; the filter chips, the list editor, the question before deleting a list and the chat menu's entries. |
 | `src/db/lists.rs`, `src/session/lists.rs` | The lists store (definitions, the chats in each by the JID the phone names them by, the ordered favorites) and lists on the wire: label and favorites events, the library's own copy read at each connection, the one-time favorites replay, and changes sent as app-state mutations. |
@@ -270,6 +281,12 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+A test checks that every language has every text the code passes to `t!`, `tn!`, `say!`, `say_n!`,
+`said!` and `key!`, with the same blanks (`{name}`) and as many plural forms as the language has (one and
+other; one, few and many in Polish and Russian), and no texts the code no longer uses.
+`cargo test texts_to_translate -- --ignored` writes the texts each language lacks to
+`target\i18n\`.
 
 The build compiles whisper.cpp with CMake (Ninja when it is on the PATH; CMake ships it). One test
 runs a real transcript when given a model and an audio file:

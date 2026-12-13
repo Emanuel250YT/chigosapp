@@ -35,19 +35,19 @@ pub enum ChatAction {
 }
 
 impl ChatAction {
-    /// What the notice says when it fails: "Could not {label}".
-    fn label(self) -> &'static str {
+    /// What the notice says when it fails, with the library's error.
+    fn failure(self, error: &dyn std::fmt::Display) -> String {
         match self {
-            Self::Pin(true) => "pin the chat",
-            Self::Pin(false) => "unpin the chat",
-            Self::Archive(true) => "archive the chat",
-            Self::Archive(false) => "unarchive the chat",
-            Self::Mute(_) => "mute the chat",
-            Self::Unmute => "unmute the chat",
-            Self::MarkRead => "mark the chat as read",
-            Self::Clear => "clear the chat",
-            Self::Delete => "delete the chat",
-            Self::Exit => "exit the group",
+            Self::Pin(true) => t!("Could not pin the chat: {error}", error = error),
+            Self::Pin(false) => t!("Could not unpin the chat: {error}", error = error),
+            Self::Archive(true) => t!("Could not archive the chat: {error}", error = error),
+            Self::Archive(false) => t!("Could not unarchive the chat: {error}", error = error),
+            Self::Mute(_) => t!("Could not mute the chat: {error}", error = error),
+            Self::Unmute => t!("Could not unmute the chat: {error}", error = error),
+            Self::MarkRead => t!("Could not mark the chat as read: {error}", error = error),
+            Self::Clear => t!("Could not clear the chat: {error}", error = error),
+            Self::Delete => t!("Could not delete the chat: {error}", error = error),
+            Self::Exit => t!("Could not exit the group: {error}", error = error),
         }
     }
 }
@@ -64,10 +64,7 @@ impl Ingest {
             }
             Err(error) => {
                 paths::debug_log(&format!("chats: {:?} failed: {error:#}", kind_of(action)));
-                self.out.send(Event::Notice(format!(
-                    "Could not {}: {error}",
-                    action.label()
-                )));
+                self.out.send(Event::Notice(action.failure(&error)));
             }
         }
     }
@@ -175,7 +172,7 @@ impl Ingest {
                 client.groups().leave(jid.clone()).await?;
                 self.db.write(|b| b.set_left(chat, true))?;
                 self.out
-                    .send(Event::Notice("You left the group".to_owned()));
+                    .send(Event::Notice(t!("You left the group").to_owned()));
             }
         }
         Ok(())
@@ -314,7 +311,13 @@ mod tests {
 
     #[test]
     fn failures_read_as_sentences() {
-        assert_eq!(ChatAction::Exit.label(), "exit the group");
-        assert_eq!(ChatAction::Mute(Some(EIGHT_HOURS)).label(), "mute the chat");
+        assert_eq!(
+            ChatAction::Exit.failure(&"offline"),
+            "Could not exit the group: offline"
+        );
+        assert_eq!(
+            ChatAction::Mute(Some(EIGHT_HOURS)).failure(&"offline"),
+            "Could not mute the chat: offline"
+        );
     }
 }

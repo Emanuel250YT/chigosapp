@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, anyhow};
 use cpal::traits::HostTrait;
 
-use crate::call::devices::{Linear, input_stream};
+use crate::call::devices::{DeviceError, Linear, input_stream};
 use crate::paths;
 use crate::playback::voice::RATE;
 
@@ -103,7 +103,8 @@ impl Recorder {
             }
             Err(_) => {
                 stop.store(true, Ordering::Relaxed);
-                Err(anyhow!("The microphone did not open in time."))
+                paths::debug_log("voice: the microphone did not open in time");
+                Err(anyhow!(said!("The microphone did not open in time.")))
             }
         }
     }
@@ -172,13 +173,14 @@ impl Drop for Recorder {
     }
 }
 
+/// Whether the microphone opened, or why not as the window says it.
 type Ready = std::sync::mpsc::Sender<Result<(), String>>;
 
 fn run(shared: Arc<Mutex<Capture>>, stop: Arc<AtomicBool>, ready: Ready) {
     let captured: Arc<Mutex<Vec<f32>>> = Arc::default();
     let opened = cpal::default_host()
         .default_input_device()
-        .ok_or_else(|| "No microphone was found.".to_owned())
+        .ok_or_else(DeviceError::no_microphone)
         .and_then(|device| {
             let captured = captured.clone();
             input_stream(&device, move |mono| {
@@ -193,8 +195,8 @@ fn run(shared: Arc<Mutex<Capture>>, stop: Arc<AtomicBool>, ready: Ready) {
     let (stream, rate) = match opened {
         Ok(opened) => opened,
         Err(error) => {
-            paths::debug_log(&format!("voice: microphone: {error}"));
-            let _ = ready.send(Err(error));
+            paths::debug_log(&format!("voice: {}", error.log));
+            let _ = ready.send(Err(error.shown));
             return;
         }
     };

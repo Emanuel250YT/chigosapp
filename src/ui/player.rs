@@ -22,11 +22,11 @@ pub fn controls(ui: &mut Ui, bar: Rect, player: &mut Player, sound: bool) -> Opt
             .circle_filled(play.center(), 18.0, Color32::from_white_alpha(24));
     }
     let (icon, tip) = if player.ended() {
-        (glyph::REPLAY, "Play again")
+        (glyph::REPLAY, t!("Play again"))
     } else if player.playing() {
-        (glyph::PAUSE, "Pause")
+        (glyph::PAUSE, t!("Pause"))
     } else {
-        (glyph::PLAY, "Play")
+        (glyph::PLAY, t!("Play"))
     };
     ui.painter().text(
         play.center(),
@@ -76,7 +76,7 @@ pub fn controls(ui: &mut Ui, bar: Rect, player: &mut Player, sound: bool) -> Opt
             },
         );
         if response
-            .on_hover_text(if muted { "Unmute" } else { "Mute" })
+            .on_hover_text(if muted { t!("Unmute") } else { t!("Mute") })
             .clicked()
         {
             let volume = if muted { 1.0 } else { 0.0 };

@@ -37,7 +37,7 @@ pub fn panel(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
         ui.add_space(SIDE - 8.0);
         let width = ui.available_width() - (SIDE - 8.0);
         let id = egui::Id::unique(("message-search", &search.chat));
-        let response = search_field(ui, &mut search.typed, id, "Search", width);
+        let response = search_field(ui, &mut search.typed, id, t!("Search"), width);
         if std::mem::take(&mut search.focus) {
             response.request_focus();
         }
@@ -67,7 +67,7 @@ pub fn panel(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
                 if search.busy {
                     spinner(ui);
                 } else {
-                    note(ui, "No messages found");
+                    note(ui, t!("No messages found"));
                 }
                 return;
             }
@@ -111,11 +111,11 @@ fn top_bar(ui: &mut Ui) -> bool {
     );
     let button = Rect::from_center_size(pos2(bar.left() + 30.0, bar.center().y), vec2(34.0, 34.0));
     let mut button_ui = ui.new_child(UiBuilder::new().max_rect(button));
-    let closed = icon_button(&mut button_ui, glyph::CLOSE, "Close (Esc)", 34.0).clicked();
+    let closed = icon_button(&mut button_ui, glyph::CLOSE, t!("Close (Esc)"), 34.0).clicked();
     paint_text(
         ui,
         pos2(bar.left() + 62.0, bar.center().y),
-        "Search messages",
+        t!("Search messages"),
         theme::bold(16.0),
         theme::BRIGHT,
         width - 80.0,
@@ -125,8 +125,10 @@ fn top_bar(ui: &mut Ui) -> bool {
 
 fn invitation(chat: &Chat, title: &str) -> String {
     match chat.kind {
-        ChatKind::Group | ChatKind::Channel => format!("Search for messages in {title}"),
-        _ => format!("Search for messages with {title}"),
+        ChatKind::Group | ChatKind::Channel => {
+            t!("Search for messages in {title}", title = title)
+        }
+        _ => t!("Search for messages with {title}", title = title),
     }
 }
 
@@ -155,7 +157,7 @@ fn result(app: &App, ui: &mut Ui, search: &MessageSearch, index: usize) -> bool 
     let inner = width - 2.0 * SIDE;
     let snippet = result_snippet(&message.body, message.link.as_deref(), &search.query);
     let who = if message.from_me {
-        "You".to_owned()
+        t!("You").to_owned()
     } else {
         app.person_name(&message.sender)
     };

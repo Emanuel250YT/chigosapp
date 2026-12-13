@@ -142,10 +142,11 @@ impl Batch<'_> {
     /// Redoes the previews earlier versions could not show. Returns how many.
     pub fn repair_previews(&self) -> Result<usize> {
         let chats: Vec<String> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id FROM chats WHERE preview LIKE 'Message not supported%'")?;
-            let rows = stmt.query_map([], |row| row.get(0))?;
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM chats WHERE preview LIKE 'Message not supported%' OR preview = ?1",
+            )?;
+            let unsupported = say!("Message not supported yet: open it on your phone").encode();
+            let rows = stmt.query_map([unsupported], |row| row.get(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         for chat in &chats {

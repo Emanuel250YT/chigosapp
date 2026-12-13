@@ -41,7 +41,8 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             };
             if let Some(save) = field(
                 ui,
-                "Your name",
+                "name",
+                t!("Your name"),
                 &name,
                 &mut view.name,
                 NAME_LIMIT,
@@ -51,16 +52,17 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             }
             note(
                 ui,
-                "This is not your username or PIN. This name will be visible to your WhatsApp contacts.",
+                t!("This is not your username or PIN. This name will be visible to your WhatsApp contacts."),
             );
             ui.add_space(18.0);
             let about = match &view.info {
                 Some(info) => info.about.clone().unwrap_or_default(),
-                None => "Loading…".to_owned(),
+                None => t!("Loading…").to_owned(),
             };
             if let Some(save) = field(
                 ui,
-                "About",
+                "about",
+                t!("About"),
                 &about,
                 &mut view.about,
                 ABOUT_LIMIT,
@@ -70,14 +72,19 @@ pub fn view(app: &mut App, ui: &mut Ui) {
             }
             ui.add_space(18.0);
             padded(ui, |ui| {
-                label(ui, "Phone");
+                label(ui, t!("Phone"));
                 let number = app.me.as_deref().map(phone_label).unwrap_or_default();
                 ui.label(RichText::new(number).size(15.5).color(theme::BRIGHT));
             });
             if let Some(error) = view.info.as_ref().and_then(|i| i.error.clone()) {
                 ui.add_space(14.0);
-                note(ui, &format!("Could not load everything: {error}"));
+                note(ui, &t!("Could not load everything: {error}", error = error));
             }
+            ui.add_space(18.0);
+            padded(ui, |ui| {
+                label(ui, t!("Language"));
+                language_choice(app, ui);
+            });
             ui.add_space(24.0);
             crate::ui::updates::section(app, ui);
         });
@@ -115,13 +122,13 @@ fn top_bar(ui: &mut Ui, view: &MyProfileView, actions: &mut Vec<Action>) {
         vec2(34.0, 34.0),
     );
     let mut button_ui = ui.new_child(egui::UiBuilder::new().max_rect(button));
-    if icon_button(&mut button_ui, glyph::BACK, "Back", 34.0).clicked() {
+    if icon_button(&mut button_ui, glyph::BACK, t!("Back"), 34.0).clicked() {
         actions.push(Action::Close);
     }
     ui.painter().text(
         egui::pos2(bar.left() + 62.0, bar.center().y),
         Align2::LEFT_CENTER,
-        "Profile",
+        t!("Profile"),
         theme::bold(17.0),
         theme::BRIGHT,
     );
@@ -184,7 +191,7 @@ fn picture(app: &mut App, ui: &mut Ui, view: &MyProfileView, actions: &mut Vec<A
         ui.painter().text(
             rect.center() + vec2(0.0, 18.0),
             Align2::CENTER_CENTER,
-            "CHANGE PROFILE\nPHOTO",
+            t!("CHANGE PROFILE\nPHOTO"),
             FontId::proportional(12.0),
             theme::BRIGHT,
         );
@@ -196,22 +203,23 @@ fn picture(app: &mut App, ui: &mut Ui, view: &MyProfileView, actions: &mut Vec<A
         return;
     }
     egui::Popup::menu(&response).show(|ui| {
-        if ui.button("View photo").clicked() {
+        if ui.button(t!("View photo")).clicked() {
             actions.push(Action::ViewPhoto);
         }
-        if ui.button("Upload photo").clicked() {
+        if ui.button(t!("Upload photo")).clicked() {
             actions.push(Action::PickPicture);
         }
-        if ui.button("Remove photo").clicked() {
+        if ui.button(t!("Remove photo")).clicked() {
             actions.push(Action::Edit(ProfileEdit::RemovePicture));
         }
     });
 }
 
 /// A value with a pencil; while editing, a text box that saves on Enter or the check mark.
-/// Returns the text to save.
+/// Returns the text to save. id names the field whatever the language.
 fn field(
     ui: &mut Ui,
+    id: &str,
     title: &str,
     value: &str,
     editing: &mut Option<String>,
@@ -229,7 +237,7 @@ fn field(
                 ui.horizontal(|ui| {
                     let edit = ui.add(
                         egui::TextEdit::singleline(text)
-                            .id(egui::Id::unique(("my-profile-field", title)))
+                            .id(egui::Id::unique(("my-profile-field", id)))
                             .char_limit(limit)
                             .frame(Frame::NONE)
                             .font(FontId::proportional(15.5))
@@ -245,7 +253,7 @@ fn field(
                             .color(theme::FAINT),
                     );
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if icon_button(ui, glyph::CHECK, "Save", 30.0).clicked() || enter {
+                    if icon_button(ui, glyph::CHECK, t!("Save"), 30.0).clicked() || enter {
                         done = true;
                     }
                     let line = edit.rect.left_bottom().y + 2.0;
@@ -283,7 +291,7 @@ fn field(
                     );
                     if saving {
                         ui.add(egui::Spinner::new().size(16.0).color(theme::MUTED));
-                    } else if icon_button(ui, glyph::EDIT, "Edit", 30.0).clicked() {
+                    } else if icon_button(ui, glyph::EDIT, t!("Edit"), 30.0).clicked() {
                         *editing = Some(value.to_owned());
                     }
                 });
@@ -312,4 +320,33 @@ fn note(ui: &mut Ui, text: &str) {
     padded(ui, |ui| {
         ui.add(egui::Label::new(RichText::new(text).size(13.0).color(theme::FAINT)).wrap());
     });
+}
+
+/// The interface's language: Windows' first, then each language in its own name. A pick
+/// shows at once and is kept for the next launch (crate::i18n).
+fn language_choice(app: &mut App, ui: &mut Ui) {
+    use crate::i18n::Language;
+    let automatic = t!(
+        "Same as Windows ({language})",
+        language = Language::of_windows().name()
+    );
+    let mut chosen = app.language;
+    let selected = chosen.map_or_else(|| automatic.clone(), |language| language.name().to_owned());
+    egui::ComboBox::from_id_salt("interface-language")
+        .width(ui.available_width().min(320.0))
+        .height(360.0)
+        .selected_text(RichText::new(selected).size(15.5).color(theme::BRIGHT))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut chosen, None, automatic);
+            for language in Language::ALL {
+                ui.selectable_value(&mut chosen, Some(language), language.name());
+            }
+        });
+    if chosen != app.language {
+        app.language = chosen;
+        crate::i18n::choose(chosen);
+        if let Some(tray) = &mut app.tray {
+            tray.relabel();
+        }
+    }
 }

@@ -12,7 +12,7 @@ use crate::model::{Body, Chat, ChatKind, Message, clock, link_domain, phone_labe
 use crate::profile::{ProfileTab, ProfileView, SharedList, month_label, month_of};
 use crate::theme::{self, glyph};
 use crate::thumbs::{Kind, Thumb};
-use crate::ui::chat::{last_seen, picture_size, size_label};
+use crate::ui::chat::{picture_size, size_label};
 use crate::ui::docview::type_color;
 use crate::ui::{avatar, icon_button, paint_text, search_field};
 
@@ -113,9 +113,9 @@ fn top_bar(ui: &mut Ui, chat: &Chat, view: &ProfileView, actions: &mut Vec<Actio
     let button = Rect::from_center_size(pos2(bar.left() + 30.0, bar.center().y), vec2(34.0, 34.0));
     let mut button_ui = ui.new_child(UiBuilder::new().max_rect(button));
     let (icon, tooltip) = if overview {
-        (glyph::CLOSE, "Close")
+        (glyph::CLOSE, t!("Close"))
     } else {
-        (glyph::BACK, "Back")
+        (glyph::BACK, t!("Back"))
     };
     if icon_button(&mut button_ui, icon, tooltip, 34.0).clicked() {
         actions.push(if overview {
@@ -125,12 +125,12 @@ fn top_bar(ui: &mut Ui, chat: &Chat, view: &ProfileView, actions: &mut Vec<Actio
         });
     }
     let heading = if !overview {
-        "Media, links and docs"
+        t!("Media, links and docs")
     } else {
         match chat.kind {
-            ChatKind::Group => "Group info",
-            ChatKind::Channel => "Channel info",
-            _ => "Contact info",
+            ChatKind::Group => t!("Group info"),
+            ChatKind::Channel => t!("Channel info"),
+            _ => t!("Contact info"),
         }
     };
     paint_text(
@@ -168,7 +168,7 @@ fn overview(
                 Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("View photo");
+            .on_hover_text(t!("View photo"));
         if click.clicked() {
             actions.push(Action::Photo(title.to_owned(), bytes));
         }
@@ -200,7 +200,7 @@ fn overview(
             let number = if pn.ends_with("@s.whatsapp.net") {
                 phone_label(&pn)
             } else {
-                "Number hidden".to_owned()
+                t!("Number hidden").to_owned()
             };
             if number != title {
                 ui.add_space(4.0);
@@ -218,9 +218,9 @@ fn overview(
                 );
             }
             let presence = match app.presence.get(&chat.id) {
-                Some((true, _)) => Some(("online".to_owned(), theme::ACCENT)),
+                Some((true, _)) => Some((t!("online").to_owned(), theme::ACCENT)),
                 Some((false, Some(seen))) if *seen > 0 => {
-                    Some((format!("last seen {}", last_seen(*seen)), theme::MUTED))
+                    Some((last_seen_line(*seen), theme::MUTED))
                 }
                 _ => None,
             };
@@ -232,8 +232,8 @@ fn overview(
         ChatKind::Group => {
             let members = info
                 .and_then(|i| i.member_count)
-                .map_or("Group".to_owned(), |n| {
-                    format!("Group · {n} member{}", if n == 1 { "" } else { "s" })
+                .map_or(t!("Group").to_owned(), |n| {
+                    tn!("Group · {n} member|Group · {n} members", n = n)
                 });
             ui.add_space(4.0);
             centered(ui, &members, FontId::proportional(14.5), theme::MUTED);
@@ -245,44 +245,55 @@ fn overview(
     // About, or the group's description.
     match chat.kind {
         ChatKind::Direct => section(ui, |ui| {
-            caption(ui, "About");
+            caption(ui, t!("About"));
             match info {
-                None => faint(ui, "Loading…"),
+                None => faint(ui, t!("Loading…")),
                 Some(info) => {
                     if let Some(business) = &info.business {
-                        body(ui, &format!("Business account · {business}"));
+                        body(
+                            ui,
+                            &t!("Business account · {business}", business = business),
+                        );
                         ui.add_space(4.0);
                     }
                     match (&info.about, &info.error) {
                         (Some(about), _) => body(ui, about),
-                        (None, Some(error)) => faint(ui, &format!("Could not load: {error}")),
-                        (None, None) => faint(ui, "Not shared"),
+                        (None, Some(error)) => {
+                            faint(ui, &t!("Could not load: {error}", error = error));
+                        }
+                        (None, None) => faint(ui, t!("Not shared")),
                     }
                 }
             }
         }),
         ChatKind::Group => section(ui, |ui| {
-            caption(ui, "Description");
+            caption(ui, t!("Description"));
             match info {
-                None => faint(ui, "Loading…"),
+                None => faint(ui, t!("Loading…")),
                 Some(info) => {
                     match (&info.description, &info.error) {
                         (Some(text), _) => body(ui, text),
-                        (None, Some(error)) => faint(ui, &format!("Could not load: {error}")),
-                        (None, None) => faint(ui, "No description"),
+                        (None, Some(error)) => {
+                            faint(ui, &t!("Could not load: {error}", error = error));
+                        }
+                        (None, None) => faint(ui, t!("No description")),
                     }
                     if let Some(created) = info.created {
-                        let by = info
-                            .creator
-                            .as_deref()
-                            .map(|jid| format!(" by {}", app.person_name(jid)))
-                            .unwrap_or_default();
+                        let date = list_date(created);
+                        let line = match info.creator.as_deref() {
+                            Some(jid) => t!(
+                                "Created by {name}, {date}",
+                                name = app.person_name(jid),
+                                date = date
+                            ),
+                            None => t!("Created, {date}", date = date),
+                        };
                         ui.add_space(8.0);
-                        faint(ui, &format!("Created{by}, {}", list_date(created)));
+                        faint(ui, &line);
                     }
                     if info.announcement {
                         ui.add_space(4.0);
-                        faint(ui, "Only admins can send messages");
+                        faint(ui, t!("Only admins can send messages"));
                     }
                 }
             }
@@ -291,14 +302,13 @@ fn overview(
     }
 
     if let Some(community) = &chat.community {
-        let name = app
-            .communities
-            .get(community)
-            .cloned()
-            .unwrap_or_else(|| "a community".to_owned());
+        let part_of = match app.communities.get(community) {
+            Some(name) => t!("Part of {name}", name = name),
+            None => t!("Part of a community").to_owned(),
+        };
         section(ui, |ui| {
-            caption(ui, "Community");
-            body(ui, &format!("Part of {name}"));
+            caption(ui, t!("Community"));
+            body(ui, &part_of);
         });
     }
 
@@ -307,7 +317,7 @@ fn overview(
     if let Some(info) = info.filter(|i| !i.members.is_empty()) {
         section(ui, |ui| {
             let count = info.member_count.unwrap_or(info.members.len() as u32);
-            caption(ui, &format!("{count} members"));
+            caption(ui, &tn!("{n} member|{n} members", n = count));
             ui.add_space(4.0);
             for member in &info.members {
                 member_row(app, ui, &member.jid, member.admin, actions);
@@ -316,9 +326,9 @@ fn overview(
                 ui.add_space(6.0);
                 faint(
                     ui,
-                    &format!(
-                        "{} more not listed by WhatsApp",
-                        count - info.members.len() as u32
+                    &tn!(
+                        "{n} more not listed by WhatsApp|{n} more not listed by WhatsApp",
+                        n = count - info.members.len() as u32
                     ),
                 );
             }
@@ -333,13 +343,6 @@ fn shared_preview(app: &mut App, ui: &mut Ui, view: &ProfileView, actions: &mut 
         let width = ui.available_width();
         let (row, response) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click());
         let hovered = response.hovered();
-        ui.painter().text(
-            pos2(row.left(), row.center().y),
-            Align2::LEFT_CENTER,
-            "Media, links and docs",
-            FontId::proportional(13.5),
-            if hovered { theme::TEXT } else { theme::MUTED },
-        );
         // Older messages still being sorted can add to the count.
         let count = match (view.loaded, view.sorting) {
             (false, _) => "…".to_owned(),
@@ -353,12 +356,21 @@ fn shared_preview(app: &mut App, ui: &mut Ui, view: &ProfileView, actions: &mut 
             theme::icon(11.0),
             theme::MUTED,
         );
-        ui.painter().text(
+        let count = ui.painter().text(
             pos2(chevron.left() - 8.0, row.center().y),
             Align2::RIGHT_CENTER,
             count,
             FontId::proportional(13.5),
             theme::MUTED,
+        );
+        // Cut short before the count when the language says it at length.
+        paint_text(
+            ui,
+            pos2(row.left(), row.center().y),
+            t!("Media, links and docs"),
+            FontId::proportional(13.5),
+            if hovered { theme::TEXT } else { theme::MUTED },
+            count.left() - 12.0 - row.left(),
         );
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -368,7 +380,7 @@ fn shared_preview(app: &mut App, ui: &mut Ui, view: &ProfileView, actions: &mut 
         }
         if !view.loaded {
             ui.add_space(8.0);
-            faint(ui, "Loading…");
+            faint(ui, t!("Loading…"));
             return;
         }
         if view.strip.is_empty() {
@@ -408,7 +420,7 @@ fn member_row(app: &mut App, ui: &mut Ui, jid: &str, admin: bool, actions: &mut 
     let left = rect.left() + 54.0;
     let mut right = rect.right();
     if admin {
-        let label = "Group admin";
+        let label = t!("Group admin");
         let galley = ui.painter().layout_no_wrap(
             label.to_owned(),
             FontId::proportional(11.5),
@@ -470,9 +482,9 @@ fn tabs(ui: &mut Ui, view: &ProfileView, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.add_space(SIDE - 8.0);
         for (tab, label) in [
-            (ProfileTab::Media, "Media"),
-            (ProfileTab::Docs, "Docs"),
-            (ProfileTab::Links, "Links"),
+            (ProfileTab::Media, t!("Media")),
+            (ProfileTab::Docs, t!("Docs")),
+            (ProfileTab::Links, t!("Links")),
         ] {
             let selected = view.tab == tab;
             let text = RichText::new(label).size(13.5).color(if selected {
@@ -500,9 +512,9 @@ fn tabs(ui: &mut Ui, view: &ProfileView, actions: &mut Vec<Action>) {
 /// only what is loaded) once typing settles.
 fn filter_field(ui: &mut Ui, tab: ProfileTab, list: &mut SharedList) {
     let hint = match tab {
-        ProfileTab::Media => "Search by caption or sender",
-        ProfileTab::Docs => "Search by file name or caption",
-        _ => "Search by address, title or text",
+        ProfileTab::Media => t!("Search by caption or sender"),
+        ProfileTab::Docs => t!("Search by file name or caption"),
+        _ => t!("Search by address, title or text"),
     };
     ui.horizontal(|ui| {
         ui.add_space(SIDE - 8.0);
@@ -812,13 +824,12 @@ fn doc_details(name: &str, size: u64, pages: u32, ts: i64) -> String {
     let extension = extension_of(name).to_ascii_uppercase();
     let pages = match pages {
         0 => String::new(),
-        1 => "1 page".to_owned(),
-        n => format!("{n} pages"),
+        n => tn!("{n} page|{n} pages", n = n),
     };
     [
         pages,
         if extension.is_empty() {
-            "File".to_owned()
+            t!("File").to_owned()
         } else {
             extension
         },
@@ -837,6 +848,7 @@ fn doc_tile(app: &mut App, ui: &Ui, message: &Message, tile: Rect) {
     let Body::Document { name, thumb, .. } = &message.body else {
         return;
     };
+    let name = crate::i18n::shown(name);
     let radius = CornerRadius::same(6);
     if let Some(bytes) = thumb {
         let uri = format!("bytes://doc-thumb/{}/{}.jpg", message.chat, message.id);
@@ -853,7 +865,7 @@ fn doc_tile(app: &mut App, ui: &Ui, message: &Message, tile: Rect) {
             .paint_at(ui, tile);
         return;
     }
-    let extension = extension_of(name);
+    let extension = extension_of(&name);
     if extension == "pdf" {
         let key = (message.chat.clone(), message.id.clone());
         let path = match app.media.get(&key) {
@@ -872,15 +884,25 @@ fn doc_tile(app: &mut App, ui: &Ui, message: &Message, tile: Rect) {
     let color = type_color(&extension);
     ui.painter().rect_filled(tile, radius, color);
     let label: String = if extension.is_empty() {
-        "FILE".to_owned()
+        t!("FILE").to_owned()
     } else {
         extension.to_ascii_uppercase().chars().take(4).collect()
     };
-    let size = if label.chars().count() > 3 {
+    let mut size = if label.chars().count() > 3 {
         10.5
     } else {
         12.0
     };
+    // A longer word for "FILE" shrinks to fit the tile.
+    let room = tile.width() - 6.0;
+    let wide = ui
+        .painter()
+        .layout_no_wrap(label.clone(), theme::bold(size), Color32::WHITE)
+        .size()
+        .x;
+    if wide > room {
+        size = (size * room / wide).max(7.0);
+    }
     ui.painter().text(
         tile.center(),
         Align2::CENTER_CENTER,
@@ -902,6 +924,8 @@ fn docs(app: &mut App, ui: &mut Ui, list: &SharedList, actions: &mut Vec<Action>
         else {
             continue;
         };
+        let name = crate::i18n::shown(name);
+        let name = name.as_ref();
         let width = ui.available_width();
         let (rect, response) = ui.allocate_exact_size(vec2(width, 64.0), Sense::click());
         if !ui.is_rect_visible(rect) {
@@ -986,7 +1010,8 @@ fn link_url(message: &Message) -> Option<String> {
     let Body::Text(text) = &message.body else {
         return None;
     };
-    crate::markup::links(text)
+    // Links are only looked for in what people wrote.
+    crate::markup::links(&crate::i18n::written(text))
         .into_iter()
         .next()
         .map(|(_, url)| url)
@@ -1002,8 +1027,8 @@ fn links(app: &mut App, ui: &mut Ui, list: &SharedList) {
             continue;
         };
         let text = match &message.body {
-            Body::Text(text) => text.as_str(),
-            _ => "",
+            Body::Text(text) => crate::i18n::shown(text),
+            _ => std::borrow::Cow::Borrowed(""),
         };
         let title = message.link.as_ref().and_then(|l| l.title.clone());
         // The text's first line, unless it says no more than the address.
@@ -1062,7 +1087,7 @@ fn links(app: &mut App, ui: &mut Ui, list: &SharedList) {
             y += 18.0;
         }
         let who = if message.from_me {
-            "You".to_owned()
+            t!("You").to_owned()
         } else {
             app.person_name(&message.sender)
         };
@@ -1093,16 +1118,16 @@ fn empty_or_loading(ui: &mut Ui, list: &SharedList, sorting: bool, tab: ProfileT
     ui.add_space(40.0);
     ui.vertical_centered(|ui| {
         let text = if !list.asked || list.busy || list.settling() {
-            "Loading…".to_owned()
+            t!("Loading…").to_owned()
         } else if !list.query.is_empty() {
-            format!("No results for “{}”", list.typed.trim())
+            t!("No results for “{query}”", query = list.typed.trim())
         } else if sorting {
-            "Loading…".to_owned()
+            t!("Loading…").to_owned()
         } else {
             match tab {
-                ProfileTab::Media => "No media yet",
-                ProfileTab::Docs => "No documents yet",
-                _ => "No links yet",
+                ProfileTab::Media => t!("No media yet"),
+                ProfileTab::Docs => t!("No documents yet"),
+                _ => t!("No links yet"),
             }
             .to_owned()
         };
@@ -1174,8 +1199,27 @@ fn list_date(ts: i64) -> String {
         return String::new();
     };
     match (Local::now().date_naive() - time.date_naive()).num_days() {
-        0 => "Today".to_owned(),
-        1 => "Yesterday".to_owned(),
+        0 => t!("Today").to_owned(),
+        1 => t!("Yesterday").to_owned(),
         _ => time.format("%d/%m/%Y").to_string(),
+    }
+}
+
+/// "last seen today at 14:05", "last seen yesterday at …" or "last seen 04/12/2026 at …": one
+/// whole sentence per case, since languages put the words in other orders.
+fn last_seen_line(ts: i64) -> String {
+    use chrono::{Local, TimeZone};
+    let Some(time) = Local.timestamp_opt(ts, 0).single() else {
+        return String::new();
+    };
+    let clock = time.format("%H:%M").to_string();
+    match (Local::now().date_naive() - time.date_naive()).num_days() {
+        0 => t!("last seen today at {time}", time = clock),
+        1 => t!("last seen yesterday at {time}", time = clock),
+        _ => t!(
+            "last seen {date} at {time}",
+            date = time.format("%d/%m/%Y"),
+            time = clock
+        ),
     }
 }

@@ -36,8 +36,10 @@ use crate::video::color::{chroma, luma, nv12_len};
 pub struct Monitor {
     /// Stable within a run: adapter and output order.
     pub id: (u32, u32),
-    /// "Screen 1", "Screen 2": Windows' own display numbers.
+    /// "Screen 1", "Screen 2": Windows' own display numbers (in English, for the log).
     pub name: String,
+    /// Windows' display number alone ("1", "2"), for the share menu's own words.
+    pub number: String,
     pub primary: bool,
     /// Where it sits on the desktop, in pixels.
     pub left: i32,
@@ -93,6 +95,7 @@ pub fn monitors() -> Vec<Monitor> {
             found.push(Monitor {
                 id: (adapter_index, output_index),
                 name: format!("Screen {number}"),
+                number,
                 primary,
                 left,
                 top,

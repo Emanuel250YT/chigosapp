@@ -36,14 +36,14 @@ impl Category {
 
     pub fn label(self) -> &'static str {
         match self {
-            Category::Smileys => "Smileys & People",
-            Category::Animals => "Animals & Nature",
-            Category::Food => "Food & Drink",
-            Category::Activity => "Activity",
-            Category::Travel => "Travel & Places",
-            Category::Objects => "Objects",
-            Category::Symbols => "Symbols",
-            Category::Flags => "Flags",
+            Category::Smileys => t!("Smileys & People"),
+            Category::Animals => t!("Animals & Nature"),
+            Category::Food => t!("Food & Drink"),
+            Category::Activity => t!("Activity"),
+            Category::Travel => t!("Travel & Places"),
+            Category::Objects => t!("Objects"),
+            Category::Symbols => t!("Symbols"),
+            Category::Flags => t!("Flags"),
         }
     }
 

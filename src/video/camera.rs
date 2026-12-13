@@ -36,6 +36,7 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::core::{GUID, HRESULT, Interface, PCSTR, PCWSTR, s, w};
 
+use crate::i18n::Said;
 use crate::video::call::PeerFrames;
 use crate::video::color::{Colorimetry, chroma, luma, nv12_len, nv12_to_rgba};
 use crate::video::mf;
@@ -71,24 +72,24 @@ struct Api {
     create_reader: CreateReaderFn,
 }
 
-static API: OnceLock<Result<Api, String>> = OnceLock::new();
+static API: OnceLock<Result<Api, mf::Unavailable>> = OnceLock::new();
 
-fn load() -> Result<Api, String> {
-    let symbol = |library: PCWSTR, file: &str, name: PCSTR| -> Result<Proc, String> {
-        // SAFETY: the library is only searched in System32 and never unloaded.
-        let module = unsafe { LoadLibraryExW(library, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
-            .map_err(|error| {
-                format!(
-                    "{file} is missing ({error}); Windows N editions need the Media Feature Pack"
-                )
-            })?;
-        // SAFETY: looks up an exported name in a loaded module.
-        unsafe { GetProcAddress(module, name) }.ok_or_else(|| {
-            // SAFETY: `name` is one of the literals below.
-            let name = unsafe { name.to_string() }.unwrap_or_default();
-            format!("{file} has no {name}")
-        })
-    };
+fn load() -> Result<Api, mf::Unavailable> {
+    let symbol =
+        |library: PCWSTR, file: &'static str, name: PCSTR| -> Result<Proc, mf::Unavailable> {
+            // SAFETY: the library is only searched in System32 and never unloaded.
+            let module = unsafe { LoadLibraryExW(library, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .map_err(|error| mf::Unavailable::Missing {
+                    file,
+                    error: error.to_string(),
+                })?;
+            // SAFETY: looks up an exported name in a loaded module.
+            unsafe { GetProcAddress(module, name) }.ok_or_else(|| {
+                // SAFETY: `name` is one of the literals below.
+                let name = unsafe { name.to_string() }.unwrap_or_default();
+                mf::Unavailable::Other(format!("{file} has no {name}"))
+            })
+        };
     // SAFETY: each symbol is transmuted to the signature Media Foundation documents for it.
     unsafe {
         Ok(Api {
@@ -117,7 +118,7 @@ fn api() -> anyhow::Result<(&'static mf::Api, &'static Api)> {
     let capture = API
         .get_or_init(load)
         .as_ref()
-        .map_err(|error| anyhow!("{error}"))?;
+        .map_err(|error| anyhow!(error.shown()))?;
     Ok((platform, capture))
 }
 
@@ -199,21 +200,22 @@ pub fn cameras() -> anyhow::Result<Vec<CameraInfo>> {
         .collect())
 }
 
-/// What Windows' errors mean for someone turning their camera on.
+/// What Windows' errors mean for someone turning their camera on (shown in the window, so in the
+/// interface's language).
 fn camera_error(error: windows::core::Error) -> anyhow::Error {
     let code = error.code();
     if code == E_ACCESSDENIED {
-        anyhow!(
+        anyhow!(said!(
             "Windows does not let apps use the camera (turn on camera access for desktop apps \
              in Settings > Privacy & security > Camera)"
-        )
+        ))
     } else if code == MF_E_HW_MFT_FAILED_START_STREAMING
         || code == MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED
         || code == SHARING_VIOLATION
     {
-        anyhow!("the camera is in use by another app")
+        anyhow!(said!("the camera is in use by another app"))
     } else if code == MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED {
-        anyhow!("the camera was disconnected")
+        anyhow!(said!("the camera was disconnected"))
     } else {
         anyhow::Error::new(error).context("camera")
     }
@@ -464,7 +466,7 @@ struct Latest {
 struct Shared {
     stop: AtomicBool,
     running: AtomicBool,
-    error: Mutex<Option<String>>,
+    error: Mutex<Option<Said>>,
     latest: Mutex<Latest>,
 }
 
@@ -536,10 +538,9 @@ impl Camera {
         while Instant::now() < deadline && camera.serial() == 0 {
             if !camera.shared.running.load(Ordering::Relaxed) {
                 bail!(
-                    "{}",
                     camera
                         .error()
-                        .unwrap_or_else(|| "the camera stopped".to_owned())
+                        .unwrap_or_else(|| said!("the camera stopped"))
                 );
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -553,7 +554,7 @@ impl Camera {
     }
 
     /// Why the camera stopped on its own, if it did.
-    pub fn error(&self) -> Option<String> {
+    pub fn error(&self) -> Option<Said> {
         self.shared.error.lock().ok().and_then(|e| e.clone())
     }
 
@@ -569,11 +570,7 @@ impl Pictures for Camera {
 
     fn picture(&mut self) -> anyhow::Result<&[u8]> {
         if !self.shared.running.load(Ordering::Relaxed) {
-            bail!(
-                "{}",
-                self.error()
-                    .unwrap_or_else(|| "the camera stopped".to_owned())
-            );
+            bail!(self.error().unwrap_or_else(|| said!("the camera stopped")));
         }
         if let Ok(mut latest) = self.shared.latest.lock()
             && latest.serial != self.seen
@@ -625,7 +622,7 @@ fn capture(
     if let Err(error) = reader.run(shared, preview.as_ref()) {
         log::warn!("camera {}: {error:#}", reader.name);
         if let Ok(mut slot) = shared.error.lock() {
-            *slot = Some(format!("{error:#}"));
+            *slot = Some(Said::of(&error));
         }
     }
     if let Some(preview) = &preview {
@@ -658,12 +655,12 @@ impl Reader {
         let (platform, capture) = api()?;
         let devices = capture.devices()?;
         if devices.is_empty() {
-            bail!("no camera found");
+            bail!(said!("no camera found"));
         }
         let activate = devices
             .into_iter()
             .nth(device.unwrap_or(0))
-            .ok_or_else(|| anyhow!("that camera is gone"))?;
+            .ok_or_else(|| anyhow!(said!("that camera is gone")))?;
         let name = mf::string(&activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
             .unwrap_or_else(|| "Camera".to_owned());
         // SAFETY: activates the device's media source (this is what turns the camera on).
@@ -697,8 +694,8 @@ impl Reader {
             reader.SetStreamSelection(VIDEO_STREAM, true)?;
         }
         let (types, modes) = native_modes(&reader);
-        let chosen =
-            choose(&modes, max).ok_or_else(|| anyhow!("the camera offers no picture format"))?;
+        let chosen = choose(&modes, max)
+            .ok_or_else(|| anyhow!(said!("the camera offers no picture format")))?;
         let mode = modes[chosen];
         if let Ok(extended) = reader.cast::<IMFSourceReaderEx>() {
             // SAFETY: COM call on the live reader with one of its own native types.
@@ -730,13 +727,13 @@ impl Reader {
         }
         if !taken {
             return Err(last.map_or_else(|| anyhow!("no output type"), camera_error))
-                .context("the camera's pictures cannot be converted");
+                .context(said!("the camera's pictures cannot be converted"));
         }
         // SAFETY: COM call on the live reader.
         let current = unsafe { reader.GetCurrentMediaType(VIDEO_STREAM) }?;
         let layout = layout_of(&current)?;
         let sent = sent_size(layout.size, max)
-            .ok_or_else(|| anyhow!("the camera's pictures are too small"))?;
+            .ok_or_else(|| anyhow!(said!("the camera's pictures are too small")))?;
         log::info!(
             "camera {}: {}x{} {:?} at {:.0} fps, read as {}x{} {}, sent as {}x{}",
             opened.name,
@@ -782,10 +779,10 @@ impl Reader {
             }
             .map_err(camera_error)?;
             if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-                bail!("the camera stopped working");
+                bail!(said!("the camera stopped working"));
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                bail!("the camera stopped");
+                bail!(said!("the camera stopped"));
             }
             if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
                 // SAFETY: COM call on the live reader.

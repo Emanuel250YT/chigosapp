@@ -37,8 +37,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 theme::bold(16.0),
                 theme::BRIGHT,
             );
-            close |= bar_button(ui, bar, 0, glyph::CLOSE, "Close");
-            save |= bar_button(ui, bar, 1, glyph::DOWNLOAD, "Save as…");
+            close |= bar_button(ui, bar, 0, glyph::CLOSE, t!("Close"));
+            save |= bar_button(ui, bar, 1, glyph::DOWNLOAD, t!("Save as…"));
 
             let room = Rect::from_min_max(
                 screen.min + vec2(40.0, BAR + 12.0),
@@ -88,12 +88,12 @@ fn save_photo(title: &str, bytes: &[u8]) {
         .collect();
     let name = name.trim();
     let name = if name.is_empty() {
-        "Profile photo"
+        t!("Profile photo")
     } else {
         name
     };
     if let Some(path) = rfd::FileDialog::new()
-        .set_title("Save photo")
+        .set_title(t!("Save photo"))
         .set_file_name(format!("{name}.jpg"))
         .add_filter("JPEG", &["jpg"])
         .save_file()

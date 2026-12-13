@@ -11,7 +11,8 @@ use egui::{Color32, Galley, Id, Key, Modifiers, TextBuffer, Ui};
 use crate::markup;
 
 struct Format {
-    label: &'static str,
+    /// Its name in the menu, in the interface's language.
+    label: fn() -> &'static str,
     marker: &'static str,
     modifiers: Modifiers,
     key: Key,
@@ -22,28 +23,28 @@ const SHIFT_COMMAND: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 
 const FORMATS: [Format; 4] = [
     Format {
-        label: "Bold",
+        label: || t!("Bold"),
         marker: "*",
         modifiers: Modifiers::COMMAND,
         key: Key::B,
         shortcut: "Ctrl+B",
     },
     Format {
-        label: "Italic",
+        label: || t!("Italic"),
         marker: "_",
         modifiers: Modifiers::COMMAND,
         key: Key::I,
         shortcut: "Ctrl+I",
     },
     Format {
-        label: "Strikethrough",
+        label: || t!("Strikethrough"),
         marker: "~",
         modifiers: SHIFT_COMMAND,
         key: Key::X,
         shortcut: "Ctrl+Shift+X",
     },
     Format {
-        label: "Monospace",
+        label: || t!("Monospace"),
         marker: "```",
         modifiers: SHIFT_COMMAND,
         key: Key::M,
@@ -71,7 +72,7 @@ pub fn menu(ui: &mut Ui, id: Id, draft: &mut String) -> bool {
     let mut changed = false;
     for format in &FORMATS {
         if ui
-            .add(egui::Button::new(format.label).shortcut_text(format.shortcut))
+            .add(egui::Button::new((format.label)()).shortcut_text(format.shortcut))
             .clicked()
         {
             wrap(ui, id, draft, format.marker);

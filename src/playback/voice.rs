@@ -61,7 +61,7 @@ impl Voice {
                         }
                         Err(error) => {
                             paths::debug_log(&format!("voice: {error:#}"));
-                            state.error = Some("This audio cannot be played.".to_owned());
+                            state.error = Some(t!("This audio cannot be played.").to_owned());
                             state.playing = false;
                         }
                     }
@@ -70,13 +70,13 @@ impl Voice {
                 })
         };
         if spawned.is_err() {
-            lock(&shared).error = Some("This audio cannot be played.".to_owned());
+            lock(&shared).error = Some(t!("This audio cannot be played.").to_owned());
         }
         let stream = speakers(ctx.clone(), shared.clone())
             .inspect_err(|e| paths::debug_log(&format!("voice: speakers: {e}")))
             .ok();
         if stream.is_none() {
-            lock(&shared).error = Some("No speakers or headphones were found.".to_owned());
+            lock(&shared).error = Some(t!("No speakers or headphones were found.").to_owned());
         }
         Self {
             shared,

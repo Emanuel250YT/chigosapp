@@ -108,9 +108,10 @@ pub fn content_of(message: &wa::Message) -> Option<Content> {
             ..Default::default()
         });
     }
+    // Kept in the store, so in no language: shown through `crate::i18n::shown`.
     Some(Content {
         kind: Kind::Other,
-        text: Some(body.summary()),
+        text: Some(body.stored_summary()),
         ..Default::default()
     })
 }
@@ -173,7 +174,7 @@ impl Update {
                     .content
                     .text
                     .as_deref()
-                    .map_or(0, |t| t.chars().count());
+                    .map_or(0, |t| crate::i18n::shown(t).chars().count());
                 (SHOWN_FOR + chars as f32 / 40.0).min(10.0)
             }
             _ => SHOWN_FOR,
@@ -285,19 +286,12 @@ pub fn has_unviewed(updates: &[Update], now: i64) -> bool {
 /// "Just now", "5 minutes ago", "3 hours ago".
 pub fn ago(ts: i64, now: i64) -> String {
     let seconds = (now - ts).max(0);
-    let plural = |n: i64, unit: &str| {
-        if n == 1 {
-            format!("1 {unit} ago")
-        } else {
-            format!("{n} {unit}s ago")
-        }
-    };
     if seconds < 60 {
-        "Just now".to_owned()
+        t!("Just now").to_owned()
     } else if seconds < 3600 {
-        plural(seconds / 60, "minute")
+        tn!("{n} minute ago|{n} minutes ago", n = seconds / 60)
     } else {
-        plural(seconds / 3600, "hour")
+        tn!("{n} hour ago|{n} hours ago", n = seconds / 3600)
     }
 }
 

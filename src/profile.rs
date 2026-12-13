@@ -345,7 +345,8 @@ impl App {
         }
         let holds = |name: &str| crate::search::fold(name).contains(&text);
         let mut senders = Vec::new();
-        let mut mine = holds("You") || (!self.my_name.is_empty() && holds(&self.my_name));
+        let mut mine =
+            holds(t!("You")) || holds("You") || (!self.my_name.is_empty() && holds(&self.my_name));
         for (sender, from_me) in &view.senders {
             if *from_me || self.is_me(sender) {
                 continue;
@@ -385,11 +386,11 @@ pub fn month_label(ts: i64, today: NaiveDate) -> String {
     };
     let date = time.date_naive();
     if (date.year(), date.month()) == (today.year(), today.month()) {
-        "This month".to_owned()
+        t!("This month").to_owned()
     } else if date.year() == today.year() {
-        time.format("%B").to_string()
+        crate::i18n::month(date.month0()).to_owned()
     } else {
-        time.format("%B %Y").to_string()
+        crate::i18n::month_and_year(&date)
     }
 }
 
@@ -468,8 +469,11 @@ impl App {
     /// Picks a picture file for our profile photo.
     pub fn pick_my_picture(&mut self) {
         let picked: Option<PathBuf> = rfd::FileDialog::new()
-            .set_title("Profile photo")
-            .add_filter("Pictures", &["jpg", "jpeg", "png", "webp", "gif", "bmp"])
+            .set_title(t!("Profile photo"))
+            .add_filter(
+                t!("Pictures"),
+                &["jpg", "jpeg", "png", "webp", "gif", "bmp"],
+            )
             .pick_file();
         if let Some(path) = picked {
             self.edit_my_profile(ProfileEdit::Picture(path));
@@ -489,9 +493,16 @@ impl App {
         if let Some(view) = self.my_profile.as_mut() {
             view.saving = None;
         }
+        // `what` is a `ProfileEdit::label()` value, kept English (it is compared): each one maps
+        // to its whole sentence.
         match result {
             Ok(()) => {
-                self.notice = Some((format!("{what} updated"), Instant::now()));
+                let text = match what {
+                    "Name" => t!("Name updated"),
+                    "About" => t!("About updated"),
+                    _ => t!("Profile photo updated"),
+                };
+                self.notice = Some((text.to_owned(), Instant::now()));
                 // The chat list's small copy: ask for it again, even if there was none before.
                 if what == "Profile photo"
                     && let Some(me) = self.me.clone()
@@ -504,7 +515,12 @@ impl App {
                 }
             }
             Err(error) => {
-                self.notice = Some((format!("{what} not changed: {error}"), Instant::now()));
+                let text = match what {
+                    "Name" => t!("Name not changed: {error}", error = error),
+                    "About" => t!("About not changed: {error}", error = error),
+                    _ => t!("Profile photo not changed: {error}", error = error),
+                };
+                self.notice = Some((text, Instant::now()));
             }
         }
     }

@@ -15,6 +15,7 @@ use whatsapp_rust::prelude::{MessageExt, ProtoMessage};
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::convert::{Parsed, body_of, for_sender, link_of, parse};
+use crate::i18n::Composed;
 
 mod audio;
 mod chats;
@@ -195,6 +196,91 @@ fn migrate(conn: &Connection) -> Result<()> {
     };
     for id in masked {
         conn.execute("UPDATE chats SET name = NULL WHERE id = ?1", [id])?;
+    }
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version < 1 {
+        texts_in_no_language(conn)?;
+    }
+    Ok(())
+}
+
+/// Notices earlier versions kept that name no one; [`Batch::drop_nameless_notices`] drops them.
+const NAMELESS: [&str; 6] = [
+    "Someone was added",
+    "Someone was removed",
+    "Someone left",
+    "Someone is now an admin",
+    "Someone is no longer an admin",
+    "Messages are end-to-end encrypted",
+];
+
+/// Versions before the interface had languages kept group notices and chats' previews in
+/// English. They are kept in no language now ([`Composed`]) and drawn in the one in use, so this
+/// moves the old ones once: notices worded as before become their phrases
+/// ([`crate::convert::legacy_notice`]), and every preview is made again from its message. Done
+/// when `user_version` is 1.
+fn texts_in_no_language(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let notices: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT rowid, notice FROM messages WHERE notice IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut moved = 0;
+    for (rowid, notice) in notices {
+        if NAMELESS.contains(&notice.as_str()) {
+            continue;
+        }
+        if let Some(now) = crate::convert::legacy_notice(&notice) {
+            tx.execute(
+                "UPDATE messages SET notice = ?2 WHERE rowid = ?1",
+                params![rowid, now],
+            )?;
+            moved += 1;
+        }
+    }
+    let previews: Vec<(String, String)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, preview_id FROM chats WHERE preview_id IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut remade = 0;
+    for (chat, id) in previews {
+        type Shown = (i64, String, Option<String>, Option<Vec<u8>>);
+        let found: Option<Shown> = tx
+            .query_row(
+                "SELECT deleted, sender, notice, raw FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let preview = match found {
+            Some((deleted, ..)) if deleted != 0 => Body::Deleted.stored_summary(),
+            Some((_, _, Some(notice), _)) => notice,
+            Some((_, sender, None, Some(raw))) => {
+                let Ok(message) = wa::Message::decode_from_slice(&raw) else {
+                    continue;
+                };
+                match parse(&message) {
+                    Parsed::Content { body, .. } => for_sender(body, &sender).stored_summary(),
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        tx.execute(
+            "UPDATE chats SET preview = ?2 WHERE id = ?1",
+            params![chat, preview],
+        )?;
+        remade += 1;
+    }
+    tx.execute_batch("PRAGMA user_version = 1")?;
+    tx.commit()?;
+    if moved + remade > 0 {
+        crate::paths::debug_log(&format!(
+            "store: {moved} notices and {remade} previews now kept in no language"
+        ));
     }
     Ok(())
 }
@@ -1173,13 +1259,16 @@ fn fill_quotes(conn: &Connection, chat: &str, messages: &mut [Message]) -> Resul
             match (notice, raw) {
                 (Some(notice), _) => Some(notice),
                 (None, Some(raw)) => match parse(&wa::Message::decode_from_slice(&raw).ok()?) {
-                    Parsed::Content { body, .. } => Some(for_sender(body, &sender).summary()),
+                    Parsed::Content { body, .. } => {
+                        Some(for_sender(body, &sender).stored_summary())
+                    }
                     _ => None,
                 },
                 _ => None,
             }
         });
-        quote.summary = summary.unwrap_or_else(|| "💬 Comment".to_owned());
+        quote.summary =
+            summary.unwrap_or_else(|| Composed::text("💬 ").and(say!("Comment")).encode());
     }
     Ok(())
 }
@@ -1368,7 +1457,7 @@ impl Batch<'_> {
             )?;
             let preview = match (m.notice, &body) {
                 (Some(notice), _) => notice.to_owned(),
-                (None, Some(body)) => for_sender(body.clone(), m.sender).summary(),
+                (None, Some(body)) => for_sender(body.clone(), m.sender).stored_summary(),
                 _ => String::new(),
             };
             self.touch_chat(m.chat, m.ts, &preview, m.from_me, m.id)?;
@@ -1648,8 +1737,8 @@ impl Batch<'_> {
                 params![chat, target],
             )?;
             self.conn.execute(
-                "UPDATE chats SET preview = 'This message was deleted' WHERE id = ?1 AND preview_id = ?2",
-                params![chat, target],
+                "UPDATE chats SET preview = ?3 WHERE id = ?1 AND preview_id = ?2",
+                params![chat, target, Body::Deleted.stored_summary()],
             )?;
         }
         Ok(changed)
@@ -1700,18 +1789,16 @@ impl Batch<'_> {
     /// every contact, which made each contact show up as a chat. A chat left with no messages
     /// leaves the list.
     pub fn drop_nameless_notices(&self) -> Result<usize> {
-        const NAMELESS: &str = "('Someone was added', 'Someone was removed', 'Someone left', \
-             'Someone is now an admin', 'Someone is no longer an admin', \
-             'Messages are end-to-end encrypted')";
+        let nameless = format!("('{}')", NAMELESS.join("', '"));
         let chats: Vec<String> = {
             let mut stmt = self.conn.prepare(&format!(
-                "SELECT DISTINCT chat FROM messages WHERE raw IS NULL AND notice IN {NAMELESS}"
+                "SELECT DISTINCT chat FROM messages WHERE raw IS NULL AND notice IN {nameless}"
             ))?;
             stmt.query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?
         };
         let dropped = self.conn.execute(
-            &format!("DELETE FROM messages WHERE raw IS NULL AND notice IN {NAMELESS}"),
+            &format!("DELETE FROM messages WHERE raw IS NULL AND notice IN {nameless}"),
             [],
         )?;
         for chat in &chats {
@@ -1846,13 +1933,13 @@ impl Batch<'_> {
             .iter()
             .find_map(|(id, _, from_me, deleted, sender, notice, raw)| {
                 let preview = if *deleted != 0 {
-                    Body::Deleted.summary()
+                    Body::Deleted.stored_summary()
                 } else if let Some(notice) = notice {
                     notice.clone()
                 } else {
                     let message = wa::Message::decode_from_slice(raw.as_deref()?).ok()?;
                     match parse(&message) {
-                        Parsed::Content { body, .. } => for_sender(body, sender).summary(),
+                        Parsed::Content { body, .. } => for_sender(body, sender).stored_summary(),
                         _ => return None,
                     }
                 };
@@ -2221,7 +2308,10 @@ mod tests {
             db.message("1@s.whatsapp.net", "B").unwrap().unwrap().body,
             Body::Deleted
         );
-        assert_eq!(db.chats().unwrap()[0].preview, "This message was deleted");
+        assert_eq!(
+            crate::i18n::shown(&db.chats().unwrap()[0].preview),
+            "This message was deleted"
+        );
     }
 
     #[test]
@@ -2281,6 +2371,99 @@ mod tests {
         assert_eq!(db.write(|b| b.drop_nameless_notices()).unwrap(), 2);
         let ids: Vec<String> = db.chats().unwrap().into_iter().map(|c| c.id).collect();
         assert_eq!(ids, vec!["6@s.whatsapp.net", "g@g.us"]);
+    }
+
+    #[test]
+    fn english_notices_and_previews_move_to_no_language_once() {
+        use crate::i18n::{Language, MARK, set_for_test, shown};
+        use crate::model::person;
+        use whatsapp_rust::prelude::MessageField;
+        set_for_test(Language::English);
+        let db = Db::memory().unwrap();
+        let (group, direct) = ("g@g.us", "5@s.whatsapp.net");
+        let insert = |chat: &str, id: &str, ts: i64, raw: Option<&wa::Message>, notice| {
+            db.write(|b| {
+                b.insert_message(&Stored {
+                    chat,
+                    id,
+                    sender: "1@s.whatsapp.net",
+                    push_name: None,
+                    from_me: false,
+                    ts,
+                    status: Status::None,
+                    raw,
+                    notice,
+                })
+                .map(|_| ())
+            })
+            .unwrap();
+        };
+        // What an earlier version kept: notices and previews in English.
+        let left = format!("{} left", person("2@s.whatsapp.net"));
+        store(&db, group, "A", 10, "hola");
+        insert(group, "B", 20, None, Some(left.as_str()));
+        insert(
+            group,
+            "C",
+            5,
+            None,
+            Some("Messages are end-to-end encrypted"),
+        );
+        let mut photo = wa::Message::default();
+        photo.image_message = MessageField::some({
+            let mut image = wa::message::ImageMessage::default();
+            image.caption = Some("playa".into());
+            image
+        });
+        insert(direct, "D", 30, Some(&photo), None);
+        {
+            let conn = db.lock_for_tests();
+            conn.execute(
+                "UPDATE chats SET preview = '📷 Photo · playa' WHERE id = ?1",
+                [direct],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE chats SET preview = ?2 WHERE id = ?1",
+                params![group, left],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE messages SET notice = ?2 WHERE id = ?1",
+                params!["B", left],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 0").unwrap();
+            migrate(&conn).unwrap();
+        }
+        let chats = db.chats().unwrap();
+        let preview = |id: &str| chats.iter().find(|c| c.id == id).unwrap().preview.clone();
+        for id in [group, direct] {
+            assert!(preview(id).starts_with(MARK), "{id}: {}", preview(id));
+        }
+        assert_eq!(shown(&preview(group)), left);
+        assert_eq!(shown(&preview(direct)), "📷 Photo · playa");
+        let messages = db.messages(group, None, 10).unwrap();
+        let notice = |id: &str| match &messages.iter().find(|m| m.id == id).unwrap().body {
+            Body::Notice(text) => text.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(notice("B").starts_with(MARK));
+        // Nameless ones are left for drop_nameless_notices, which looks for their English.
+        assert_eq!(notice("C"), "Messages are end-to-end encrypted");
+        set_for_test(Language::Spanish);
+        assert_eq!(shown(&preview(direct)), "📷 Foto · playa");
+        assert_eq!(
+            shown(&notice("B")),
+            format!("{} salió del grupo", person("2@s.whatsapp.net"))
+        );
+        set_for_test(Language::English);
+        // Once: a store already moved is left alone.
+        let version: i64 = db
+            .lock_for_tests()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
     }
 
     #[test]

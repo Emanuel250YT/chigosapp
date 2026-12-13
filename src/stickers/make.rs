@@ -218,8 +218,8 @@ pub fn make(picture: &Picture, options: &Options, animate: bool, exif: &[u8]) ->
     if !picture.animated() && !animate {
         let canvas = render(first, options);
         let limit = STILL_LIMIT.saturating_sub(exif.len() + 64);
-        let (_, webp) = fit(limit, 20, 90, |quality| encode_still(&canvas, quality))?
-            .context("the picture does not fit in 100 KB")?;
+        let (_, webp) =
+            fit(limit, 20, 90, |quality| encode_still(&canvas, quality))?.ok_or(TooHeavy::Still)?;
         return Ok(Made {
             webp: with_exif(&webp, exif, SIDE, SIDE)?,
             animated: false,
@@ -255,8 +255,29 @@ pub fn make(picture: &Picture, options: &Options, animate: bool, exif: &[u8]) ->
             });
         }
     }
-    bail!("the animation does not fit in 500 KB")
+    Err(TooHeavy::Animation.into())
 }
+
+/// A sticker over WhatsApp's size limit at every quality tried: the maker says so in the
+/// interface's language (this English is the log's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TooHeavy {
+    /// A still over [`STILL_LIMIT`].
+    Still,
+    /// An animation over [`ANIMATED_LIMIT`].
+    Animation,
+}
+
+impl std::fmt::Display for TooHeavy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TooHeavy::Still => "the picture does not fit in 100 KB",
+            TooHeavy::Animation => "the animation does not fit in 500 KB",
+        })
+    }
+}
+
+impl std::error::Error for TooHeavy {}
 
 /// Every `step`th frame, each lasting as long as the ones it stands for.
 fn every<'a>(

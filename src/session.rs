@@ -23,6 +23,7 @@ use whatsapp_rust::{
 
 use crate::convert::{self, Parsed};
 use crate::db::{ChatFlag, ChatMeta, Db, Stored};
+use crate::i18n::{Said, on_screen};
 use crate::model::{ChatId, ChatKind, Member, Message, MyProfile, ProfileInfo, Status, bare_jid};
 use crate::paths;
 use crate::share::{Card, Place};
@@ -189,7 +190,8 @@ pub enum ProfileEdit {
 }
 
 impl ProfileEdit {
-    /// What changed, for the message on screen.
+    /// What changed, kept in English: the window compares it and shows its own sentence for
+    /// each one (`App::profile_edited`).
     pub fn label(&self) -> &'static str {
         match self {
             ProfileEdit::Name(_) => "Name",
@@ -311,6 +313,21 @@ impl Out {
     }
 }
 
+/// The upload step of an error, a common one.
+fn said_upload() -> Said {
+    said!("upload")
+}
+
+/// A message, or a status, that carries no media to download.
+fn said_nothing_to_download() -> Said {
+    said!("nothing to download")
+}
+
+/// A message asked about that the store does not have (any more).
+fn said_not_stored() -> Said {
+    said!("message not stored")
+}
+
 pub fn session_path() -> PathBuf {
     paths::data_dir().join("session.db")
 }
@@ -364,7 +381,17 @@ impl MediaFile {
             Body::Image { .. } => (MediaFile::Named("jpg"), Some(PHOTO_PREVIEW)),
             Body::Video { .. } => (MediaFile::Named("mp4"), None),
             Body::Sticker { .. } => (MediaFile::Named("webp"), Some(STICKER_PREVIEW)),
-            Body::Document { name, .. } => (MediaFile::Document(sanitize_file_name(name)), None),
+            Body::Document { name, .. } => {
+                // A document that came without a name shows a composed "Document" (see
+                // `crate::i18n::shown`); on disk it is "file" in every language, as
+                // `Ingest::download_with` names it.
+                let name = if name.starts_with(crate::i18n::MARK) {
+                    "file"
+                } else {
+                    name.as_str()
+                };
+                (MediaFile::Document(sanitize_file_name(name)), None)
+            }
             _ => return None,
         })
     }
@@ -673,7 +700,7 @@ async fn connect_once(
                         if let Err(error) = ingest.command(&client, command).await {
                             paths::debug_log(&format!("command failed: {error:#}"));
                             if !quiet {
-                                ingest.out.send(Event::Notice(format!("{error:#}")));
+                                ingest.out.send(Event::Notice(on_screen(&error)));
                             }
                         }
                     });
@@ -787,10 +814,14 @@ impl Ingest {
                 self.calls.incoming(client, call, chat).await;
             }
             Event_::PairingCode(code) => self.out.send(Event::PairCode(code.code.clone())),
-            Event_::PairingCodeError(error) => {
-                self.out.send(Event::PairFailed(format!("{error:?}")))
-            }
-            Event_::PairError(error) => self.out.send(Event::PairFailed(format!("{error:?}"))),
+            Event_::PairingCodeError(error) => self.out.send(Event::PairFailed(t!(
+                "Could not get a code: {error}",
+                error = format!("{error:?}")
+            ))),
+            Event_::PairError(error) => self.out.send(Event::PairFailed(t!(
+                "Linking failed: {error}",
+                error = format!("{error:?}")
+            ))),
             Event_::Connected(_) => {
                 paths::debug_log("session: connected");
                 self.out.send(Event::Connected {
@@ -1425,13 +1456,10 @@ impl Ingest {
             }
             Command::EditProfile(edit) => {
                 let what = edit.label();
-                let result = self
-                    .edit_profile(client, edit)
-                    .await
-                    .map_err(|e| format!("{e:#}"));
-                if let Err(error) = &result {
-                    paths::debug_log(&format!("profile edit failed: {error}"));
-                }
+                let result = self.edit_profile(client, edit).await.map_err(|error| {
+                    paths::debug_log(&format!("profile edit failed: {error:#}"));
+                    on_screen(&error)
+                });
                 self.out.send(Event::ProfileEdited { what, result });
                 Ok(())
             }
@@ -1480,10 +1508,10 @@ impl Ingest {
                 let result = self
                     .send_gif(client, &chat, source, caption, quote)
                     .await
-                    .map_err(|e| format!("{e:#}"));
-                if let Err(error) = &result {
-                    paths::debug_log(&format!("GIF not sent: {error}"));
-                }
+                    .map_err(|error| {
+                        paths::debug_log(&format!("GIF not sent: {error:#}"));
+                        on_screen(&error)
+                    });
                 self.out.send(Event::GifSent { token, result });
                 Ok(())
             }
@@ -1525,7 +1553,7 @@ impl Ingest {
                 client
                     .send_message(jid, reaction)
                     .await
-                    .context("send reaction")?;
+                    .context(said!("send reaction"))?;
                 let me = me(client);
                 self.db
                     .write(|b| b.set_reaction(&chat, &target, &me, &emoji))?;
@@ -1588,7 +1616,7 @@ impl Ingest {
                 let result = self
                     .download(client, &chat, &id)
                     .await
-                    .map_err(|e| format!("{e:#}"));
+                    .map_err(|error| on_screen(&error));
                 self.out.send(Event::Media { chat, id, result });
                 Ok(())
             }
@@ -1625,7 +1653,10 @@ impl Ingest {
                 };
                 match client.pair_with_code(options).await {
                     Ok(code) => self.out.send(Event::PairCode(code)),
-                    Err(error) => self.out.send(Event::PairFailed(format!("{error}"))),
+                    Err(error) => self.out.send(Event::PairFailed(t!(
+                        "Could not get a code: {error}",
+                        error = error
+                    ))),
                 }
                 Ok(())
             }
@@ -1655,10 +1686,10 @@ impl Ingest {
                 let result = self
                     .sticker_sound(client, &chat, &id)
                     .await
-                    .map_err(|e| format!("{e:#}"));
-                if let Err(error) = &result {
-                    paths::debug_log(&format!("stickers: sound not downloaded: {error}"));
-                }
+                    .map_err(|error| {
+                        paths::debug_log(&format!("stickers: sound not downloaded: {error:#}"));
+                        on_screen(&error)
+                    });
                 self.out.send(Event::StickerSound { chat, id, result });
                 Ok(())
             }
@@ -1765,7 +1796,7 @@ impl Ingest {
                     Ok(made) => made,
                     Err(error) => {
                         let _ = std::fs::remove_file(&target);
-                        return Err(error.context("convert the GIF"));
+                        return Err(error.context(said!("convert the GIF")));
                     }
                 };
                 paths::debug_log(&format!(
@@ -1781,7 +1812,7 @@ impl Ingest {
                     .unwrap_or_default();
                 anyhow::ensure!(
                     matches!(extension.as_str(), "mp4" | "m4v"),
-                    "GIFs can be .gif or .mp4 files"
+                    said!("GIFs can be .gif or .mp4 files")
                 );
                 (path, false)
             }
@@ -1848,8 +1879,8 @@ impl Ingest {
             }
         }
         Err(last
-            .unwrap_or_else(|| anyhow::anyhow!("no copy of the GIF"))
-            .context("download the GIF"))
+            .unwrap_or_else(|| anyhow::Error::new(said!("no copy of the GIF")))
+            .context(said!("download the GIF")))
     }
 
     /// Uploads an MP4 and makes it a GIF message (length, size and thumbnail read from it).
@@ -1862,12 +1893,12 @@ impl Ingest {
         let probed = mp4.to_owned();
         let facts = tokio::task::spawn_blocking(move || crate::playback::video_facts(&probed))
             .await?
-            .context("WhatsApp plays only MP4 GIFs in H.264")?;
-        let data = tokio::fs::read(mp4).await.context("read the GIF")?;
+            .context(said!("WhatsApp plays only MP4 GIFs in H.264"))?;
+        let data = tokio::fs::read(mp4).await.context(said!("read the GIF"))?;
         let upload = client
             .upload(data, MediaType::Video, Default::default())
             .await
-            .context("upload")?;
+            .context(said_upload())?;
         let mut options = VideoOptions::default();
         options.caption = Some(caption).filter(|c| !c.trim().is_empty());
         options.mimetype = Some("video/mp4".to_owned());
@@ -1899,11 +1930,12 @@ impl Ingest {
         } = how;
         anyhow::ensure!(
             !(document && view_once),
-            "documents cannot be sent view once"
+            said!("documents cannot be sent view once")
         );
-        let data = tokio::fs::read(path)
-            .await
-            .with_context(|| format!("read {}", path.display()))?;
+        let data = tokio::fs::read(path).await.with_context(|| {
+            let file = path.display();
+            said!("read {file}", file = file)
+        })?;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1929,7 +1961,7 @@ impl Ingest {
             let upload = client
                 .upload(data, MediaType::Image, Default::default())
                 .await
-                .context("upload")?;
+                .context(said_upload())?;
             let mut options = ImageOptions::default();
             options.caption = caption;
             options.mimetype = Some("image/jpeg".to_owned());
@@ -1952,7 +1984,7 @@ impl Ingest {
                     let upload = client
                         .upload(data, MediaType::Video, Default::default())
                         .await
-                        .context("upload")?;
+                        .context(said_upload())?;
                     let mut options = VideoOptions::default();
                     options.caption = caption;
                     options.mimetype = Some("video/mp4".to_owned());
@@ -1967,23 +1999,28 @@ impl Ingest {
                 }
                 Err(why) if view_once => {
                     paths::debug_log(&format!("view once video not sent: {why:#}"));
-                    anyhow::bail!(
-                        "{name} cannot be sent view once: WhatsApp plays only MP4 videos in H.264"
-                    );
+                    anyhow::bail!(said!(
+                        "{name} cannot be sent view once: WhatsApp plays only MP4 videos in H.264",
+                        name = name
+                    ));
                 }
                 Err(why) => {
                     paths::debug_log(&format!("video sent as a document: {why:#}"));
-                    self.out.send(Event::Notice(format!(
-                        "{name} goes as a document: WhatsApp plays only MP4 videos in H.264"
+                    self.out.send(Event::Notice(t!(
+                        "{name} goes as a document: WhatsApp plays only MP4 videos in H.264",
+                        name = name
                     )));
                 }
             }
         }
-        anyhow::ensure!(!view_once, "only photos and videos can be sent view once");
+        anyhow::ensure!(
+            !view_once,
+            said!("only photos and videos can be sent view once")
+        );
         let upload = client
             .upload(data, MediaType::Document, Default::default())
             .await
-            .context("upload")?;
+            .context(said_upload())?;
         let mut options = DocumentOptions::default();
         options.file_name = Some(name.clone());
         options.title = Some(name);
@@ -2010,10 +2047,10 @@ impl Ingest {
     ) -> Result<PathBuf> {
         let dir = media_dir();
         std::fs::create_dir_all(&dir)?;
-        let raw = self.db.raw(chat, id)?.context("message not stored")?;
+        let raw = self.db.raw(chat, id)?.context(said_not_stored())?;
         anyhow::ensure!(
             !raw.is_view_once(),
-            "view once media opens only on your phone"
+            said!("view once media opens only on your phone")
         );
         let base = raw.get_base_message();
         let (file, preview_side) = if base.image_message.as_option().is_some() {
@@ -2033,7 +2070,7 @@ impl Ingest {
                 .unwrap_or_else(|| "file".to_owned());
             (MediaFile::Document(sanitize_file_name(&name)), None)
         } else {
-            anyhow::bail!("nothing to download");
+            anyhow::bail!(said_nothing_to_download());
         };
         let path = media_file(&dir, &media_name(chat, id), &file);
         let _turn = self.downloads.turn(chat, id).await;
@@ -2115,7 +2152,7 @@ impl Ingest {
             ..Default::default()
         };
         let Ok(jid) = chat.parse::<Jid>() else {
-            info.error = Some("Not a chat address".to_owned());
+            info.error = Some(t!("Not a chat address").to_owned());
             return info;
         };
         match ChatKind::of(chat) {
@@ -2187,7 +2224,7 @@ impl Ingest {
             ..Default::default()
         };
         let Some(me) = snapshot.pn.as_ref().map(Jid::to_non_ad) else {
-            mine.error = Some("Not linked".to_owned());
+            mine.error = Some(t!("Not linked").to_owned());
             return mine;
         };
         match client
@@ -2211,11 +2248,11 @@ impl Ingest {
         match edit {
             ProfileEdit::Name(name) => {
                 let name = name.trim();
-                anyhow::ensure!(!name.is_empty(), "the name cannot be empty");
+                anyhow::ensure!(!name.is_empty(), said!("the name cannot be empty"));
                 // The phone and contacts see the presence at once; the other linked devices
                 // learn it through app state, which can lag: try that part once more.
                 if let whatsapp_rust::PushNameOutcome::SyncPending { source } =
-                    profile.set_push_name(name).await.context("name")?
+                    profile.set_push_name(name).await.context(said!("name"))?
                 {
                     paths::debug_log(&format!("name sync pending: {source}"));
                     if let Err(error) = profile.sync_push_name(name).await {
@@ -2225,13 +2262,14 @@ impl Ingest {
             }
             ProfileEdit::About(about) => {
                 let about = about.trim();
+                let step = || said!("about");
                 if about.is_empty() {
-                    profile.clear_text_status().await.context("about")?;
+                    profile.clear_text_status().await.context(step())?;
                 } else {
                     profile
                         .set_text_status(about, None, whatsapp_rust::TextStatusExpiry::Never)
                         .await
-                        .context("about")?;
+                        .context(step())?;
                 }
                 // The classic About too: it is what the profile read answers with.
                 if let Err(error) = profile.set_status_text(about).await {
@@ -2240,15 +2278,21 @@ impl Ingest {
             }
             ProfileEdit::Picture(path) => {
                 let jpeg = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-                    let data = std::fs::read(&path).context("read picture")?;
+                    let data = std::fs::read(&path).context(said!("read picture"))?;
                     profile_jpeg(&data)
                 })
                 .await??;
-                profile.set_profile_picture(jpeg).await.context("photo")?;
+                profile
+                    .set_profile_picture(jpeg)
+                    .await
+                    .context(said!("photo"))?;
                 self.forget_my_avatar(client);
             }
             ProfileEdit::RemovePicture => {
-                profile.remove_profile_picture().await.context("photo")?;
+                profile
+                    .remove_profile_picture()
+                    .await
+                    .context(said!("photo"))?;
                 self.forget_my_avatar(client);
             }
         }
@@ -2436,16 +2480,21 @@ pub(crate) fn preview_png(bytes: &[u8], side: u32) -> Result<Vec<u8>> {
     let mut png = std::io::Cursor::new(Vec::new());
     small
         .write_to(&mut png, image::ImageFormat::Png)
-        .context("save preview")?;
+        .context(said_save_preview())?;
     Ok(png.into_inner())
+}
+
+/// The step of keeping a picture's preview, for an error.
+fn said_save_preview() -> Said {
+    said!("save preview")
 }
 
 /// Writes [`preview_png`] to `path`, whole or not at all.
 pub(crate) fn write_preview(bytes: &[u8], side: u32, path: &Path) -> Result<()> {
     let png = preview_png(bytes, side)?;
     let part = part_path(path);
-    std::fs::write(&part, png).context("save preview")?;
-    std::fs::rename(&part, path).context("save preview")?;
+    std::fs::write(&part, png).context(said_save_preview())?;
+    std::fs::rename(&part, path).context(said_save_preview())?;
     Ok(())
 }
 
@@ -2600,15 +2649,20 @@ fn thumbnail(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn to_jpeg(data: &[u8]) -> Result<Vec<u8>> {
-    let picture = image::load_from_memory(data).context("decode picture")?;
+    let picture = image::load_from_memory(data).context(said_decode_picture())?;
     encode_jpeg(&picture)
+}
+
+/// The step of reading a picture's pixels, for an error.
+fn said_decode_picture() -> Said {
+    said!("decode picture")
 }
 
 /// A profile photo: the picture's centre square at most 640 px wide, as the phone sends it.
 fn profile_jpeg(data: &[u8]) -> Result<Vec<u8>> {
-    let picture = image::load_from_memory(data).context("decode picture")?;
+    let picture = image::load_from_memory(data).context(said_decode_picture())?;
     let side = picture.width().min(picture.height());
-    anyhow::ensure!(side > 0, "the picture is empty");
+    anyhow::ensure!(side > 0, said!("the picture is empty"));
     let square = picture.crop_imm(
         (picture.width() - side) / 2,
         (picture.height() - side) / 2,
@@ -2954,5 +3008,29 @@ mod tests {
         assert_eq!(sanitize_file_name("..\\..\\evil.txt"), "_.._evil.txt");
         assert_eq!(sanitize_file_name("Q1 report.pdf"), "Q1 report.pdf");
         assert_eq!(sanitize_file_name("\u{200B}"), "file");
+    }
+
+    #[test]
+    fn a_nameless_document_is_found_under_its_downloads_name() {
+        use crate::model::Body;
+        use crate::session::MediaFile;
+        let document = |name: String| Body::Document {
+            name,
+            size: 1,
+            caption: None,
+            thumb: None,
+            pages: 0,
+        };
+        // A composed name ("Document" in the interface's language) is "file" on disk, as the
+        // download names it.
+        let composed = format!("{}[{{\"t\":\"Document\"}}]", crate::i18n::MARK);
+        assert_eq!(
+            MediaFile::of_body(&document(composed)),
+            Some((MediaFile::Document("file".to_owned()), None))
+        );
+        assert_eq!(
+            MediaFile::of_body(&document("Q1 report.pdf".to_owned())),
+            Some((MediaFile::Document("Q1 report.pdf".to_owned()), None))
+        );
     }
 }

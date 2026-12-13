@@ -43,9 +43,9 @@ pub fn header_button(app: &mut App, ui: &mut Ui, chat: &Chat, header: Rect) {
     let mut buttons = vec![(
         glyph::PHONE,
         if group {
-            "Group voice call"
+            t!("Group voice call")
         } else {
-            "Voice call"
+            t!("Voice call")
         },
         false,
     )];
@@ -53,9 +53,9 @@ pub fn header_button(app: &mut App, ui: &mut Ui, chat: &Chat, header: Rect) {
         buttons.push((
             glyph::VIDEO,
             if group {
-                "Group video call"
+                t!("Group video call")
             } else {
-                "Video call"
+                t!("Video call")
             },
             true,
         ));
@@ -65,7 +65,7 @@ pub fn header_button(app: &mut App, ui: &mut Ui, chat: &Chat, header: Rect) {
             pos2(header.right() - 30.0 - 40.0 * index as f32, y),
             vec2(36.0, 36.0),
         );
-        let tip = if busy { "You are on a call" } else { tip };
+        let tip = if busy { t!("You are on a call") } else { tip };
         let response = ui
             .interact(
                 rect,
@@ -143,20 +143,18 @@ fn ringing(app: &mut App, ctx: &egui::Context) {
         call.video,
     );
     let title = app.chat_title_for(&chat);
-    let subtitle = match (group, video) {
-        (true, _) => {
-            let kind = if video {
-                "Group video call"
-            } else {
-                "Group call"
-            };
-            match &caller {
-                Some(caller) => format!("{kind} from {}", app.person_name(caller)),
-                None => kind.to_owned(),
-            }
+    let subtitle = match (group, video, &caller) {
+        (true, true, Some(caller)) => {
+            t!(
+                "Group video call from {name}",
+                name = app.person_name(caller)
+            )
         }
-        (false, true) => "Incoming video call".to_owned(),
-        (false, false) => "Incoming voice call".to_owned(),
+        (true, false, Some(caller)) => t!("Group call from {name}", name = app.person_name(caller)),
+        (true, true, None) => t!("Group video call").to_owned(),
+        (true, false, None) => t!("Group call").to_owned(),
+        (false, true, _) => t!("Incoming video call").to_owned(),
+        (false, false, _) => t!("Incoming voice call").to_owned(),
     };
     let mut answer = None;
     egui::Area::new(egui::Id::unique("call-ringing"))
@@ -182,22 +180,27 @@ fn ringing(app: &mut App, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.add_space((CARD_WIDTH - count * 56.0 - (count - 1.0) * gap) / 2.0);
-                        if round_button(ui, glyph::HANG_UP, theme::RED, "Decline").clicked() {
+                        if round_button(ui, glyph::HANG_UP, theme::RED, t!("Decline")).clicked() {
                             answer = Some(Answer::Decline);
                         }
                         ui.add_space(gap);
                         let voice = if with_video {
-                            "Answer without video"
+                            t!("Answer without video")
                         } else {
-                            "Answer"
+                            t!("Answer")
                         };
                         if round_button(ui, glyph::PHONE, theme::ACCENT, voice).clicked() {
                             answer = Some(Answer::Voice);
                         }
                         if with_video {
                             ui.add_space(gap);
-                            if round_button(ui, glyph::VIDEO, theme::ACCENT, "Answer with video")
-                                .clicked()
+                            if round_button(
+                                ui,
+                                glyph::VIDEO,
+                                theme::ACCENT,
+                                t!("Answer with video"),
+                            )
+                            .clicked()
                             {
                                 answer = Some(Answer::Video);
                             }
@@ -238,15 +241,16 @@ fn card(app: &mut App, ctx: &egui::Context) {
     let chat = call.chat.clone();
     let title = app.chat_title_for(&chat);
     let status = match call.phase {
-        CallPhase::Calling => "Calling…".to_owned(),
-        CallPhase::Connecting | CallPhase::Ringing => "Connecting…".to_owned(),
+        CallPhase::Calling => t!("Calling…").to_owned(),
+        CallPhase::Connecting | CallPhase::Ringing => t!("Connecting…").to_owned(),
         CallPhase::Live => {
             let seconds = call.since.map_or(0, |since| since.elapsed().as_secs());
-            let mut text = clock(seconds as u32);
+            let time = clock(seconds as u32);
             if call.sharing {
-                text.push_str(" · Sharing your screen");
+                t!("{time} · Sharing your screen", time = time)
+            } else {
+                time
             }
-            text
         }
     };
     // (voice key, name)
@@ -302,7 +306,7 @@ fn card(app: &mut App, ctx: &egui::Context) {
                                 .corner_radius(8.0)
                                 .sense(Sense::click()),
                         )
-                        .on_hover_text("Show bigger");
+                        .on_hover_text(t!("Show bigger"));
                     if response.clicked() {
                         toggle_big = true;
                     }
@@ -321,7 +325,7 @@ fn card(app: &mut App, ctx: &egui::Context) {
                 ui.add_space(10.0);
                 if people.is_empty() {
                     ui.label(
-                        egui::RichText::new("Waiting for others to join…")
+                        egui::RichText::new(t!("Waiting for others to join…"))
                             .size(13.0)
                             .color(theme::MUTED),
                     );
@@ -353,7 +357,10 @@ fn card(app: &mut App, ctx: &egui::Context) {
                                     egui::Slider::new(&mut volume, 0.0..=MAX_VOLUME)
                                         .show_value(false),
                                 )
-                                .on_hover_text(format!("Volume {:.0}%", volume * 100.0));
+                                .on_hover_text(t!(
+                                    "Volume {percent}%",
+                                    percent = format!("{:.0}", volume * 100.0)
+                                ));
                             if slider.changed() {
                                 if let Some(mixer) = &mixer {
                                     mixer.set_volume(voice, volume);
@@ -372,7 +379,7 @@ fn card(app: &mut App, ctx: &egui::Context) {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let mic = if muted { "Unmute" } else { "Mute" };
+                    let mic = if muted { t!("Unmute") } else { t!("Mute") };
                     let response = round_button(ui, glyph::MIC, theme::INPUT, mic);
                     if muted {
                         let r = response.rect;
@@ -387,7 +394,7 @@ fn card(app: &mut App, ctx: &egui::Context) {
                     camera_button(ui, camera, &mut action);
                     share_button(ui, sharing, &mut action);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if round_button(ui, glyph::HANG_UP, theme::RED, "Hang up").clicked() {
+                        if round_button(ui, glyph::HANG_UP, theme::RED, t!("Hang up")).clicked() {
                             action = Some(CallCommand::Hangup);
                         }
                     });
@@ -408,9 +415,9 @@ fn card(app: &mut App, ctx: &egui::Context) {
 #[cfg(windows)]
 fn share_button(ui: &mut Ui, sharing: bool, action: &mut Option<CallCommand>) {
     let tip = if sharing {
-        "Stop sharing"
+        t!("Stop sharing")
     } else {
-        "Share your screen"
+        t!("Share your screen")
     };
     let fill = if sharing { theme::ACCENT } else { theme::INPUT };
     let response = round_button(ui, glyph::SCREEN, fill, tip);
@@ -429,7 +436,12 @@ fn share_button(ui: &mut Ui, sharing: bool, action: &mut Option<CallCommand>) {
     }
     egui::Popup::menu(&response).show(|ui| {
         for (index, screen) in screens.iter().enumerate() {
-            let label = format!("{} · {}×{}", screen.name, screen.width, screen.height);
+            let label = t!(
+                "Screen {number} · {width}×{height}",
+                number = screen.number,
+                width = screen.width,
+                height = screen.height
+            );
             if ui.button(label).clicked() {
                 *action = Some(CallCommand::Share(Some(index)));
             }
@@ -443,9 +455,9 @@ fn share_button(_: &mut Ui, _: bool, _: &mut Option<CallCommand>) {}
 #[cfg(windows)]
 fn camera_button(ui: &mut Ui, on: bool, action: &mut Option<CallCommand>) {
     let (fill, tip) = if on {
-        (theme::ACCENT, "Turn off camera")
+        (theme::ACCENT, t!("Turn off camera"))
     } else {
-        (theme::INPUT, "Turn on camera")
+        (theme::INPUT, t!("Turn on camera"))
     };
     if round_button(ui, glyph::VIDEO, fill, tip).clicked() {
         *action = Some(CallCommand::Camera(!on));

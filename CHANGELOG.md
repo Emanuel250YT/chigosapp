@@ -48,7 +48,9 @@ The first public release.
   notifications, the notification-area icon (the Dock's unread badge on macOS), starting at
   sign-in and the interface's language use each system's own. Camera, screen sharing, video in
   calls, finding your position and the in-app video and PDF players need Windows: videos and PDFs
-  open in another app, and videos and moving GIFs are sent as files. Icons come from Fluent UI
-  System Icons (MIT) built into the program. CI checks both systems next to Windows.
+  open in another app, and videos and moving GIFs are sent as files. Downloads are quarantined
+  on macOS, as browsers do, and on Linux open only when their content matches their name. Icons
+  come from Fluent UI System Icons (MIT) built into the program. CI checks both systems next to
+  Windows.
 
 [Unreleased]: https://github.com/Emanuel250YT/chigosapp/commits/main

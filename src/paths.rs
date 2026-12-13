@@ -25,22 +25,29 @@ fn system_data_dir() -> PathBuf {
     base.join("Chigosapp")
 }
 
-#[cfg(target_os = "macos")]
+/// Where the data folder is on Linux and macOS, found once. None when this user has no home
+/// folder: Chigosapp then refuses to start (`prepare_data_dir`) rather than keep the linked
+/// device's keys in a shared folder such as /tmp.
+#[cfg(unix)]
+static UNIX_DATA_DIR: std::sync::LazyLock<Option<PathBuf>> =
+    std::sync::LazyLock::new(find_data_dir);
+
+#[cfg(unix)]
 fn system_data_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-        .map_or_else(std::env::temp_dir, |home| {
-            home.join("Library/Application Support")
-        })
-        .join("Chigosapp")
+    UNIX_DATA_DIR
+        .clone()
+        // main stops before anything else runs when there is none (prepare_data_dir).
+        .expect("the data folder is found before anything uses it")
+}
+
+#[cfg(target_os = "macos")]
+fn find_data_dir() -> Option<PathBuf> {
+    home_dir().map(|home| home.join("Library/Application Support/Chigosapp"))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn system_data_dir() -> PathBuf {
-    xdg_data_home(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("chigosapp")
+fn find_data_dir() -> Option<PathBuf> {
+    xdg_data_home(std::env::var_os("XDG_DATA_HOME"), home_dir()).map(|dir| dir.join("chigosapp"))
 }
 
 /// The XDG base directory for user data: `$XDG_DATA_HOME` when it is an absolute path (the
@@ -48,33 +55,124 @@ fn system_data_dir() -> PathBuf {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn xdg_data_home(
     xdg_data_home: Option<std::ffi::OsString>,
-    home: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
 ) -> Option<PathBuf> {
     xdg_data_home
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
         .or_else(|| {
-            home.map(PathBuf::from)
-                .filter(|home| home.is_absolute())
+            home.filter(|home| home.is_absolute())
                 .map(|home| home.join(".local/share"))
         })
 }
 
-/// Makes the data folder readable by this user only: it holds the linked device's keys, and a
-/// new folder in a Unix home is readable by everyone by default (Windows' per-user folder already
-/// keeps others out).
+/// This user's home folder: `$HOME` when it is an absolute path, else the one the user database
+/// gives for this user's id (a service or container may start the app without `$HOME`).
 #[cfg(unix)]
-pub fn make_data_dir() {
-    use std::os::unix::fs::PermissionsExt;
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .or_else(passwd_home)
+}
 
-    let dir = data_dir();
-    if let Err(error) = std::fs::create_dir_all(&dir) {
-        debug_log(&format!("data folder: not made: {error}"));
-        return;
+/// The home folder the user database (`getpwuid_r`) gives for this user's id.
+#[cfg(unix)]
+fn passwd_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut buffer = vec![0u8; 4096];
+    loop {
+        // SAFETY: `passwd` is plain data; all-zero is a valid value for getpwuid_r to fill.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `entry`, `buffer` and `found` outlive the call and `buffer.len()` is the
+        // buffer's real size; getuid cannot fail.
+        let code = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                &mut entry,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        // The entry did not fit: try again with more room, up to a sane size.
+        if code == libc::ERANGE && buffer.len() < 1 << 20 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if code != 0 || found.is_null() || entry.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: getpwuid_r succeeded, so `pw_dir` is a NUL-terminated string inside `buffer`,
+        // which is still alive.
+        let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+        let dir = PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
+        return dir.is_absolute().then_some(dir);
     }
-    if let Err(error) = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)) {
-        debug_log(&format!("data folder: permissions not set: {error}"));
+}
+
+/// Finds the data folder before anything touches it and, for a real run (not `demo`), makes it
+/// private ([`make_private_dir`]): it holds the linked device's keys. An error means Chigosapp
+/// must not start.
+#[cfg(unix)]
+pub fn prepare_data_dir(demo: bool) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let dir = UNIX_DATA_DIR.as_ref().context(
+        "no home folder for this user ($HOME is not set and the user database has none) to keep \
+         Chigosapp's data in",
+    )?;
+    if !demo {
+        make_private_dir(dir).with_context(|| format!("the data folder {}", dir.display()))?;
     }
+    Ok(())
+}
+
+/// Makes `dir` (and its missing parents) and checks it is this user's alone: a real folder, not
+/// a link to one elsewhere, owned by this user, with permissions 0700. A new folder in a Unix
+/// home is readable by everyone by default, and one made by an older version may be. An error
+/// means the folder must not be used; it never names the folder (callers add that where it may
+/// be shown).
+#[cfg(unix)]
+pub fn make_private_dir(dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    use anyhow::{Context as _, bail};
+
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).context("could not make its parent folders")?;
+    }
+    // mkdir never follows a link in its last part: a link put there is found below.
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(error).context("could not make it");
+        }
+        _ => {}
+    }
+    // Everything else goes through this handle, so the folder checked is the folder changed.
+    let folder = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(dir)
+        .context("it is not a folder of its own (a link or a file?)")?;
+    let metadata = folder.metadata().context("could not check it")?;
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let me = unsafe { libc::getuid() };
+    if metadata.uid() != me {
+        bail!("it belongs to another user");
+    }
+    if metadata.mode() & 0o777 != 0o700 {
+        folder
+            .set_permissions(std::fs::Permissions::from_mode(0o700))
+            .context("could not close it to other users")?;
+        let mode = folder.metadata().context("could not check it")?.mode();
+        if mode & 0o777 != 0o700 {
+            bail!("it stays open to other users");
+        }
+    }
+    Ok(())
 }
 
 /// A `file://` URI that egui's file loader reads back as `path`. On Windows it must be
@@ -246,7 +344,7 @@ mod tests {
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn linux_keeps_data_where_xdg_says() {
-        let home = || Some(std::ffi::OsString::from("/home/a"));
+        let home = || Some(PathBuf::from("/home/a"));
         assert_eq!(
             xdg_data_home(Some("/data".into()), home()),
             Some(PathBuf::from("/data"))
@@ -261,6 +359,44 @@ mod tests {
             Some(PathBuf::from("/home/a/.local/share"))
         );
         assert_eq!(xdg_data_home(None, None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_folders_are_made_closed_and_links_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = |dir: &Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!("chigosapp-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Made with its parents, closed to others.
+        let dir = root.join("share").join("chigosapp");
+        make_private_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        // An open one (as an older version left it) is closed.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_private_dir(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        // A link in its place, even to a folder of this user's, is refused and left alone.
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        assert!(make_private_dir(&link).is_err());
+        assert_eq!(mode(&elsewhere), 0o755);
+        // So is a file.
+        let file = root.join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(make_private_dir(&file).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_user_database_knows_the_home_folder() {
+        // Whatever $HOME says, this user has an entry with an absolute home.
+        assert!(passwd_home().is_some_and(|home| home.is_absolute()));
     }
 
     #[test]

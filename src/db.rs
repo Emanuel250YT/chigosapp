@@ -385,6 +385,8 @@ impl Db {
     }
 
     /// Whether another thread holds the connection right now (the hang watchdog asks).
+    // Only the Windows hang watchdog asks.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn busy(&self) -> bool {
         matches!(
             self.conn.try_lock(),

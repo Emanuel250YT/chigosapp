@@ -1313,6 +1313,8 @@ fn video_call(app: &mut App, ringing: bool) {
 }
 
 /// A made-up camera picture, RGBA: a soft backdrop and a head-and-shoulders silhouette.
+// The demo's call video, shown on Windows only.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn portrait(width: u32, height: u32, backdrop: [u8; 3], shirt: [u8; 3]) -> Vec<u8> {
     let (w, h) = (width as f32, height as f32);
     let (head_x, head_y, head_r) = (w * 0.5, h * 0.42, h * 0.17);

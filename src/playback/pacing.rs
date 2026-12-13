@@ -43,7 +43,7 @@ impl Clock {
         self.paused
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn held(&self) -> bool {
         self.held
     }
@@ -143,13 +143,19 @@ pub fn drop_late_frame(pts: f64, clock: f64, last_shown: f64) -> bool {
 }
 
 /// How far outside a file's length a sample's time may fall (priming, edit lists).
+// Media Foundation's samples only (Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
 const TIME_SLACK: f64 = 2.0;
 /// The length assumed for a file that states none, and the most any stated length counts for.
+// Media Foundation's samples only (Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
 const LONGEST: f64 = 24.0 * 3600.0;
 
 /// Whether a decoded sample's time can be right for a file `duration` seconds long (0: not
 /// stated). Received files are not trusted: a sample stamped far away would make the player wait
 /// or queue silence for it.
+// Media Foundation's samples only (Windows).
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn plausible_time(pts: f64, duration: f64) -> bool {
     let length = if duration > 0.0 {
         duration.min(LONGEST)

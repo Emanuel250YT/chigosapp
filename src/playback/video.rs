@@ -231,7 +231,7 @@ impl Player {
         lock(&self.shared.info).duration
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn opened(&self) -> bool {
         lock(&self.shared.info).opened
     }
@@ -245,7 +245,7 @@ impl Player {
     }
 
     /// Waiting for the decoder (opening, or after a seek).
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn buffering(&self) -> bool {
         lock(&self.shared.timeline).clock.held()
     }
@@ -312,7 +312,7 @@ impl Player {
             .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn stats(&self) -> &Stats {
         &self.shared.stats
     }
@@ -573,7 +573,8 @@ fn decode(
     }
 }
 
-#[cfg(test)]
+// The player decodes with Media Foundation: elsewhere it only reports that it cannot.
+#[cfg(all(test, windows))]
 mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};

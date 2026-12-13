@@ -89,6 +89,8 @@ impl Tracker {
     }
 
     /// Pictures flow in the call on now: it is a video call.
+    // Video in calls needs Windows.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn video(&mut self) {
         if let Some(live) = self.active.as_ref().and_then(|id| self.calls.get_mut(id)) {
             live.video = true;

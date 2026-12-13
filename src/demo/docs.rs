@@ -68,7 +68,8 @@ pub fn open(app: &mut App, scene: &str) {
 }
 
 /// A fresh copy of the demo PDF for one test (tests run side by side: each gets its own file).
-#[cfg(test)]
+/// Only the tests of Windows' PDF pages use it.
+#[cfg(all(test, windows))]
 pub fn roadmap_file() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);

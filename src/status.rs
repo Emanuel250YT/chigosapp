@@ -77,7 +77,10 @@ pub fn content_of(message: &wa::Message) -> Option<Content> {
         return None;
     };
     let base = message.get_base_message();
-    let some = |text: &Option<String>| text.clone().filter(|t| !t.trim().is_empty());
+    // What people wrote: never read as a phrase of the app's own (see `crate::i18n::literal`).
+    let written =
+        |text: &str| Some(crate::i18n::literal(text).to_owned()).filter(|t| !t.trim().is_empty());
+    let some = |text: &Option<String>| text.as_deref().and_then(written);
     if let Some(image) = base.image_message.as_option() {
         return Some(Content {
             kind: Kind::Image,
@@ -104,7 +107,7 @@ pub fn content_of(message: &wa::Message) -> Option<Content> {
     if let Some(text) = base.conversation.as_deref() {
         return Some(Content {
             kind: Kind::Text,
-            text: Some(text.to_owned()).filter(|t| !t.trim().is_empty()),
+            text: written(text),
             ..Default::default()
         });
     }
@@ -798,6 +801,16 @@ mod tests {
         assert_eq!(content.kind, Kind::Image);
         assert_eq!(content.text.as_deref(), Some("En la playa"));
         assert_eq!(content.background, None);
+        // A caption made to look like one of the app's own phrases is shown as written.
+        let mut forged = wa::Message::default();
+        forged.image_message = MessageField::some({
+            let mut image = wa::message::ImageMessage::default();
+            image.caption = Some(format!("{}[{{\"t\":\"{{who}} left\"}}]", crate::i18n::MARK));
+            image
+        });
+        let caption = content_of(&forged).unwrap().text.unwrap();
+        assert!(!caption.starts_with(crate::i18n::MARK));
+        assert_eq!(crate::i18n::shown(&caption), caption.as_str());
         let facts = Update::default().with_media_facts(&photo);
         assert_eq!((facts.width, facts.height), (720, 1280));
 

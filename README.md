@@ -182,8 +182,8 @@ for transcripts (once you agree to download it), `zoom.txt` and `language.txt` t
 and language, and `debug.log` the client's own log (states and errors, never message text or
 transcripts). If the window stops answering for more than 10 seconds, a watchdog thread notes it in
 `debug.log` (and whether the message store was locked) and writes, once per run, `hang-<time>.dmp`:
-the stack of every thread, without message contents, to open with the build's `chigosapp.pdb` in a
-debugger.
+the stack of every thread (no heap) to open with the build's `chigosapp.pdb` in a debugger. A stack
+can still hold pieces of what a thread was handling, so share a dump only privately.
 
 Logging out (the button next to "Chats") unlinks the device and deletes everything stored there.
 

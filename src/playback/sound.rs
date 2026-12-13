@@ -19,8 +19,6 @@ const MAX_GAP: f64 = 0.5;
 const MAX_BLOCK: u32 = 1;
 
 /// Whether a sound track's stated format is one the player can take.
-// Media Foundation's sound only (Windows).
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn plausible_format(rate: u32, channels: usize) -> bool {
     RATES.contains(&rate) && (1..=MAX_CHANNELS).contains(&channels)
 }

@@ -58,7 +58,7 @@
  "against {=procs_them} for the WhatsApp app": "WhatsApp uygulamasında ise {=procs_them}",
  "{=threads_us} {#threads_us:thread|threads}": "{=threads_us} {#threads_us:iş parçacığı|iş parçacığı}",
  "against {=threads_them} for the WhatsApp app": "WhatsApp uygulamasında ise {=threads_them}",
- "Measured on {=measured} on one Windows 11 PC, both apps open at the same time.": "{=measured} tarihinde tek bir Windows 11 bilgisayarda, iki uygulama aynı anda açıkken ölçüldü.",
+ "Measured on {=measured} on one Windows 11 PC.": "{=measured} tarihinde tek bir Windows 11 bilgisayarda ölçüldü.",
  "Memory: private bytes summed over each app's processes; Chigosapp open {=hours_us} {#hours_us:hour|hours} with a real account and its full history, WhatsApp Desktop {=whatsapp_version} open {=hours_them} {#hours_them:hour|hours} (WhatsApp.Root and {=webview_procs} WebView2 {#webview_procs:process|processes}).": "Bellek: her uygulamanın işlemlerindeki özel baytların toplamı; Chigosapp gerçek bir hesap ve tüm geçmişiyle {=hours_us} {#hours_us:saat|saat}, WhatsApp Desktop {=whatsapp_version} ise {=hours_them} {#hours_them:saat|saat} açıktı (WhatsApp.Root ve {=webview_procs} WebView2 {#webview_procs:işlemi|işlemi}).",
  "Size: chigosapp.exe, speech-to-text engine included, against WhatsApp's package folder, without the shared WebView2 runtime it also needs.": "Boyut: konuşmayı metne dönüştürme motoru dahil chigosapp.exe ile WhatsApp'ın paket klasörü karşılaştırıldı; WhatsApp'ın ayrıca ihtiyaç duyduğu paylaşılan WebView2 çalışma zamanı hariç.",
  "Memory, size, processes and threads of Chigosapp and the WhatsApp app": "Chigosapp ve WhatsApp uygulamasının belleği, boyutu, işlemleri ve iş parçacıkları",

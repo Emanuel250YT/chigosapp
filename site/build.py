@@ -34,12 +34,12 @@ from pathlib import Path
 SITE = 'https://chigosapp.dev.ar/'
 
 # Every measured number on the page lives here, once, and feeds every language: the comparison's
-# multiples ("7x less"), cuts ("-86%") and bar lengths are worked out from the pairs below.
+# multiples ("11x less"), cuts ("-91%") and bar lengths are worked out from the pairs below.
 FACTS = {
     'version': '0.1.0',
     # the comparison with the WhatsApp app (section #compare and its footnote)
     'measured': date(2026, 12, 13),
-    'ram_us': (235, 'MB'),       # Chigosapp's private bytes with the window open
+    'ram_us': (146, 'MB'),       # Chigosapp's private bytes with the window open
     'ram_them': (1646, 'MB'),    # WhatsApp Desktop's, over its processes
     'disk_us': (48.7, 'MB'),     # chigosapp.exe
     'disk_them': (219, 'MB'),    # WhatsApp's package folder

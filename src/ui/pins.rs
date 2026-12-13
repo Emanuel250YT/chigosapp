@@ -179,15 +179,9 @@ pub fn menu_entry(app: &mut App, ui: &mut Ui, m: &Message) {
 /// Pins or unpins for everyone; the demo writes it to its own store at once.
 fn pin(app: &mut App, m: &Message, pin: Option<PinFor>) {
     if app.demo {
-        let now = paths::now_secs();
-        let change = PinChange {
-            target: m.id.clone(),
-            pinned: pin.is_some(),
-            at_ms: chrono::Utc::now().timestamp_millis(),
-            expires: pin.map_or(0, |p| now + p.seconds()),
-        };
+        let change = PinChange::ours(&m.id, pin, chrono::Utc::now().timestamp_millis());
         let me = app.me.clone().unwrap_or_default();
-        if let Err(error) = app.db.write(|b| b.apply_pin(&m.chat, &me, &change)) {
+        if let Err(error) = app.db.write(|b| b.apply_own_pin(&m.chat, &me, &change)) {
             paths::debug_log(&format!("pins: {error:#}"));
         }
         app.pins.changed(Some(&m.chat));

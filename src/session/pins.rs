@@ -11,7 +11,7 @@ use crate::convert::{self, Parsed};
 use crate::db::{Batch, Db, Stored};
 use crate::model::{ChatKind, Status, bare_jid};
 use crate::paths;
-use crate::pins::{By, PinFor};
+use crate::pins::{By, PinChange, PinFor};
 use crate::session::{Event, Ingest, Out, me};
 
 impl Ingest {
@@ -74,15 +74,16 @@ impl Ingest {
             None => client.unpin_message(&reference).await?,
         };
         let me = me(client);
-        let now = paths::now_secs();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now = now_ms / 1000;
         let message: &wa::Message = &sent.message;
-        let change =
-            crate::pins::of_message(message, now * 1000).context("the pin was not built")?;
+        // Dated by our own clock, and the newest change of the message as we make it.
+        let change = PinChange::ours(target, pin, now_ms);
         let id = sent.message_id.to_string();
         // Kept like the phone's own pins: the chat says who pinned what.
         let shown = matches!(convert::parse(message), Parsed::Content { .. });
         let inserted = self.db.write(|b| {
-            b.apply_pin(chat, &me, &change)?;
+            b.apply_own_pin(chat, &me, &change)?;
             if !shown {
                 return Ok(false);
             }

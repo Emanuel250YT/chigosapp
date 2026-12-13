@@ -143,7 +143,8 @@ impl Db {
 
 impl Batch<'_> {
     /// Records a pin or an unpin by `pinner`, unless a newer change of the same message is
-    /// stored already. Returns whether it changed anything.
+    /// stored already. Returns whether it changed anything. Changes from others come dated by
+    /// `crate::pins` (never far past the server's time); ours go through `apply_own_pin`.
     pub fn apply_pin(&self, chat: &str, pinner: &str, change: &PinChange) -> Result<bool> {
         let changed = self.conn.execute(
             "INSERT INTO pins (chat, target, pinned, pinner, at, expires)
@@ -162,6 +163,28 @@ impl Batch<'_> {
             ],
         )?;
         Ok(changed > 0)
+    }
+
+    /// Records a pin or an unpin we made here, dated by our own clock. It is the newest change
+    /// at the moment we make it: one stored as later (another device's clock running ahead) is
+    /// passed by a millisecond, so what the person just did is what shows.
+    pub fn apply_own_pin(&self, chat: &str, me: &str, change: &PinChange) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO pins (chat, target, pinned, pinner, at, expires)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(chat, target) DO UPDATE SET
+                 pinned = excluded.pinned, pinner = excluded.pinner,
+                 at = MAX(excluded.at, pins.at + 1), expires = excluded.expires",
+            params![
+                chat,
+                change.target,
+                change.pinned as i64,
+                me,
+                change.at_ms,
+                change.expires
+            ],
+        )?;
+        Ok(())
     }
 }
 
@@ -224,6 +247,70 @@ mod tests {
             .unwrap();
         assert_eq!(targets(&db, 0), ["A"]);
         assert_eq!(db.pins(CHAT, 0).unwrap()[0].pinner, "y");
+    }
+
+    /// A pin message from someone else as it arrives: dated by its sender, sent at `server_ms`.
+    fn remote(target: &str, pinned: bool, sender_ms: i64, server_ms: i64) -> PinChange {
+        let mut message = wa::Message::default();
+        message.pin_in_chat_message = whatsapp_rust::prelude::MessageField::some({
+            let mut p = wa::message::PinInChatMessage::default();
+            p.key = whatsapp_rust::prelude::MessageField::some({
+                let mut key = wa::MessageKey::default();
+                key.id = Some(target.to_owned());
+                key
+            });
+            p.r#type = Some(if pinned {
+                wa::message::pin_in_chat_message::Type::PIN_FOR_ALL
+            } else {
+                wa::message::pin_in_chat_message::Type::UNPIN_FOR_ALL
+            });
+            p.sender_timestamp_ms = Some(sender_ms);
+            p
+        });
+        crate::pins::of_message(&message, server_ms).unwrap()
+    }
+
+    #[test]
+    fn a_pin_dated_ahead_does_not_outlast_a_later_unpin() {
+        let db = Db::memory().unwrap();
+        let server = 1_700_000_000_000;
+        let year = 365 * 24 * 3600 * 1000;
+        store(&db, "A", 1, &wa::Message::text("a".to_owned()));
+        let pin = remote("A", true, server + year, server);
+        db.write(|b| b.apply_pin(CHAT, "x", &pin)).unwrap();
+        let now = server / 1000 + 60;
+        assert_eq!(targets(&db, now), ["A"]);
+        // It runs out like any pin, not a year from now.
+        let pins = db.pins(CHAT, now).unwrap();
+        assert!(pins[0].expires <= (server + crate::pins::SKEW_MS) / 1000 + 30 * 24 * 3600);
+        // Someone unpins it ten minutes later, by an honest clock: the unpin wins.
+        let unpin = remote("A", false, server + 600_000, server + 600_000);
+        let changed = db.write(|b| b.apply_pin(CHAT, "y", &unpin)).unwrap();
+        assert!(changed);
+        assert!(targets(&db, now + 600).is_empty());
+    }
+
+    #[test]
+    fn our_own_change_wins_over_one_dated_ahead_and_its_replay() {
+        let db = Db::memory().unwrap();
+        let server = 1_700_000_000_000;
+        store(&db, "A", 1, &wa::Message::text("a".to_owned()));
+        // Pinned by someone whose time is as far ahead as is believed.
+        let pin = remote("A", true, server + 3_600_000, server);
+        db.write(|b| b.apply_pin(CHAT, "x", &pin)).unwrap();
+        // A minute later, by our clock, we unpin it.
+        let ours = change("A", false, server + 60_000);
+        db.write(|b| b.apply_own_pin(CHAT, "me", &ours)).unwrap();
+        let now = server / 1000 + 120;
+        assert!(targets(&db, now).is_empty());
+        // The same pin delivered again (a retry, history sync) stays undone.
+        let changed = db.write(|b| b.apply_pin(CHAT, "x", &pin)).unwrap();
+        assert!(!changed);
+        assert!(targets(&db, now).is_empty());
+        // A pin made after ours still counts.
+        let later = remote("A", true, server + 900_000, server + 900_000);
+        assert!(db.write(|b| b.apply_pin(CHAT, "y", &later)).unwrap());
+        assert_eq!(targets(&db, now + 900), ["A"]);
     }
 
     #[test]

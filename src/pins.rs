@@ -14,6 +14,11 @@ pub const DEFAULT_SECONDS: i64 = 7 * 24 * 3600;
 /// WhatsApp keeps at most this many messages pinned in a chat; a newer pin pushes out the oldest.
 pub const MOST: usize = 3;
 
+/// How far past the server's time a sender's own clock may date a pin or an unpin. The newest
+/// change of a message wins, so a change dated further ahead would beat every later one (a pin
+/// nobody could unpin) and run for as long as its sender liked.
+pub const SKEW_MS: i64 = 5 * 60 * 1000;
+
 /// How long a pin lasts, as the phone offers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinFor {
@@ -56,33 +61,74 @@ pub struct PinChange {
     /// The pinned (or unpinned) message's id.
     pub target: String,
     pub pinned: bool,
-    /// When it was done, Unix milliseconds by the sender's clock: the newest change of a message
-    /// wins, whatever order they arrive in.
+    /// When it was done, Unix milliseconds: the sender's clock, but never more than `SKEW_MS`
+    /// past the server's time for the message (our own clock for our own changes). The newest
+    /// change of a message wins, whatever order they arrive in.
     pub at_ms: i64,
     /// Unix seconds when the pin runs out; 0 for an unpin.
     pub expires: i64,
 }
 
 impl PinChange {
-    fn new(target: &str, pinned: bool, at_ms: i64, seconds: Option<u32>) -> Option<Self> {
-        if target.is_empty() {
+    /// `sender_ms`: when the sender says it was done, by their clock; `server_ms`: the server's
+    /// time for the message that carried it. Without a server time there is nothing to check the
+    /// sender's against, so nothing is taken.
+    fn new(
+        target: &str,
+        pinned: bool,
+        sender_ms: Option<i64>,
+        server_ms: i64,
+        seconds: Option<u32>,
+    ) -> Option<Self> {
+        if target.is_empty() || server_ms <= 0 {
             return None;
         }
-        let seconds = seconds
-            .filter(|s| *s > 0)
-            .map_or(DEFAULT_SECONDS, i64::from);
-        Some(Self {
+        let at_ms = sender_ms
+            .filter(|t| *t > 0)
+            .map_or(server_ms, |t| t.min(server_ms.saturating_add(SKEW_MS)));
+        let change = Self {
             target: target.to_owned(),
             pinned,
             at_ms,
-            expires: if pinned { at_ms / 1000 + seconds } else { 0 },
-        })
+            expires: 0,
+        };
+        Some(change.lasting(seconds))
+    }
+
+    /// A pin (`Some` duration) or an unpin we make here, dated by our own clock.
+    pub fn ours(target: &str, pin: Option<PinFor>, now_ms: i64) -> Self {
+        Self {
+            target: target.to_owned(),
+            pinned: pin.is_some(),
+            at_ms: now_ms,
+            expires: pin.map_or(0, |p| now_ms / 1000 + p.seconds()),
+        }
+    }
+
+    /// How long a pin lasts, from when it was done: a week without a duration, and never longer
+    /// than the longest the phone offers (30 days).
+    fn lasting(mut self, seconds: Option<u32>) -> Self {
+        self.expires = if self.pinned {
+            let seconds = seconds
+                .filter(|s| *s > 0)
+                .map_or(DEFAULT_SECONDS, i64::from)
+                .min(PinFor::Month.seconds());
+            self.at_ms / 1000 + seconds
+        } else {
+            0
+        };
+        self
     }
 }
 
-/// The pin a message carries, if it is a `pinInChatMessage`. `sent_ms` stands in for a missing
-/// sender timestamp (the message's own time).
-pub fn of_message(message: &wa::Message, sent_ms: i64) -> Option<PinChange> {
+/// The pin a message carries, if it is a `pinInChatMessage`. `server_ms` is the server's time
+/// for the message (its envelope's, or the stored message's), which bounds the sender's.
+pub fn of_message(message: &wa::Message, server_ms: i64) -> Option<PinChange> {
+    parse(message, None, server_ms)
+}
+
+/// `of_message`, with `sender_ms` standing in for a missing sender time (a history add-on's).
+fn parse(message: &wa::Message, sender_ms: Option<i64>, server_ms: i64) -> Option<PinChange> {
     let base = message.get_base_message();
     let pin = base.pin_in_chat_message.as_option()?;
     let target = pin.key.as_option()?.id.as_deref()?;
@@ -98,11 +144,8 @@ pub fn of_message(message: &wa::Message, sent_ms: i64) -> Option<PinChange> {
             .as_option()
             .and_then(|c| c.message_add_on_duration_in_secs)
     });
-    let at_ms = pin
-        .sender_timestamp_ms
-        .filter(|t| *t > 0)
-        .unwrap_or(sent_ms);
-    PinChange::new(target, pinned, at_ms, seconds)
+    let sender = pin.sender_timestamp_ms.filter(|t| *t > 0).or(sender_ms);
+    PinChange::new(target, pinned, sender, server_ms, seconds)
 }
 
 /// Who did a pin history sync describes, as the message keys name people.
@@ -141,12 +184,13 @@ pub fn of_history(info: &wa::WebMessageInfo) -> Vec<(PinChange, By)> {
             .message_add_on_context_info
             .as_option()
             .and_then(|c| c.message_add_on_duration_in_secs);
-        let at_ms = pin
-            .sender_timestamp_ms
-            .or(pin.server_timestamp_ms)
+        let server_ms = pin
+            .server_timestamp_ms
             .filter(|t| *t > 0)
             .unwrap_or(sent_ms);
-        if let Some(change) = pinned.and_then(|p| PinChange::new(target, p, at_ms, seconds)) {
+        if let Some(change) = pinned
+            .and_then(|p| PinChange::new(target, p, pin.sender_timestamp_ms, server_ms, seconds))
+        {
             found.push((change, By::Sender));
         }
     }
@@ -158,22 +202,20 @@ pub fn of_history(info: &wa::WebMessageInfo) -> Vec<(PinChange, By)> {
         let Some(message) = addon.message_add_on.as_option() else {
             continue;
         };
-        let at_ms = addon
-            .sender_timestamp_ms
-            .or(addon.server_timestamp_ms)
+        let server_ms = addon
+            .server_timestamp_ms
             .filter(|t| *t > 0)
             .unwrap_or(sent_ms);
-        let Some(mut change) = of_message(message, at_ms) else {
+        let Some(mut change) = parse(message, addon.sender_timestamp_ms, server_ms) else {
             continue;
         };
-        if change.pinned
-            && let Some(seconds) = addon
-                .add_on_context_info
-                .as_option()
-                .and_then(|c| c.message_add_on_duration_in_secs)
-                .filter(|s| *s > 0)
+        if let Some(seconds) = addon
+            .add_on_context_info
+            .as_option()
+            .and_then(|c| c.message_add_on_duration_in_secs)
+            .filter(|s| *s > 0)
         {
-            change.expires = change.at_ms / 1000 + i64::from(seconds);
+            change = change.lasting(Some(seconds));
         }
         let by = match addon.message_add_on_key.as_option() {
             Some(key) if key.from_me == Some(true) => By::Me,
@@ -308,8 +350,11 @@ mod tests {
 
     #[test]
     fn a_pin_runs_out_after_its_duration() {
-        let change =
-            of_message(&pin_message("A", true, Some(1_000_000), Some(86_400)), 5).expect("a pin");
+        let change = of_message(
+            &pin_message("A", true, Some(1_000_000), Some(86_400)),
+            999_000,
+        )
+        .expect("a pin");
         assert_eq!(
             change,
             PinChange {
@@ -330,12 +375,12 @@ mod tests {
 
     #[test]
     fn an_unpin_never_expires_and_other_messages_are_no_pins() {
-        let change = of_message(&pin_message("A", false, Some(7_000), None), 0).unwrap();
+        let change = of_message(&pin_message("A", false, Some(7_000), None), 7_000).unwrap();
         assert!(!change.pinned);
         assert_eq!(change.expires, 0);
         assert_eq!(of_message(&wa::Message::text("hi".to_owned()), 0), None);
         // A pin naming no message says nothing.
-        assert_eq!(of_message(&pin_message("", true, Some(1), None), 0), None);
+        assert_eq!(of_message(&pin_message("", true, Some(1), None), 1), None);
     }
 
     #[test]
@@ -352,7 +397,7 @@ mod tests {
             c.message_add_on_duration_in_secs = Some(2_592_000);
             c
         });
-        let change = of_message(&outer, 0).unwrap();
+        let change = of_message(&outer, 10_000).unwrap();
         assert_eq!(change.expires, 10 + 2_592_000);
     }
 
@@ -403,10 +448,65 @@ mod tests {
     }
 
     #[test]
+    fn a_sender_cannot_date_a_pin_ahead_nor_make_it_last_longer() {
+        let server = 1_700_000_000_000;
+        let year = 365 * 24 * 3600 * 1000;
+        // Dated a year ahead: it counts as done a few minutes after the server got it.
+        let change = of_message(
+            &pin_message("A", true, Some(server + year), Some(u32::MAX)),
+            server,
+        )
+        .unwrap();
+        assert_eq!(change.at_ms, server + SKEW_MS);
+        // And it lasts no longer than the longest pin the phone offers.
+        assert_eq!(
+            change.expires,
+            (server + SKEW_MS) / 1000 + PinFor::Month.seconds()
+        );
+        // A clock a little fast or slow is believed.
+        let change = of_message(&pin_message("A", false, Some(server + 1_000), None), server);
+        assert_eq!(change.unwrap().at_ms, server + 1_000);
+        let change = of_message(&pin_message("A", false, Some(server - 9_000), None), server);
+        assert_eq!(change.unwrap().at_ms, server - 9_000);
+        // Without a server time there is nothing to check the sender's against.
+        assert_eq!(
+            of_message(&pin_message("A", true, Some(server), None), 0),
+            None
+        );
+    }
+
+    #[test]
+    fn history_add_ons_are_bounded_by_the_servers_time_too() {
+        let mut info = wa::WebMessageInfo::default();
+        info.message_timestamp = Some(1_700_000_000);
+        info.message_add_ons.push({
+            let mut addon = wa::MessageAddOn::default();
+            addon.message_add_on_type = Some(wa::message_add_on::MessageAddOnType::PIN_IN_CHAT);
+            addon.message_add_on = MessageField::some(pin_message("U", true, None, None));
+            addon.sender_timestamp_ms = Some(4_000_000_000_000);
+            addon.server_timestamp_ms = Some(1_700_000_100_000);
+            addon.add_on_context_info = MessageField::some({
+                let mut c = wa::MessageAddOnContextInfo::default();
+                c.message_add_on_duration_in_secs = Some(u32::MAX);
+                c
+            });
+            addon
+        });
+        let found = of_history(&info);
+        assert_eq!(found.len(), 1);
+        let at = 1_700_000_100_000 + SKEW_MS;
+        assert_eq!(found[0].0.at_ms, at);
+        assert_eq!(found[0].0.expires, at / 1000 + PinFor::Month.seconds());
+    }
+
+    #[test]
     fn durations_match_the_phones_choices() {
         assert_eq!(PinFor::Day.seconds(), 86_400);
         assert_eq!(PinFor::Week.seconds(), DEFAULT_SECONDS);
         assert_eq!(PinFor::Month.seconds(), 2_592_000);
+        let ours = PinChange::ours("A", Some(PinFor::Day), 5_000_000);
+        assert_eq!((ours.at_ms, ours.expires), (5_000_000, 5_000 + 86_400));
+        assert_eq!(PinChange::ours("A", None, 5_000_000).expires, 0);
         assert_eq!(
             PinFor::ALL.map(PinFor::label),
             ["24 hours", "7 days", "30 days"]

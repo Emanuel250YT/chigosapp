@@ -113,13 +113,16 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   made before this version are read from what the protocol library already keeps, and its favorites
   are fetched once by replaying their collection. Archived chats stay under Archived, as with the
   other filters.
-- Pinned messages: a bar under the chat's header shows the pinned message (who sent it in a
-  group), with a mark for each of up to three pins; a click shows the message in the chat and
-  moves the bar to the next pin, and a right-click unpins it. A message's menu pins it for 24
-  hours, 7 days or 30 days, or unpins it, for everyone, as the phone does. Pins arriving live and
-  with history sync are kept apart from the messages, the newest change of each message winning;
-  messages stored before this version are looked through once for pins. A pin runs out at its
-  time (7 days when it names none), and a deleted message's pin goes with it.
+- Pinned messages: a bar under the chat's header shows the pinned message (who sent it in a group),
+  with a mark for each of up to three pins; a click shows the message in the chat and moves the bar
+  to the next pin, and a right-click unpins it. A message's menu pins it for 24 hours, 7 days or 30
+  days, or unpins it, for everyone, as the phone does. Pins arriving live and with history sync are
+  kept apart from the messages, the newest change of each message winning; messages stored before
+  this version are looked through once for pins. A pin runs out at its time (7 days when it names
+  none, never more than 30), and a deleted message's pin goes with it. A change is dated by its
+  sender's clock but never more than five minutes past the server's time for it, so nobody can date
+  a pin ahead to outlast later unpins; what you pin or unpin here is the newest change when you make
+  it.
 - The taskbar button shows how many messages wait unread (not counting muted or archived chats),
   in a green badge like the phone's app icon.
 - Windows clipboard keys everywhere: Ctrl+C/X/V, Shift+Delete, Ctrl+Insert, Shift+Insert. Drag

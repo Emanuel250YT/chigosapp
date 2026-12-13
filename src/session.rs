@@ -30,6 +30,7 @@ use crate::share::{Card, Place};
 
 mod autodownload;
 mod chat_actions;
+mod groups_create;
 mod lists;
 mod pins;
 mod reupload;
@@ -37,6 +38,10 @@ mod status;
 mod stickers;
 mod voice;
 pub use chat_actions::{ChatAction, EIGHT_HOURS, ONE_WEEK};
+pub use groups_create::{
+    CommunitySpec, ContactSpec, Found, GroupSpec, GroupsCommand, GroupsEvent, Joined, Subgroup,
+    looks_like_number, phone_digits,
+};
 pub use status::{StatusCommand, StatusEvent};
 pub use stickers::delete_files as delete_sticker_files;
 pub use voice::{Samples, VoiceCommand};
@@ -148,6 +153,8 @@ pub enum Command {
     },
     /// Voice messages: sending a recording, and "recording audio…" meanwhile.
     Voice(VoiceCommand),
+    /// New chats, groups, communities and contacts (`groups_create`).
+    Groups(GroupsCommand),
     /// The window is closing: flush the session and stop.
     Shutdown,
 }
@@ -286,6 +293,8 @@ pub enum Event {
     Lists,
     /// A message was pinned or unpinned in this chat (`None`: in any chat).
     Pins(Option<ChatId>),
+    /// Answers about new chats, groups, communities and contacts.
+    Groups(GroupsEvent),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1727,6 +1736,10 @@ impl Ingest {
                 self.pin_command(client, &chat, &target, pin).await
             }
             Command::Voice(command) => self.voice_command(client, command).await,
+            Command::Groups(command) => {
+                self.groups_command(client, command).await;
+                Ok(())
+            }
             Command::StickerSound { chat, id } => {
                 let result = self
                     .sticker_sound(client, &chat, &id)

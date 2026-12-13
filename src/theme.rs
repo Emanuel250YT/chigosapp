@@ -104,7 +104,19 @@ pub mod glyph {
     pub const MAP_PIN: &str = "\u{ECAF}";
     pub const PEOPLE: &str = "\u{E716}";
     pub const PERSON: &str = "\u{E77B}";
-    pub const SIGN_OUT: &str = "\u{F3B1}";
+    // The chat list's header, new chat, groups and communities, and select mode (checked in
+    // Segoe Fluent Icons).
+    pub const NEW_CHAT: &str = "\u{E932}";
+    pub const DIAL_PAD: &str = "\u{E75F}";
+    pub const BACKSPACE: &str = "\u{E750}";
+    pub const ADD_PERSON: &str = "\u{E8FA}";
+    pub const COMMUNITY: &str = "\u{E902}";
+    pub const MEGAPHONE: &str = "\u{E789}";
+    pub const LINK: &str = "\u{E71B}";
+    pub const SHARE: &str = "\u{E72D}";
+    pub const UNPIN: &str = "\u{E77A}";
+    pub const MARK_READ: &str = "\u{E8C3}";
+    pub const MARK_UNREAD: &str = "\u{E715}";
     pub const CHECK: &str = "\u{E73E}";
     pub const CLOCK: &str = "\u{E823}";
     pub const ERROR: &str = "\u{E783}";

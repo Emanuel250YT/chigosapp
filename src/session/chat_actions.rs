@@ -27,6 +27,8 @@ pub enum ChatAction {
     Mute(Option<i64>),
     Unmute,
     MarkRead,
+    /// Marks the chat unread, as the phone's "Mark as unread" does.
+    MarkUnread,
     /// Deletes the messages, on this computer and the phone; the chat stays listed.
     Clear,
     Delete,
@@ -45,6 +47,7 @@ impl ChatAction {
             Self::Mute(_) => t!("Could not mute the chat: {error}", error = error),
             Self::Unmute => t!("Could not unmute the chat: {error}", error = error),
             Self::MarkRead => t!("Could not mark the chat as read: {error}", error = error),
+            Self::MarkUnread => t!("Could not mark the chat as unread: {error}", error = error),
             Self::Clear => t!("Could not clear the chat: {error}", error = error),
             Self::Delete => t!("Could not delete the chat: {error}", error = error),
             Self::Exit => t!("Could not exit the group: {error}", error = error),
@@ -152,6 +155,13 @@ impl Ingest {
                         .context("read receipt")?;
                 }
             }
+            ChatAction::MarkUnread => {
+                actions.mark_chat_as_read(&jid, false, range).await?;
+                // A chat marked unread with nothing new counts one, as on the phone.
+                if self.db.chat(chat)?.is_some_and(|c| c.unread == 0) {
+                    self.db.write(|b| b.bump_unread(chat))?;
+                }
+            }
             ChatAction::Clear => {
                 // The phone keeps the pictures it saved to its gallery, as its own default.
                 let options = ClearChatOptions::default().with_media(MediaDeletion::Keep);
@@ -241,6 +251,7 @@ fn kind_of(action: ChatAction) -> &'static str {
         ChatAction::Archive(_) => "archive",
         ChatAction::Mute(_) | ChatAction::Unmute => "mute",
         ChatAction::MarkRead => "mark read",
+        ChatAction::MarkUnread => "mark unread",
         ChatAction::Clear => "clear",
         ChatAction::Delete => "delete",
         ChatAction::Exit => "exit",

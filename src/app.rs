@@ -202,6 +202,9 @@ pub struct App {
     pub pins: crate::pins::PinBar,
     /// The language picked on the profile page; `None` follows Windows' (`crate::i18n`).
     pub language: Option<crate::i18n::Language>,
+    /// The chat list's panels (new chat, group, community, contact), select mode and the
+    /// communities section (`crate::ui::new_chat`).
+    pub tools: crate::ui::new_chat::ChatTools,
 }
 
 /// The interface can shrink to half and grow to double.
@@ -415,6 +418,7 @@ impl App {
             lists: Default::default(),
             pins: Default::default(),
             language: crate::i18n::chosen(),
+            tools: Default::default(),
         };
         app.reload();
         app.me = app.db.my_jid();
@@ -596,6 +600,7 @@ impl App {
                 self.my_profile = None;
                 self.photo = None;
                 self.communities.clear();
+                self.tools = Default::default();
                 self.statuses = Default::default();
                 self.names = Names::default();
                 self.qr = None;
@@ -725,6 +730,7 @@ impl App {
             Event::Status(event) => self.status_event(event),
             Event::Lists => self.reload_soon(),
             Event::Pins(chat) => self.pins.changed(chat.as_deref()),
+            Event::Groups(event) => crate::ui::new_chat::event(self, ctx, event),
         }
     }
 
@@ -973,6 +979,12 @@ impl App {
     pub fn notify(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now()));
     }
+
+    /// Opens the starred messages (the chat list's menu): filled by the starred messages view.
+    pub fn open_starred(&mut self) {}
+
+    /// Locks the app at once (the chat list's menu): filled by the settings agent.
+    pub fn lock_now(&mut self) {}
 
     pub fn open_chat(&mut self, ctx: &egui::Context, chat: ChatId) {
         if self.open.as_deref() == Some(chat.as_str()) {

@@ -1,5 +1,6 @@
 //! `--demo`: made-up chats in an in-memory store, for screenshots and UI work without an account.
 
+mod chat_tools;
 pub mod docs;
 mod lists;
 mod status;
@@ -841,6 +842,7 @@ pub fn fill(db: &Db) {
     });
     let _ = db.write(status::fill);
     lists::fill(db);
+    chat_tools::fill(db);
 }
 
 /// Puts the window in the state screenshots show: linked, a chat open, someone typing.
@@ -857,7 +859,9 @@ pub fn fill(db: &Db) {
 /// `update-downloading` show an update ready or on its way (see `crate::ui::updates::demo`).
 /// `voice-record` records a voice message for Mamá, `voice-group` shows voice messages and an
 /// audio file in the football group, `voice-transcript` a transcript and one being made,
-/// `voice-model` the speech model question. `me` opens your profile page.
+/// `voice-model` the speech model question. `me` opens your profile page. The chat list's tools
+/// have their own scenes (see `chat_tools::SCENES`): `new-chat`, `new-group`, `new-community`,
+/// `new-contact`, `chats-menu`, `select`, `archived`, `communities`, `home` and more.
 pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     app.demo = true;
     // Screenshots at the normal size, unless CHIGOSAPP_DEMO_ZOOM asks for another.
@@ -931,6 +935,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             }
             crate::ui::expressions::demo(app, scene);
         }
+        Some(scene) if chat_tools::SCENES.contains(&scene) => chat_tools::enter(app, ctx, scene),
         _ => {}
     }
     app.presence.insert(ANA.to_owned(), (true, None));

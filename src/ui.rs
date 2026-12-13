@@ -9,7 +9,7 @@ use egui::{
 
 use std::collections::{HashMap, HashSet};
 
-use crate::app::{App, Auth, Connection, Filter, LinkMode, Section, avatar_uri};
+use crate::app::{App, Auth, Filter, LinkMode, Section, avatar_uri};
 use crate::model::{Chat, ChatKind, Status};
 use crate::session::{Activity, Command};
 use crate::theme::{self, glyph};
@@ -21,20 +21,25 @@ mod calls;
 mod channels;
 mod chat;
 pub mod chat_menu;
-mod communities;
+mod chats_header;
+pub mod communities;
 mod docview;
 pub mod expressions;
 mod formatting;
 mod gallery;
 pub mod lists;
 mod me;
+pub mod new_chat;
+pub mod new_group;
 mod photo;
 mod pins;
 mod player;
 mod profile;
 pub mod rail;
 mod search;
+pub mod select;
 mod settings;
+pub mod start;
 mod status;
 pub mod stickers;
 pub mod updates;
@@ -71,6 +76,8 @@ impl eframe::App for App {
         }
         confirm_logout(self, &ui.ctx().clone());
         chat_menu::confirm(self, &ui.ctx().clone());
+        select::confirm(self, &ui.ctx().clone());
+        start::dialog(self, &ui.ctx().clone());
         lists::dialogs(self, &ui.ctx().clone());
         call::show(self, &ui.ctx().clone());
         photo::show(self, &ui.ctx().clone());
@@ -696,16 +703,22 @@ fn main_view(app: &mut App, ui: &mut Ui) {
         .resizable(false)
         .show_separator_line(false)
         .frame(fill(theme::LIST))
-        .show(ui, |ui| match app.section {
-            Section::Chats | Section::Archived => chat_list(app, ui),
-            Section::Status => status::pane(app, ui),
-            Section::Profile => me::view(app, ui),
-            Section::Calls => calls::pane(app, ui),
-            Section::Channels => channels::pane(app, ui),
-            Section::Communities => communities::pane(app, ui),
-            Section::Business => business::pane(app, ui),
-            Section::Media => gallery::pane(app, ui),
-            Section::Settings => settings::pane(app, ui),
+        .show(ui, |ui| {
+            // New chat, group, community and contact pages cover the section they opened in.
+            if new_chat::shown(app) {
+                return new_chat::show(app, ui);
+            }
+            match app.section {
+                Section::Chats | Section::Archived => chat_list(app, ui),
+                Section::Status => status::pane(app, ui),
+                Section::Profile => me::view(app, ui),
+                Section::Calls => calls::pane(app, ui),
+                Section::Channels => channels::pane(app, ui),
+                Section::Communities => communities::pane(app, ui),
+                Section::Business => business::pane(app, ui),
+                Section::Media => gallery::pane(app, ui),
+                Section::Settings => settings::pane(app, ui),
+            }
         });
     egui::CentralPanel::no_frame()
         .frame(fill(theme::CHAT))
@@ -797,69 +810,27 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
         Stroke::new(1.0, theme::LINE),
     );
 
-    // Header: our picture, title, status and menu.
-    let (header, _) = ui.allocate_exact_size(vec2(full.width(), 60.0), Sense::hover());
-    ui.painter().rect_filled(header, 0.0, theme::BAR);
-    let me = app.me.clone().unwrap_or_default();
-    let my_name = if app.my_name.is_empty() {
-        t!("You").to_owned()
+    // Header: "Chats" with its buttons, select mode's count, or the archived chats' own.
+    let archived = app.section == Section::Archived;
+    let selecting = select::active(app);
+    if selecting {
+        select::header(app, ui);
+        select::bar(app, ui);
+    } else if archived {
+        chats_header::archived(app, ui);
     } else {
-        app.my_name.clone()
-    };
-    avatar(
-        app,
-        ui,
-        Rect::from_center_size(
-            pos2(header.left() + 34.0, header.center().y),
-            vec2(38.0, 38.0),
-        ),
-        &me,
-        &my_name,
-    );
-    paint_text(
-        ui,
-        pos2(header.left() + 64.0, header.center().y - 8.0),
-        t!("Chats"),
-        theme::bold(19.0),
-        theme::BRIGHT,
-        full.width() - 160.0,
-    );
-    let (status, color) = match (&app.connection, app.syncing) {
-        (Connection::Online, Some(progress)) => (
-            t!("Syncing history… {progress}%", progress = progress),
-            theme::ACCENT,
-        ),
-        (Connection::Online, None) => (my_name, theme::MUTED),
-        (Connection::Connecting, _) => (t!("Connecting…").to_owned(), theme::YELLOW),
-        (Connection::Reconnecting(_), _) => (t!("Reconnecting…").to_owned(), theme::YELLOW),
-    };
-    paint_text(
-        ui,
-        pos2(header.left() + 64.0, header.center().y + 11.0),
-        &status,
-        FontId::proportional(12.0),
-        color,
-        full.width() - 160.0,
-    );
-    // Our picture and name open the profile settings.
-    let mine = Rect::from_min_max(header.min, pos2(header.right() - 96.0, header.max.y));
-    if ui
-        .interact(mine, egui::Id::unique("my-profile-open"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(t!("Profile"))
-        .clicked()
-    {
-        app.open_my_profile();
+        chats_header::chats(app, ui);
     }
-    let menu_rect = Rect::from_center_size(
-        pos2(header.right() - 28.0, header.center().y),
-        vec2(34.0, 34.0),
-    );
-    let mut menu_ui = ui.new_child(egui::UiBuilder::new().max_rect(menu_rect));
-    if icon_button(&mut menu_ui, glyph::SIGN_OUT, t!("Log out"), 34.0).clicked() {
-        app.confirm_logout = true;
+    if archived {
+        chats_header::archived_note(ui);
+    } else {
+        search_and_filters(app, ui, full);
     }
+    chat_rows(app, ui, archived, selecting);
+}
 
+/// The chats' search field and filter chips.
+fn search_and_filters(app: &mut App, ui: &mut Ui, full: Rect) {
     // Search.
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -906,19 +877,31 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
     ui.add_space(8.0);
     lists::filter_row(app, ui);
     ui.add_space(6.0);
+}
 
-    let query = app.search.trim().to_lowercase();
+/// The chats the filter and the search let through; the archived ones under Archived.
+fn chat_rows(app: &mut App, ui: &mut Ui, archived: bool, selecting: bool) {
+    let filter = if archived {
+        Filter::Archived
+    } else {
+        app.filter
+    };
+    let query = if archived {
+        String::new()
+    } else {
+        app.search.trim().to_lowercase()
+    };
     let now = crate::paths::now_secs();
     let mut rows: Vec<(usize, String)> = app
         .chats
         .iter()
         .enumerate()
-        .filter(|(_, chat)| match app.filter {
+        .filter(|(_, chat)| match filter {
             Filter::All => !chat.archived,
             Filter::Unread => !chat.archived && chat.unread > 0,
             Filter::Groups => !chat.archived && chat.kind == ChatKind::Group,
             Filter::Archived => chat.archived,
-            Filter::Favorites | Filter::List(_) => lists::admits(app, app.filter, chat),
+            Filter::Favorites | Filter::List(_) => lists::admits(app, filter, chat),
         })
         .map(|(index, chat)| (index, app.chat_title(chat)))
         .filter(|(_, title)| query.is_empty() || title.to_lowercase().contains(&query))
@@ -929,13 +912,15 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
         b.pinned.cmp(&a.pinned).then(b.last_ts.cmp(&a.last_ts))
     });
 
-    if rows.is_empty() && lists::empty_filter(app, ui) {
+    if rows.is_empty() && !archived && lists::empty_filter(app, ui) {
         return;
     }
     if rows.is_empty() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
-            let text = if app.chats.is_empty() {
+            let text = if archived {
+                t!("No archived chats")
+            } else if app.chats.is_empty() {
                 t!("Your chats appear here as your phone sends them")
             } else {
                 t!("No chats")
@@ -945,7 +930,8 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
         return;
     }
     // Searching and the Unread and Archived lists stay flat, so nothing hides in a folder.
-    let folders = query.is_empty() && matches!(app.filter, Filter::All | Filter::Groups);
+    // In select mode too: each group is ticked on its own.
+    let folders = query.is_empty() && !selecting && matches!(filter, Filter::All | Filter::Groups);
     let items = if folders {
         fold_communities(app, rows)
     } else {
@@ -1038,24 +1024,9 @@ fn folder_row(app: &mut App, ui: &mut Ui, folder: &Folder, now: i64) {
     }
     let picture =
         Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), vec2(48.0, 48.0));
-    // The community's own picture; without one, that of the group picked for it, else of its
-    // busiest group, where most of the talk happens.
-    let own = app.avatar(&folder.jid).is_some();
-    let picture_jid = if own {
-        folder.jid.clone()
-    } else {
-        let groups = app
-            .community_pictures
-            .get(&folder.jid)
-            .cloned()
-            .unwrap_or_default();
-        groups
-            .into_iter()
-            .find(|group| app.avatar(group).is_some())
-            .unwrap_or_else(|| folder.jid.clone())
-    };
+    let picture_jid = community_picture(app, &folder.jid);
     avatar_shaped(app, ui, picture, &picture_jid, &folder.name, 12.0);
-    if !own {
+    if app.avatar(&folder.jid).is_none() {
         response.context_menu(|ui| folder_menu(app, ui, folder));
     }
 
@@ -1154,6 +1125,23 @@ fn folder_row(app: &mut App, ui: &mut Ui, folder: &Folder, now: i64) {
     }
 }
 
+/// The picture shown for a community: its own; without one, that of the group picked for it,
+/// else of its busiest group, where most of the talk happens.
+pub(crate) fn community_picture(app: &mut App, community: &str) -> String {
+    if app.avatar(community).is_some() {
+        return community.to_owned();
+    }
+    let groups = app
+        .community_pictures
+        .get(community)
+        .cloned()
+        .unwrap_or_default();
+    groups
+        .into_iter()
+        .find(|group| app.avatar(group).is_some())
+        .unwrap_or_else(|| community.to_owned())
+}
+
 /// Right-click on a community without a picture of its own: which group's picture its folder
 /// shows.
 fn folder_menu(app: &mut App, ui: &mut Ui, folder: &Folder) {
@@ -1184,14 +1172,24 @@ fn folder_menu(app: &mut App, ui: &mut Ui, folder: &Folder) {
 
 fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, inside: bool) {
     let (full, response) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::click());
-    let selected = app.open.as_deref() == Some(chat.id.as_str());
-    if selected {
-        ui.painter().rect_filled(full, 0.0, theme::SELECTED);
+    // In select mode each row has its tick at the left, and a click ticks it.
+    let tick = select::ticked(app, &chat.id);
+    let selected = tick.unwrap_or(app.open.as_deref() == Some(chat.id.as_str()));
+    let background = if selected {
+        theme::SELECTED
     } else if response.hovered() {
-        ui.painter().rect_filled(full, 0.0, theme::HOVER);
+        theme::HOVER
+    } else {
+        theme::LIST
+    };
+    if background != theme::LIST {
+        ui.painter().rect_filled(full, 0.0, background);
+    }
+    if let Some(on) = tick {
+        select::paint_row_tick(ui, full, on);
     }
     // A community's groups sit a step in, behind a faint guide line.
-    let indent = if inside { 22.0 } else { 0.0 };
+    let indent = if inside { 22.0 } else { 0.0 } + if tick.is_some() { 40.0 } else { 0.0 };
     if inside {
         ui.painter().vline(
             full.left() + 38.0,
@@ -1209,7 +1207,26 @@ fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, insi
     } else {
         Vec::new()
     };
-    let picture = if statuses.is_empty() {
+    // Out of its folder, a community's group says which community it is in: the community's
+    // name above its own and its picture behind the group's.
+    let community = chat.community.as_deref().filter(|_| !inside).map(|jid| {
+        let name = app
+            .communities
+            .get(jid)
+            .cloned()
+            .unwrap_or_else(|| t!("Community").to_owned());
+        (jid.to_owned(), name)
+    });
+    let picture = if let Some((jid, name)) = &community {
+        let area = Rect::from_center_size(center, vec2(side, side));
+        let behind = Rect::from_min_size(area.min, vec2(34.0, 34.0));
+        let shown = community_picture(app, jid);
+        avatar_shaped(app, ui, behind, &shown, name, 9.0);
+        let front = Rect::from_min_size(area.max - vec2(32.0, 32.0), vec2(32.0, 32.0));
+        ui.painter()
+            .circle_filled(front.center(), front.width() / 2.0 + 2.5, background);
+        front
+    } else if statuses.is_empty() {
         Rect::from_center_size(center, vec2(side, side))
     } else {
         status::ring(ui.painter(), center, side / 2.0 + 1.0, &statuses);
@@ -1217,13 +1234,16 @@ fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, insi
     };
     avatar(app, ui, picture, &chat.id, title);
     let picture_clicked = !statuses.is_empty()
+        && tick.is_none()
         && response.clicked()
         && response
             .interact_pointer_pos()
             .is_some_and(|p| picture.expand(4.0).contains(p));
 
     // Right-click: pin, archive, mute, clear, delete or exit, as on the phone.
-    if app.demo_chat_menu.as_deref() == Some(chat.id.as_str()) {
+    if tick.is_some() {
+        // Select mode has its own bar for these.
+    } else if app.demo_chat_menu.as_deref() == Some(chat.id.as_str()) {
         egui::Popup::menu(&response)
             .open(true)
             .at_position(pos2(full.left() + 150.0, full.center().y))
@@ -1234,8 +1254,21 @@ fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, insi
 
     let left = rect.left() + 74.0;
     let right = rect.right() - 16.0;
-    let top_y = rect.center().y - 11.0;
-    let bottom_y = rect.center().y + 12.0;
+    let (top_y, bottom_y) = if community.is_some() {
+        (rect.center().y - 2.0, rect.center().y + 18.0)
+    } else {
+        (rect.center().y - 11.0, rect.center().y + 12.0)
+    };
+    if let Some((_, name)) = &community {
+        paint_text(
+            ui,
+            pos2(left, rect.center().y - 21.0),
+            name,
+            FontId::proportional(12.0),
+            theme::MUTED,
+            right - left,
+        );
+    }
     let time = list_time(chat.last_ts);
     let unread = chat.unread > 0;
     let time_color = if unread { theme::ACCENT } else { theme::MUTED };
@@ -1334,7 +1367,11 @@ fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, insi
         Stroke::new(1.0, theme::LINE.gamma_multiply(0.6)),
     );
 
-    if picture_clicked {
+    if tick.is_some() {
+        if response.clicked() {
+            select::toggle(app, &chat.id);
+        }
+    } else if picture_clicked {
         app.open_status(&chat.id);
     } else if response.clicked() {
         let ctx = ui.ctx().clone();

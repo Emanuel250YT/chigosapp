@@ -23,7 +23,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     crate::ui::attach::show(app, &ui.ctx().clone());
     crate::ui::stickers::show(app, &ui.ctx().clone());
     let Some(chat_id) = app.open.clone() else {
-        empty_state(ui);
+        crate::ui::start::empty(app, ui);
         return;
     };
     let chat = app
@@ -110,46 +110,6 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         painter.galley(pos2(area.center().x, top), galley, theme::BRIGHT);
     }
     viewer(app, &ui.ctx().clone());
-}
-
-fn empty_state(ui: &mut Ui) {
-    let rect = ui.max_rect();
-    ui.painter().rect_filled(rect, 0.0, theme::CHAT);
-    let c = rect.center();
-    ui.painter().text(
-        c - vec2(0.0, 40.0),
-        Align2::CENTER_CENTER,
-        "Chigosapp",
-        theme::bold(30.0),
-        theme::ACCENT,
-    );
-    // Wrapped when the window is too narrow for a line (other languages run longer).
-    let wrap = (rect.width() - 40.0).max(120.0);
-    centered_text(
-        ui,
-        c,
-        t!("Your WhatsApp, native on Windows. Pick a chat to start."),
-        FontId::proportional(15.0),
-        theme::MUTED,
-        wrap,
-    );
-    centered_text(
-        ui,
-        pos2(c.x, rect.bottom() - 36.0),
-        t!("🔒 Your personal messages are end-to-end encrypted"),
-        FontId::proportional(12.5),
-        theme::FAINT,
-        wrap,
-    );
-}
-
-/// Text centered on `center`, wrapped (each line centered) at `wrap`.
-fn centered_text(ui: &Ui, center: egui::Pos2, text: &str, font: FontId, color: Color32, wrap: f32) {
-    let mut job = LayoutJob::simple(text.to_owned(), font, color, wrap);
-    job.halign = Align::Center;
-    let galley = ui.painter().layout_job(job);
-    let top = center.y - galley.size().y / 2.0;
-    ui.painter().galley(pos2(center.x, top), galley, color);
 }
 
 fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {

@@ -21,8 +21,10 @@ pub mod chat_menu;
 mod docview;
 pub mod expressions;
 mod formatting;
+pub mod lists;
 mod me;
 mod photo;
+mod pins;
 mod player;
 mod profile;
 mod search;
@@ -60,6 +62,7 @@ impl eframe::App for App {
         }
         confirm_logout(self, &ui.ctx().clone());
         chat_menu::confirm(self, &ui.ctx().clone());
+        lists::dialogs(self, &ui.ctx().clone());
         call::show(self, &ui.ctx().clone());
         photo::show(self, &ui.ctx().clone());
         status::viewer(self, &ui.ctx().clone());
@@ -672,39 +675,9 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
         });
     });
 
-    // Filters.
+    // Filters, with favorites and the chat lists (crate::ui::lists).
     ui.add_space(8.0);
-    let archived = app.chats.iter().filter(|c| c.archived).count();
-    ui.horizontal(|ui| {
-        ui.add_space(12.0);
-        for (filter, label) in [
-            (Filter::All, "All"),
-            (Filter::Unread, "Unread"),
-            (Filter::Groups, "Groups"),
-            (Filter::Archived, "Archived"),
-        ] {
-            if filter == Filter::Archived && archived == 0 {
-                continue;
-            }
-            let selected = app.filter == filter;
-            let text = RichText::new(label).size(13.5).color(if selected {
-                theme::CHAT
-            } else {
-                theme::MUTED
-            });
-            let button = egui::Button::new(text)
-                .fill(if selected {
-                    theme::ACCENT
-                } else {
-                    theme::INPUT
-                })
-                .corner_radius(14.0)
-                .min_size(vec2(0.0, 28.0));
-            if ui.add(button).clicked() {
-                app.filter = filter;
-            }
-        }
-    });
+    lists::filter_row(app, ui);
     ui.add_space(6.0);
 
     let query = app.search.trim().to_lowercase();
@@ -718,6 +691,7 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
             Filter::Unread => !chat.archived && chat.unread > 0,
             Filter::Groups => !chat.archived && chat.kind == ChatKind::Group,
             Filter::Archived => chat.archived,
+            Filter::Favorites | Filter::List(_) => lists::admits(app, app.filter, chat),
         })
         .map(|(index, chat)| (index, app.chat_title(chat)))
         .filter(|(_, title)| query.is_empty() || title.to_lowercase().contains(&query))
@@ -728,6 +702,9 @@ fn chat_list(app: &mut App, ui: &mut Ui) {
         b.pinned.cmp(&a.pinned).then(b.last_ts.cmp(&a.last_ts))
     });
 
+    if rows.is_empty() && lists::empty_filter(app, ui) {
+        return;
+    }
     if rows.is_empty() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {

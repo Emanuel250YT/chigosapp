@@ -17,12 +17,15 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use crate::convert::{Parsed, body_of, link_of, parse};
 
 mod chats;
+mod lists;
+mod pins;
 mod status;
 mod stickers;
 use crate::model::{
     Body, Chat, ChatKind, LinkPreview, Message, Reaction, ReceiptCounts, SeenGif, Shared, Status,
     bare_jid, is_masked_number,
 };
+pub use pins::Pin;
 pub use status::NewStatus;
 pub use stickers::{Section, Sighting};
 
@@ -114,6 +117,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(stickers::SCHEMA)?;
     stickers::upgrade(conn)?;
     conn.execute_batch(status::SCHEMA)?;
+    conn.execute_batch(lists::SCHEMA)?;
+    conn.execute_batch(pins::SCHEMA)?;
     if new_stickers {
         stickers::backfill(conn)?;
     }
@@ -1046,6 +1051,8 @@ impl Db {
         self.lock().execute_batch(
             "DELETE FROM search; DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities; DELETE FROM stickers; DELETE FROM gifs; DELETE FROM gif_scan; DELETE FROM statuses;",
         )?;
+        self.lock()
+            .execute_batch(&format!("{}{}", lists::WIPE, pins::WIPE))?;
         Ok(())
     }
 

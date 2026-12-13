@@ -1,6 +1,7 @@
 //! `--demo`: made-up chats in an in-memory store, for screenshots and UI work without an account.
 
 pub mod docs;
+mod lists;
 mod status;
 pub mod stickers;
 
@@ -845,6 +846,7 @@ pub fn fill(db: &Db) {
         Ok(())
     });
     let _ = db.write(status::fill);
+    lists::fill(db);
 }
 
 /// Puts the window in the state screenshots show: linked, a chat open, someone typing.
@@ -882,7 +884,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         Some("voice") => MAMA,
         Some("media") => CAMI,
         Some("view-once" | "attach-view-once") => SOFI,
-        Some("call" | "chat-exit") => FUTBOL,
+        Some("call" | "chat-exit" | "pinned") => FUTBOL,
         _ => ANA,
     };
     app.open_chat(ctx, open.to_owned());
@@ -916,6 +918,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             let chat = if scene == "chat-delete" { ANA } else { FUTBOL };
             crate::ui::chat_menu::demo(app, scene, chat);
         }
+        Some(scene @ ("lists" | "list" | "list-editor")) => crate::ui::lists::demo(app, scene),
         Some("status") => status::pane(app),
         Some("status-viewer") => status::viewer(app),
         Some(scene @ ("emoji" | "gifs")) => {

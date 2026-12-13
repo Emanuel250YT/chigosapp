@@ -65,6 +65,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         .show_separator_line(false)
         .frame(fill(theme::BAR))
         .show(ui, |ui| header(app, ui, &chat, &title));
+    crate::ui::pins::bar(app, ui, &chat);
     egui::Panel::bottom("composer")
         .show_separator_line(false)
         .frame(fill(theme::BAR).inner_margin(Margin {
@@ -1594,6 +1595,7 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
         }
     }
     crate::ui::stickers::menu_entry(app, ui, m);
+    crate::ui::pins::menu_entry(app, ui, m);
     ui.separator();
     let when = Local
         .timestamp_opt(m.ts, 0)

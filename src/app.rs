@@ -49,6 +49,9 @@ pub enum Filter {
     Unread,
     Groups,
     Archived,
+    Favorites,
+    /// A chat list, by its store key (`crate::lists::ChatList::key`).
+    List(i64),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,6 +190,10 @@ pub struct App {
     pub quiet_downloads: HashSet<(ChatId, String)>,
     /// Contacts' status updates: the Status pane and its viewer.
     pub statuses: crate::status::StatusState,
+    /// Favorites and chat lists, and their editor.
+    pub lists: crate::lists::Lists,
+    /// The open chat's pinned messages.
+    pub pins: crate::pins::PinBar,
 }
 
 /// The interface can shrink to half and grow to double.
@@ -376,6 +383,8 @@ impl App {
             expressions: Default::default(),
             quiet_downloads: HashSet::new(),
             statuses: Default::default(),
+            lists: Default::default(),
+            pins: Default::default(),
         };
         app.reload();
         app.me = app.db.my_jid();
@@ -422,6 +431,7 @@ impl App {
             self.communities = communities;
         }
         self.reload_statuses();
+        crate::ui::lists::reload(self);
         if self
             .community_pictures_at
             .is_none_or(|at| at.elapsed() > Duration::from_secs(60))
@@ -683,6 +693,8 @@ impl App {
             }
             Event::GifsFound => self.expressions.gifs_changed(),
             Event::Status(event) => self.status_event(event),
+            Event::Lists => self.reload_soon(),
+            Event::Pins(chat) => self.pins.changed(chat.as_deref()),
         }
     }
 

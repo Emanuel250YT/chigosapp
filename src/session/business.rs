@@ -493,7 +493,7 @@ async fn fetch(client: &Client, url: &str) -> Result<Vec<u8>> {
         .http_client()
         .execute(whatsapp_rust::wacore::net::HttpRequest::get(url))
         .await
-        .map_err(|e| anyhow!("{e:?}"))?;
+        .map_err(|e| crate::session::request_failed("picture download", &e))?;
     anyhow::ensure!(
         response.status_code == 200,
         "picture download: HTTP {}",
@@ -532,7 +532,7 @@ async fn upload_cover(client: &Client, jpeg: Vec<u8>) -> Result<whatsapp_rust::C
         let response = match client.http_client().execute(request).await {
             Ok(response) => response,
             Err(error) => {
-                last = anyhow!("{error:?}");
+                last = crate::session::request_failed("cover upload", &error);
                 continue;
             }
         };

@@ -367,6 +367,20 @@ fn said_upload() -> Said {
     said!("upload")
 }
 
+/// A failed HTTP request as an error that never repeats the transport's own text: some of it
+/// quotes the request's address, which holds the media servers' auth token or a signed query,
+/// and these errors end up in debug.log.
+pub(crate) fn request_failed(
+    what: &str,
+    error: &whatsapp_rust::wacore::net::HttpError,
+) -> anyhow::Error {
+    if error.is_timeout() {
+        anyhow::anyhow!("{what}: the request timed out")
+    } else {
+        anyhow::anyhow!("{what}: the request failed")
+    }
+}
+
 /// A message, or a status, that carries no media to download.
 fn said_nothing_to_download() -> Said {
     said!("nothing to download")
@@ -2531,7 +2545,7 @@ async fn fetch_picture(client: &Client, url: String) -> Result<Vec<u8>> {
         .http_client()
         .execute(whatsapp_rust::wacore::net::HttpRequest::get(url))
         .await
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        .map_err(|e| request_failed("picture download", &e))?;
     anyhow::ensure!(
         response.status_code == 200,
         "picture download: HTTP {}",
@@ -3021,6 +3035,28 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_failed_request_never_repeats_its_address() {
+        use whatsapp_rust::wacore::net::HttpError;
+        let address = "https://mmg.example/pps/x?auth=SECRET-TOKEN&token=abc";
+        let failed = HttpError::adapter(std::io::Error::other(format!("bad uri: {address}")));
+        let text = format!(
+            "{:#}",
+            crate::session::request_failed("cover upload", &failed)
+        );
+        assert_eq!(text, "cover upload: the request failed");
+        let slow = HttpError::timeout(std::io::Error::other(address));
+        let text = format!(
+            "{:#}",
+            crate::session::request_failed("cover upload", &slow)
+        );
+        assert!(
+            !text.contains("SECRET") && !text.contains("auth="),
+            "{text}"
+        );
+        assert!(text.contains("timed out"));
+    }
 
     #[test]
     fn media_files_are_named_by_chat_and_id() {

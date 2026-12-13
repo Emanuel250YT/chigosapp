@@ -36,5 +36,8 @@ The first public release.
   Russian and Turkish, following Windows or the language picked in Settings.
 - One copy at a time, the notification area when the window closes, an unread count on the
   taskbar icon, zoom with Ctrl and the mouse wheel, and signed automatic updates from GitHub.
+- Light on memory: pictures are decoded at the size they are drawn and leave memory when they
+  have not been drawn for a while, the window hidden in the notification area lets go of what it
+  cannot show, and `debug.log` notes the memory in use every ten minutes.
 
 [Unreleased]: https://github.com/Emanuel250YT/chigosapp/commits/main

@@ -26,6 +26,7 @@ mod instance;
 mod lists;
 mod locate;
 mod markup;
+mod memory;
 mod model;
 mod notify;
 mod paths;
@@ -57,6 +58,10 @@ use whatsapp_rust::prelude::*;
 
 use crate::app::App;
 use crate::db::Db;
+
+/// Counts the Rust heap for the memory line in `debug.log` (crate::memory).
+#[global_allocator]
+static HEAP: crate::memory::Counting = crate::memory::Counting;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -251,6 +256,8 @@ fn main() -> eframe::Result {
             if hidden && app.tray.is_none() {
                 cc.egui_ctx
                     .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            } else {
+                app.hidden = hidden;
             }
             Ok(Box::new(app))
         }),

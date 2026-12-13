@@ -403,10 +403,13 @@ for transcripts (once you agree to download it), `zoom.txt` and `language.txt` t
 and language, `settings.json` the Settings section's choices (and the app lock's salted hash),
 `wallpaper-*` a copy of the wallpaper picture you picked, `notification-icon.png` the notifications'
 icon, and `debug.log` the client's own log (states and errors, never message text or
-transcripts). If the window stops answering for more than 10 seconds, a watchdog thread notes it in
-`debug.log` (and whether the message store was locked) and writes, once per run, `hang-<time>.dmp`:
-the stack of every thread (no heap) to open with the build's `chigosapp.pdb` in a debugger. A stack
-can still hold pieces of what a thread was handling, so share a dump only privately.
+transcripts; every ten minutes, and when the window hides or shows, a line with the memory it
+uses: private bytes, working set, the Rust heap, SQLite, textures and how many messages, chats
+and profile pictures it keeps, counts and sizes only). If the window stops answering for more
+than 10 seconds, a watchdog thread notes it in `debug.log` (and whether the message store was
+locked) and writes, once per run, `hang-<time>.dmp`: the stack of every thread (no heap) to open
+with the build's `chigosapp.pdb` in a debugger. A stack can still hold pieces of what a thread
+was handling, so share a dump only privately.
 
 Logging out (the ⋮ menu next to "Chats") unlinks the device and deletes everything stored there.
 
@@ -428,7 +431,8 @@ Logging out (the ⋮ menu next to "Chats") unlinks the device and deletes everyt
 In demo runs, `CHIGOSAPP_DEMO_MEDIA=<folder>` gives the media chat real files (`gif.mp4`,
 `video.mp4`, `sticker.webp`, `photo.jpg`, plus `photo.preview.png` for the bubble); without it the
 bubbles show their thumbnails. `CHIGOSAPP_DEMO_SEARCH=<text>` types another emoji search in the
-`emoji` scene (empty for the whole grid). `CHIGOSAPP_PLAYER_STATS=1` prints frames decoded,
+`emoji` scene (empty for the whole grid). `CHIGOSAPP_MEMORY_EVERY=<seconds>` writes the memory
+line that often instead of every ten minutes. `CHIGOSAPP_PLAYER_STATS=1` prints frames decoded,
 dropped and shown and sound frames played when a player closes. The demo runs in English;
 `CHIGOSAPP_LANG=<code>` (`es`, `pt-BR`, `fr`, `de`, `it`, `pl`, `ru`, `tr`) starts it, or the app, in
 another language, without saving it.
@@ -445,6 +449,7 @@ another language, without saving it.
 | `src/i18n.rs`, `src/i18n/composed.rs`, `src/i18n/said.rs`, `locales/` | The interface's languages: `t!("English text")` and `tn!` for plurals, one JSON file of English to translation per language built into the program, Windows' language and the one picked, dates in words; texts kept in no language (`say!`), with the English of each phrase as its key, and "you" where a notice names us; errors in the app's own words (`said!`), English in the log and translated in the window. |
 | `src/app.rs` | State between frames and the event pump. |
 | `src/images.rs` | Pictures drawn with egui's `Image`: decoded at the size they are drawn, kept only as a texture once uploaded, and let go after 20 s unused. |
+| `src/memory.rs` | The memory line in `debug.log` (the process's private bytes, the counted Rust heap, SQLite, textures, what the window keeps) and handing memory back when the window hides. |
 | `src/ui.rs`, `src/ui/chat.rs` | The link screen, the chat list and the chat. |
 | `src/profile.rs`, `src/ui/profile.rs` | The contact and group info panel: what WhatsApp answers, and the chat's media, docs and links from the store, page by page and searchable. |
 | `src/ui/me.rs`, `src/ui/photo.rs` | Your profile's settings and the interface's language, and profile photos full size. |

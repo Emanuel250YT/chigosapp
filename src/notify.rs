@@ -424,6 +424,7 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         if !app.no_focus {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
+        app.window_shown(ctx);
         if let Some(chat) = launch.strip_prefix("chat:")
             && !app.lock.locked
             && app.chats.iter().any(|c| c.id == chat)

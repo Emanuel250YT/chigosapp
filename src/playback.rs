@@ -238,6 +238,14 @@ impl Playback {
         }
     }
 
+    /// Stops the silent loops (GIFs, link and sticker tiles, stickers) and lets go of their
+    /// decoders and frames: the hidden window draws none. The viewer's video plays on.
+    pub fn let_go_loops(&mut self) {
+        self.gifs.clear();
+        self.tiles.clear();
+        self.stickers.clear();
+    }
+
     /// Stops everything (another chat opened, or logged out).
     pub fn clear(&mut self) {
         self.gifs.clear();

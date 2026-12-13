@@ -221,6 +221,12 @@ pub struct App {
     pub lock: crate::app_lock::LockState,
     /// Windows notifications (`crate::notify`).
     pub toasts: crate::notify::Toasts,
+    /// The memory lines in `debug.log` (`crate::memory`).
+    pub memory_log: crate::memory::MemoryLog,
+    /// The window is in the notification area.
+    pub hidden: bool,
+    /// The hidden window let go of what only drawing needs: nothing is drawn until it shows.
+    pub released: bool,
 }
 
 /// The interface can shrink to half and grow to double.
@@ -443,6 +449,9 @@ impl App {
             settings_view: Default::default(),
             lock: Default::default(),
             toasts: Default::default(),
+            memory_log: Default::default(),
+            hidden: false,
+            released: false,
         };
         app.reload();
         app.business.load(&app.db);
@@ -470,6 +479,14 @@ impl App {
         };
         self.side_db = Some(db.clone());
         db
+    }
+
+    /// Lets go of the window's SQLite page caches (the store and the side connection).
+    pub fn release_store_memory(&self) {
+        self.db.release_memory();
+        if let Some(side) = &self.side_db {
+            side.release_memory();
+        }
     }
 
     pub fn send(&self, command: Command) {
@@ -1553,6 +1570,7 @@ impl App {
                         ctx.send_viewport_cmd(ViewportCommand::Focus);
                     }
                     self.badge_due = Some(Instant::now() + Duration::from_millis(600));
+                    self.window_shown(ctx);
                 }
                 crate::instance::Signal::Quit => self.quit(ctx),
             }
@@ -1564,10 +1582,7 @@ impl App {
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            // Nothing is drawn while hidden: the pictures leave memory and come back from
-            // their bytes when the window shows.
-            ctx.forget_all_images();
-            self.loaded_uris.clear();
+            self.hide_to_tray();
             paths::debug_log("window: hidden in the notification area");
         }
         // Unread messages, as the phone's app icon counts them: not in muted or archived chats.
@@ -1595,6 +1610,42 @@ impl App {
             && let Some(badge) = &mut self.badge
         {
             badge.set(unread);
+        }
+    }
+
+    /// The window went to the notification area. This frame still draws everything (Windows
+    /// fades the window out with it); a moment later [`App::let_go_hidden`] frees what only
+    /// drawing needs.
+    fn hide_to_tray(&mut self) {
+        self.hidden = true;
+        self.memory_log.hidden();
+    }
+
+    /// The hidden window lets go of what only drawing needs: the pictures and their textures,
+    /// the silent GIF and sticker loops and the Media section's lists. One pass runs without
+    /// drawing anything, so the graphics card's copies go too and the font atlas starts over,
+    /// small. All of it comes back from the messages' bytes, the files and the store when the
+    /// window shows.
+    pub fn let_go_hidden(&mut self, ctx: &egui::Context) {
+        self.released = true;
+        ctx.forget_all_images();
+        self.loaded_uris.clear();
+        self.playback.let_go_loops();
+        // A picture open in the viewer may be one of the gallery's: the lists stay then.
+        if self.viewer.is_none()
+            && let Some(gallery) = self.gallery.as_mut()
+        {
+            gallery.let_go();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        ctx.request_repaint();
+    }
+
+    /// The window came back from the notification area.
+    pub fn window_shown(&mut self, ctx: &egui::Context) {
+        self.released = false;
+        if std::mem::take(&mut self.hidden) {
+            crate::memory::MemoryLog::shown(self, ctx);
         }
     }
 

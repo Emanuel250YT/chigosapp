@@ -105,6 +105,14 @@ through the multi-device protocol of [whatsapp-rust](https://github.com/oxidezap
   also removes the chat's downloaded files. Chats cleared or deleted on the phone are emptied here too.
 - The taskbar button shows how many messages wait unread (not counting muted or archived chats),
   in a green badge like the phone's app icon.
+- Updates itself from GitHub Releases: a minute after start and every six hours it looks for a
+  newer version, downloads it in the background, checks the zip's SHA-256 and an ed25519
+  signature of its `chigosapp.exe` by the release key built into the app, and installs it when
+  the app quits. "Restart to update" (a card over the chat list, and your profile page, which
+  also shows the version) installs it at once. Only `chigosapp.exe` is replaced, never leaving a
+  second copy beside it; the request to GitHub carries a generic User-Agent and nothing else, and
+  failures only reach the log. Builds from source (debug builds, or run from a Cargo `target`
+  folder) never update themselves.
 - Windows clipboard keys everywhere: Ctrl+C/X/V, Shift+Delete, Ctrl+Insert, Shift+Insert. Drag
   over messages to select their text; Ctrl+V pastes the latest copy, so copied pictures and files
   become attachments and text goes into the message box. Ctrl+F searches the chats, or the open
@@ -120,7 +128,8 @@ cargo run --release
 
 Data lives in `%LOCALAPPDATA%\Chigosapp`: `session.db` holds the linked-device keys, `messages.db`
 the chats, `media\` the downloads, `stickers\` the stickers made here and the ones the stickers tab
-downloaded, and `debug.log` the client's own log (states and errors, never message text).
+downloaded, `update\` a verified new version waiting to be installed, and `debug.log` the
+client's own log (states and errors, never message text).
 
 Logging out (the button next to "Chats") unlinks the device and deletes everything stored there.
 
@@ -128,12 +137,14 @@ Logging out (the button next to "Chats") unlinks the device and deletes everythi
 
 | Flag | What it does |
 | --- | --- |
-| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|attach-view-once\|view-once\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|shared-docs\|shared-links\|search\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file\|formatting\|stickers\|sticker-maker\|emoji\|gifs\|status\|status-viewer\|chat-menu\|chat-delete\|chat-exit` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `view-once`: a chat with view-once messages, received and sent, one opened; `attach-view-once`: two pictures drawn at run time waiting in that chat, one with its "1" on; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `shared-docs`: a group's documents; `shared-links`: links searched for "costa"; `search`: the chat searched for "cancion", the newest result shown; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card; `stickers`: the stickers tab with drawn favorites, recent stickers (one with a sound) and made ones, and a sound sticker in the chat; `sticker-maker`: the sticker maker with a drawn picture, a caption and a sound; `formatting`: a list, a quote and code in a message, and a formatted draft; `emoji`: the emoji panel searching "heart"; `gifs`: the GIF panel with made-up GIFs playing, converted from .gif at run time; `status`: the Status pane with made-up updates, some seen; `status-viewer`: the status viewer on a drawn photo with a caption, the second of three; `chat-menu`: a group's right-click menu in the chat list; `chat-delete` and `chat-exit`: the question before deleting a chat and before exiting a group). |
+| `--demo` | Made-up chats in memory, no account and no network. `--demo-chat group\|docs\|voice\|media\|attach\|attach-view-once\|view-once\|call\|ring\|video\|video-ring\|profile\|group-info\|shared\|shared-docs\|shared-links\|search\|folders\|me\|photo\|attach-menu\|contact-picker\|location\|pdf\|pdf-broken\|textfile\|file\|formatting\|stickers\|sticker-maker\|emoji\|gifs\|status\|status-viewer\|chat-menu\|chat-delete\|chat-exit\|update\|update-settings\|update-downloading` opens another chat (`voice`: a voice note paused part way; `attach`: files waiting to be sent; `view-once`: a chat with view-once messages, received and sent, one opened; `attach-view-once`: two pictures drawn at run time waiting in that chat, one with its "1" on; `call`: a group call going on; `ring`: a call ringing; `video`: a video call with drawn pictures, no camera used; `video-ring`: a video call ringing; `profile` and `group-info`: the info panel; `shared`: its media; `shared-docs`: a group's documents; `shared-links`: links searched for "costa"; `search`: the chat searched for "cancion", the newest result shown; `folders`: a community open in the chat list; `attach-menu`: the paperclip's menu; `contact-picker`: two contacts picked to send; `location`: the location dialog at a made-up position, Windows is never asked; `me`: your profile settings; `photo`: a profile photo full size; `pdf`: a PDF made at run time open in the document viewer; `pdf-broken`: a damaged PDF there; `textfile`: a text file there; `file`: a spreadsheet's card; `stickers`: the stickers tab with drawn favorites, recent stickers (one with a sound) and made ones, and a sound sticker in the chat; `sticker-maker`: the sticker maker with a drawn picture, a caption and a sound; `formatting`: a list, a quote and code in a message, and a formatted draft; `emoji`: the emoji panel searching "heart"; `gifs`: the GIF panel with made-up GIFs playing, converted from .gif at run time; `status`: the Status pane with made-up updates, some seen; `status-viewer`: the status viewer on a drawn photo with a caption, the second of three; `chat-menu`: a group's right-click menu in the chat list; `chat-delete` and `chat-exit`: the question before deleting a chat and before exiting a group; `update`: the "Update ready" card over the chat list; `update-settings`: the profile page with an update ready; `update-downloading`: the profile page while one downloads). |
 | `--demo-viewer [video\|gif\|photo]` | With `--demo`: opens that message of the open chat in the viewer (videos start muted). |
 | `--demo-login` | The link screen with a fake QR code. |
 | `--screenshot <file.png>` | Saves the window after 3 s and exits. |
 | `--no-focus` | Opens the window without taking focus (also when it comes back from the notification area). |
 | `--quit` | Asks the running copy to quit and waits until it has (exit code 1 if it did not within 45 s). With `--demo`, the demo's copy. |
+| `--sign-release <zip>` | The release workflow's step: signs the `chigosapp.exe` inside the zip (it must be this very build) with the seed in `CHIGOSAPP_SIGNING_KEY`, refusing any key but the one built in, and writes `<zip>.sig`. |
+| `--apply-update <exe> <pid> [--start]` | Internal: the update helper, run from the update folder. Waits for process `<pid>` to exit, puts itself in place of `<exe>`, and starts it with `--after-update` when asked. Every earlier version starts the next version's helper this way, so these arguments must not change. |
 | `--probe-qr` | Opens a throwaway session and waits for WhatsApp's first QR code: checks the connection without linking anything. |
 
 In demo runs, `CHIGOSAPP_DEMO_MEDIA=<folder>` gives the media chat real files (`gif.mp4`,
@@ -175,12 +186,37 @@ dropped and shown and sound frames played when a player closes.
 | `src/session/autodownload.rs` | Photos and stickers kept on disk: the two-at-a-time queue for those arriving, the pass over the last 30 days, CDN only. |
 | `src/view_once.rs` | View-once messages: telling them apart, what the store keeps of them (never their media), the stub received ones become, and the shape ours are sent in. |
 | `src/ui/stickers.rs` | The stickers tab, the sticker maker and sound stickers in chats. |
+| `src/update.rs`, `src/update/` | Updates: the check every six hours and its state, GitHub Releases (`github.rs`, a generic User-Agent, a fallback through the release page when the API is rate limited), the zip reader (`zip.rs`), signatures and `--sign-release` (`sign.rs`, the public release key), the update folder (`stage.rs`) and the helper that swaps the executable once the app has quit (`swap.rs`). |
+| `src/ui/updates.rs` | The version and update state on the profile page, and the "Update ready" card. |
 | `src/locate.rs` | Where this computer is, from Windows location services. |
 | `src/docview.rs`, `src/docview/`, `src/ui/docview.rs` | The document viewer: what kind a file is, PDF pages rendered by `Windows.Data.Pdf` on their own thread in tiles, text decoding, and the viewer over the chat. |
+
+## Releases
+
+Releases are built, signed and published by GitHub Actions (`.github/workflows/release.yml`) when
+a `v*` tag is pushed:
+
+1. Set the new version in `Cargo.toml` (and run `cargo check` so `Cargo.lock` follows), commit.
+2. Tag the commit `vX.Y.Z` (the workflow refuses a tag that is not `Cargo.toml`'s version) and
+   push the tag.
+3. The workflow runs the tests, builds the release executable, packs
+   `Chigosapp-X.Y.Z-windows-x64.zip` (`chigosapp.exe`, `packaging/README.txt`, `LICENSE` and the
+   Visual C++ runtime DLLs) with its `.sha256`, signs it with `chigosapp.exe --sign-release`
+   into `.sig`, and publishes the three files as the release.
+
+The signing key's private half is the repository secret `UPDATE_SIGNING_KEY` (base64 of the
+32-byte ed25519 seed); it never goes in the repository. Its public half is `RELEASE_KEY` in
+`src/update/sign.rs`. Installed copies take a release only when its signature matches that key
+and the version it names, so a new key means a version people install by hand once. Copies of
+0.1.0 have no updater and must be replaced by hand once too.
+
+`.github/workflows/ci.yml` checks formatting, runs clippy and the tests, and builds, on every
+push to `main` and every pull request.
 
 ## Checks
 
 ```powershell
+cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```

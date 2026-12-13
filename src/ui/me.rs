@@ -79,6 +79,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
                 note(ui, &format!("Could not load everything: {error}"));
             }
             ui.add_space(24.0);
+            crate::ui::updates::section(app, ui);
         });
     let editing = view.name.is_some() || view.about.is_some();
     if !editing && ui.input(|i| i.key_pressed(Key::Escape)) {

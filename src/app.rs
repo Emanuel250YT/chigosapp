@@ -140,6 +140,8 @@ pub struct App {
     pub signals: Option<Receiver<crate::instance::Signal>>,
     /// The window is closing for real: from the icon's menu or `--quit`.
     quitting: bool,
+    /// Updates from GitHub Releases (crate::update); `None` in the demo and in builds from source.
+    pub updater: Option<std::sync::Arc<crate::update::Updater>>,
     pub confirm_logout: bool,
     /// A chat action from the chat list's menu waiting for "are you sure?".
     pub confirm_chat: Option<crate::ui::chat_menu::Pending>,
@@ -347,6 +349,7 @@ impl App {
             badge_due: Some(Instant::now() + Duration::from_secs(1)),
             signals: None,
             quitting: false,
+            updater: None,
             confirm_logout: false,
             confirm_chat: None,
             demo_chat_menu: None,

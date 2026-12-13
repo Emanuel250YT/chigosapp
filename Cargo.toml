@@ -33,6 +33,8 @@ egui-winit = { version = "0.38", default-features = false, features = ["clipboar
 egui_extras = { version = "0.38", default-features = false, features = ["file", "image"] }
 # The emoji picker's data: every emoji with its CLDR name, group, GitHub shortcodes and skin tones.
 emojis = "0.9"
+# Release zips are deflated: the updater takes chigosapp.exe out of one (src/update/zip.rs).
+flate2 = "1"
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 log = "0.4"
@@ -41,6 +43,10 @@ memmap2 = "0.9"
 opus = "0.4"
 qrcode = { version = "0.15", default-features = false }
 rfd = "0.18"
+# Update signatures (ed25519, see src/update/sign.rs): the same ring rustls already builds.
+ring = "0.17"
+# The updater's TLS: the ring provider, as whatsapp-rust's HTTP client uses it (no aws-lc).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 # Same libsqlite3-sys (0.40) as whatsapp-rust's own session store: only one SQLite may be linked.
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -50,6 +56,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 # Stickers are lossy WebP (still at most 100 KB, animated at most 500 KB): `image` only writes
 # lossless WebP, so libwebp (built from C with `cc`) encodes them.
 webp = { version = "0.3", default-features = false }
+# The updater's requests to GitHub Releases: the blocking client whatsapp-rust already uses.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 # Message search ignores accents: "cancion" finds "Canción" (decompose, drop the marks).
 unicode-normalization = "0.1"
 # Grapheme clusters: messages of only one to three emojis are drawn big.

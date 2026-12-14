@@ -80,27 +80,42 @@ WhatsApp's package folder, not counting the WebView2 runtime it also needs.
 
 ## Download
 
-1. Download `Chigosapp-<version>-windows-x64.zip` from the
-   [latest release](https://github.com/Emanuel250YT/chigosapp/releases/latest) and extract it.
-2. Run `chigosapp.exe`. The executable is not signed, so Windows SmartScreen may warn you:
-   choose **More info**, then **Run anyway**.
-3. On your phone, open WhatsApp, go to **Settings > Linked devices > Link a device** and scan the
+Get the file for your system from the
+[latest release](https://github.com/Emanuel250YT/chigosapp/releases/latest):
+
+| System | File |
+| --- | --- |
+| Windows 10 or 11, 64-bit | `Chigosapp-<version>-windows-x64.zip` |
+| macOS 11 or later, Apple Silicon | `Chigosapp-<version>-macos-arm64.zip` |
+| macOS 11 or later, Intel | `Chigosapp-<version>-macos-x64.zip` |
+| Linux x86_64, glibc 2.35 or newer | `Chigosapp-<version>-linux-x64.tar.gz` |
+
+1. Open it:
+   - **Windows:** extract the zip and run `chigosapp.exe`. The executable is not signed, so
+     Windows SmartScreen may warn you: choose **More info**, then **Run anyway**.
+   - **macOS:** move `Chigosapp.app` to Applications. It is not signed with an Apple Developer
+     ID: the first time, open it, then choose **Open Anyway** in System Settings > Privacy &
+     Security.
+   - **Linux:** extract it and run `./chigosapp`; its `README.txt` says how to add it to the
+     applications menu.
+2. On your phone, open WhatsApp, go to **Settings > Linked devices > Link a device** and scan the
    QR code, or choose to link with your phone number and type the code Chigosapp shows.
 
-Needs 64-bit Windows 10 or 11. The Visual C++ runtime is in the zip, so nothing else has to be
-installed. Everything is kept in `%LOCALAPPDATA%\Chigosapp`; closing the window keeps Chigosapp in
+On Windows the Visual C++ runtime is in the zip, so nothing else has to be installed. Everything
+is kept in `%LOCALAPPDATA%\Chigosapp`; closing the window keeps Chigosapp in
 the notification area.
 
-Chigosapp updates itself: it checks the GitHub releases, downloads a newer version and installs it
-only if it carries a valid ed25519 signature by the release key built into Chigosapp. The folder
-has to be writable, so keep it out of `Program Files`.
+On Windows Chigosapp updates itself: it checks the GitHub releases, downloads a newer version and
+installs it only if it carries a valid ed25519 signature by the release key built into Chigosapp.
+The folder has to be writable, so keep it out of `Program Files`. On Linux and macOS, download
+new versions from the releases page.
 
 ## Linux and macOS
 
 Chigosapp also builds and runs on Linux (x86_64, Wayland and X11) and macOS (Apple Silicon and
-Intel). There are no releases for them: [build it from source](#build-from-source), and it does
-not update itself there. Windows stays the main platform; what needs Windows' own media, PDF or
-location services falls back as this table says.
+Intel). Each release has a download for them (see [Download](#download)), or [build it from
+source](#build-from-source); it does not update itself there. Windows stays the main platform; what
+needs Windows' own media, PDF or location services falls back as this table says.
 
 | | Linux | macOS |
 | --- | --- | --- |
@@ -558,24 +573,35 @@ another language, without saving it.
 
 ## Releases
 
-Releases are built, signed and published by GitHub Actions (`.github/workflows/release.yml`) when
-a `v*` tag is pushed:
+Releases publish themselves (`.github/workflows/release.yml`). To release a version:
 
-1. Set the new version in `Cargo.toml` (and run `cargo check` so `Cargo.lock` follows), move the
-   notes under `[Unreleased]` in `CHANGELOG.md` to a `## [X.Y.Z] - <date>` heading (they become the
-   release's notes), commit.
-2. Tag the commit `vX.Y.Z` (the workflow refuses a tag that is not `Cargo.toml`'s version) and
-   push the tag.
-3. The workflow runs the tests, builds the release executable, packs
-   `Chigosapp-X.Y.Z-windows-x64.zip` (`chigosapp.exe`, `packaging/README.txt`, `LICENSE` and the
-   Visual C++ runtime DLLs) with its `.sha256`, signs it with `chigosapp.exe --sign-release`
-   into `.sig`, and publishes the three files as the release.
+1. Set the new version in `Cargo.toml` (and run `cargo check` so `Cargo.lock` follows), and move
+   the notes under `[Unreleased]` in `CHANGELOG.md` to a `## [X.Y.Z] - <date>` heading, with its
+   link at the bottom (they become the release's notes).
+2. Push it to `main`.
+
+When CI passes on that push, the release workflow sees a version with a changelog section and no
+release yet, and:
+
+- on Windows runs the tests, builds the release executable, packs
+  `Chigosapp-X.Y.Z-windows-x64.zip` (`chigosapp.exe`, `packaging/README.txt`, `LICENSE` and the
+  Visual C++ runtime DLLs) with its `.sha256`, and signs it with `chigosapp.exe --sign-release`
+  into `.sig`;
+- on Ubuntu 22.04 builds `Chigosapp-X.Y.Z-linux-x64.tar.gz` (the program, `packaging/linux/`'s
+  README and `.desktop` entry, the icon and `LICENSE`);
+- on macOS builds `Chigosapp.app` (`packaging/macos/Info.plist`, an icon made from
+  `assets/icon.png`, an ad-hoc signature) for Apple Silicon and for Intel, zipped as
+  `Chigosapp-X.Y.Z-macos-arm64.zip` and `-macos-x64.zip`;
+- publishes every file and its `.sha256` as release `vX.Y.Z`, tagging the commit CI passed.
+
+Pushes whose version is already released, or has no changelog section yet, stop after the first
+job. If a build fails nothing is published; run the workflow by hand on `main` (Actions >
+Release > Run workflow) once it is fixed.
 
 The signing key's private half is the repository secret `UPDATE_SIGNING_KEY` (base64 of the
 32-byte ed25519 seed); it never goes in the repository. Its public half is `RELEASE_KEY` in
 `src/update/sign.rs`. Installed copies take a release only when its signature matches that key
-and the version it names, so a new key means a version people install by hand once. Copies of
-0.1.0 have no updater and must be replaced by hand once too.
+and the version it names, so a new key means a version people install by hand once.
 
 `.github/workflows/ci.yml` checks formatting, runs clippy and the tests, and builds, on every
 push to `main` and every pull request; clippy and the tests run on Linux and macOS too.

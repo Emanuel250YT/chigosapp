@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key>
+  <string>Chigosapp</string>
+  <key>CFBundleDisplayName</key>
+  <string>Chigosapp</string>
+  <key>CFBundleIdentifier</key>
+  <string>ar.dev.chigosapp</string>
+  <key>CFBundleExecutable</key>
+  <string>chigosapp</string>
+  <key>CFBundleIconFile</key>
+  <string>chigosapp</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>@VERSION@</string>
+  <key>CFBundleVersion</key>
+  <string>@VERSION@</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>11.0</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.social-networking</string>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <!-- macOS ends an app that opens the microphone without saying why: voice messages and calls. -->
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Chigosapp uses the microphone for voice messages and calls.</string>
+</dict>
+</plist>

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Chigosapp
+Comment=A native WhatsApp client (unofficial)
+Exec=chigosapp
+Icon=chigosapp
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+StartupWMClass=chigosapp

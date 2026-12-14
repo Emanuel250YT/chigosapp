@@ -1,24 +1,86 @@
 name: Release
 
+# Releases publish themselves: once CI passes on a push to main, a version (Cargo.toml) that has
+# its own "## [X.Y.Z]" section in CHANGELOG.md and no release yet is built for Windows, Linux and
+# macOS and published as tag vX.Y.Z. Pushes that change neither stop at the first job. Run it by
+# hand (Actions > Release > Run workflow, on main) to retry a release that failed.
 on:
-  push:
-    tags: ["v*"]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# One release at a time, and a started one is never cancelled halfway.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: "1.95.0"
-  # Read from the environment in the scripts, never pasted into them.
-  TAG: ${{ github.ref_name }}
 
 jobs:
-  release:
-    name: Build, sign and publish the Windows zip
-    runs-on: windows-latest
+  version:
+    name: Decide whether to release
+    # Only CI runs that passed for a push to this repository's main: a pull request from a fork
+    # can come from a branch called main too, and its code must never reach the signing key.
+    if: >-
+      (github.event_name == 'workflow_run'
+        && github.event.workflow_run.conclusion == 'success'
+        && github.event.workflow_run.event == 'push'
+        && github.event.workflow_run.head_repository.full_name == github.repository)
+      || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.decide.outputs.version }}
+      release: ${{ steps.decide.outputs.release }}
+      sha: ${{ steps.decide.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Decide
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          version=$(sed -nE 's/^version = "([^"]+)"$/\1/p' Cargo.toml | head -n 1)
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Cargo.toml's version '$version' is not X.Y.Z."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          if ! awk -v heading="## [$version]" 'index($0, heading) == 1 { found = 1 } END { exit !found }' CHANGELOG.md; then
+            echo "CHANGELOG.md has no section for $version yet: nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          elif git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null \
+            || gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "v$version is already released."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Releasing v$version from $SHA."
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  windows:
+    name: Build and sign the Windows zip
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: windows-latest
+    env:
+      # Read from the environment in the scripts, never pasted into them.
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
 
       - name: Install Rust
         run: |
@@ -39,12 +101,6 @@ jobs:
           "Using $generator"
           "CMAKE_GENERATOR=$generator" >> $env:GITHUB_ENV
 
-      # The update signature covers the version built in, and clients compare it with the tag.
-      - name: Check the tag matches the version
-        run: |
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
-          if ("v$version" -ne $env:TAG) { throw "Tag $env:TAG does not match Cargo.toml version $version." }
-
       - name: Tests
         run: cargo test --locked
 
@@ -54,8 +110,7 @@ jobs:
       - name: Package
         id: package
         run: |
-          $version = $env:TAG.TrimStart("v")
-          $name = "Chigosapp-$version-windows-x64"
+          $name = "Chigosapp-$env:VERSION-windows-x64"
           $dir = "dist/Chigosapp"
           New-Item -ItemType Directory -Force $dir | Out-Null
           Copy-Item target/release/chigosapp.exe, packaging/README.txt, LICENSE $dir
@@ -74,7 +129,6 @@ jobs:
           $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
           "name=$name" >> $env:GITHUB_OUTPUT
-          "hash=$hash" >> $env:GITHUB_OUTPUT
 
       # Chigosapp installs an update only when it carries a signature, by the release key built
       # into it (src/update/sign.rs), of its version and its chigosapp.exe's SHA-256. The key's
@@ -92,19 +146,197 @@ jobs:
           if ($sign.ExitCode -ne 0) { throw "Signing failed with exit code $($sign.ExitCode)." }
           if (-not (Test-Path "$zip.sig")) { throw "Signing wrote no $zip.sig." }
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*.zip*
+          if-no-files-found: error
+
+  linux:
+    name: Build the Linux tarball
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    # The oldest Ubuntu the runners have: the program then runs with glibc 2.35 or newer.
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+
+      # CMake builds libopus and whisper.cpp; cpal needs the ALSA headers.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake pkg-config libasound2-dev
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          name="Chigosapp-$VERSION-linux-x64"
+          dir="dist/$name"
+          mkdir -p "$dir"
+          cp target/release/chigosapp LICENSE packaging/linux/README.txt packaging/linux/chigosapp.desktop "$dir/"
+          cp assets/icon.png "$dir/chigosapp.png"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  macos:
+    name: Build the macOS app (${{ matrix.arch }})
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-latest
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+      # The C and C++ parts (libopus, whisper.cpp) are built for the same macOS as the Rust code.
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+
+      # The runner has the Xcode Command Line Tools and CMake already.
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # A plain app bundle: the Info.plist carries the microphone's reason (macOS ends an app
+      # that opens it without one), and the icon comes from the window's icon.
+      - name: Package
+        run: |
+          name="Chigosapp-$VERSION-macos-$ARCH"
+          root="dist/Chigosapp"
+          app="$root/Chigosapp.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/release/chigosapp "$app/Contents/MacOS/"
+          sed "s/@VERSION@/$VERSION/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
+          plutil -lint "$app/Contents/Info.plist"
+
+          iconset="dist/chigosapp.iconset"
+          mkdir -p "$iconset"
+          for size in 16 32 128 256; do
+            sips -z "$size" "$size" assets/icon.png --out "$iconset/icon_${size}x${size}.png" > /dev/null
+          done
+          for size in 16 32 128; do
+            double=$((size * 2))
+            sips -z "$double" "$double" assets/icon.png --out "$iconset/icon_${size}x${size}@2x.png" > /dev/null
+          done
+          iconutil -c icns "$iconset" -o "$app/Contents/Resources/chigosapp.icns"
+
+          # An ad-hoc signature, not a Developer ID one: Apple Silicon runs only signed code, and
+          # it seals the bundle. People still approve the app once in Privacy & Security.
+          codesign --force --sign - --identifier ar.dev.chigosapp "$app"
+          codesign --verify --strict "$app"
+
+          cp LICENSE packaging/macos/README.txt "$root/"
+          (cd dist && ditto -c -k --keepParent Chigosapp "$name.zip" && shasum -a 256 "$name.zip" > "$name.zip.sha256")
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*.zip*
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: [version, windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SHA: ${{ needs.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Release notes
         run: |
-          $version = $env:TAG.TrimStart("v")
-          $changelog = Get-Content CHANGELOG.md -Raw
-          $pattern = "(?s)## \[$([regex]::Escape($version))\][^\n]*\n(.*?)(?=\n## |\n\[[^\]]+\]: |\z)"
-          $notes = if ($changelog -match $pattern) { $Matches[1].Trim() } else { "Chigosapp $version." }
-          $notes += "`n`n## Install`n`nExtract the zip and run ``chigosapp.exe`` (Windows 10 or 11, 64-bit). It is not signed, so SmartScreen may warn: choose **More info**, then **Run anyway**. Copies already installed update themselves.`n`nSHA-256 of ``${{ steps.package.outputs.name }}.zip``: ``${{ steps.package.outputs.hash }}```n`n> Chigosapp is unofficial and not endorsed by WhatsApp or Meta. Unofficial clients are against WhatsApp's Terms of Service; use it at your own risk."
-          $notes | Out-File -Encoding utf8 dist/notes.md
+          python3 - <<'PY'
+          import os, pathlib, re
 
+          version = os.environ["VERSION"]
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          section = re.search(
+              r"^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## |^\[[^\]]+\]: |\Z)",
+              changelog,
+              re.S | re.M,
+          )
+          notes = section.group(1).strip() if section else f"Chigosapp {version}."
+          sums = "\n".join(
+              path.read_text(encoding="ascii").strip()
+              for path in sorted(pathlib.Path("dist").glob("*.sha256"))
+          )
+          files = {
+              "Windows 10 or 11, 64-bit": f"Chigosapp-{version}-windows-x64.zip",
+              "macOS 11 or later, Apple Silicon": f"Chigosapp-{version}-macos-arm64.zip",
+              "macOS 11 or later, Intel": f"Chigosapp-{version}-macos-x64.zip",
+              "Linux x86_64, glibc 2.35 or newer": f"Chigosapp-{version}-linux-x64.tar.gz",
+          }
+          table = "\n".join(f"| {system} | `{name}` |" for system, name in files.items())
+          notes += f"""
+
+          ## Download
+
+          | System | File |
+          | --- | --- |
+          {table}
+
+          - **Windows:** extract the zip and run `chigosapp.exe`. It is not signed, so SmartScreen may warn: choose **More info**, then **Run anyway**. Copies already installed update themselves.
+          - **macOS:** move `Chigosapp.app` to Applications. It is not signed with an Apple Developer ID: the first time, open it, then choose **Open Anyway** in System Settings > Privacy & Security.
+          - **Linux:** extract it and run `./chigosapp`. The README inside says how to add it to the applications menu.
+
+          Only the Windows build updates itself; on Linux and macOS, download new versions from this page. Camera, screen sharing and video in calls need Windows.
+
+          SHA-256:
+
+          ```
+          {sums}
+          ```
+
+          > Chigosapp is unofficial and not endorsed by WhatsApp or Meta. Unofficial clients are against WhatsApp's Terms of Service; use it at your own risk.
+          """
+          pathlib.Path("notes.md").write_text(notes.rstrip() + "\n", encoding="utf-8")
+          PY
+          cat notes.md
+
+      # The tag is made here, on the commit CI passed, by the release itself.
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $name = "${{ steps.package.outputs.name }}"
-          gh release create $env:TAG "dist/$name.zip" "dist/$name.zip.sha256" "dist/$name.zip.sig" `
-            --title "Chigosapp $env:TAG" --notes-file dist/notes.md
+          ls -l dist
+          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+            --title "Chigosapp v$VERSION" --notes-file notes.md

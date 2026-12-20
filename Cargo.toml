@@ -135,7 +135,7 @@ zbus = { version = "5", default-features = false, features = ["async-io", "block
 # Notifications through the system's notification center, and the unread count on the Dock icon
 # (the same objc2 crates winit and the tray icon already build).
 [target.'cfg(target_os = "macos")'.dependencies]
-notify-rust = { version = "~4.18", default-features = false }
+notify-rust = { version = "~4.19", default-features = false }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }

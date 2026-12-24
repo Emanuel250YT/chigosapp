@@ -253,7 +253,7 @@ fn run(app: &mut App, ctx: &egui::Context, action: Action) {
                     app.confirm_chat = Some(crate::ui::chat_menu::Pending {
                         chat,
                         title,
-                        action,
+                        action: crate::ui::chat_menu::Ask::Chat(action),
                     });
                 }
                 _ => {}

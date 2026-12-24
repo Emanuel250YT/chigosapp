@@ -23,12 +23,59 @@ const MAX_PACKET: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct State {
-    pcm: Vec<i16>,
+    pcm: Arc<[i16]>,
     loaded: bool,
     error: Option<String>,
-    /// In samples of `pcm`, with a fraction for resampling.
+    /// In samples of `pcm`, with a fraction for resampling, whatever the speed.
     position: f64,
     playing: bool,
+    /// How fast it plays (1, 1.5 or 2; 0 counts as 1).
+    speed: f32,
+    /// `pcm` stretched to a speed at the same pitch, once made (see `crate::playback::stretch`):
+    /// until then it plays at its own speed.
+    fast: Option<(f32, Vec<i16>)>,
+    /// The speed being stretched to, on a thread of its own.
+    stretching: Option<f32>,
+}
+
+impl State {
+    fn speed(&self) -> f32 {
+        if self.speed > 1.0 { self.speed } else { 1.0 }
+    }
+
+    /// The stretched samples for the speed asked for, when they are ready.
+    fn fast(&self) -> Option<(f32, &[i16])> {
+        self.fast
+            .as_ref()
+            .filter(|(speed, _)| *speed == self.speed())
+            .map(|(speed, pcm)| (*speed, pcm.as_slice()))
+    }
+}
+
+/// Starts stretching the audio to the speed asked for, unless it is ready or on its way.
+fn stretch_for_speed(shared: &Arc<Mutex<State>>) {
+    let mut state = lock(shared);
+    let speed = state.speed();
+    if !state.loaded || speed <= 1.0 || state.fast().is_some() || state.stretching == Some(speed) {
+        return;
+    }
+    state.stretching = Some(speed);
+    let pcm = state.pcm.clone();
+    drop(state);
+    let shared_for_thread = shared.clone();
+    let spawned = std::thread::Builder::new()
+        .name("voice-stretch".into())
+        .spawn(move || {
+            let fast = crate::playback::stretch::stretch(&pcm, speed);
+            let mut state = lock(&shared_for_thread);
+            if state.stretching == Some(speed) {
+                state.stretching = None;
+            }
+            state.fast = Some((speed, fast));
+        });
+    if spawned.is_err() {
+        lock(shared).stretching = None;
+    }
 }
 
 /// One audio message being played (or ready to).
@@ -57,7 +104,7 @@ impl Voice {
                     let mut state = lock(&shared);
                     match decoded {
                         Ok(pcm) => {
-                            state.pcm = pcm;
+                            state.pcm = pcm.into();
                             state.loaded = true;
                         }
                         Err(error) => {
@@ -67,6 +114,8 @@ impl Voice {
                         }
                     }
                     drop(state);
+                    // A speed picked before it was decoded.
+                    stretch_for_speed(&shared);
                     ctx.request_repaint();
                 })
         };
@@ -99,6 +148,13 @@ impl Voice {
 
     pub fn pause(&self) {
         lock(&self.shared).playing = false;
+    }
+
+    /// Plays at `speed` (1, 1.5 or 2) from now on, at the same pitch: the faster audio is made
+    /// in the background, and it goes on at the old speed until that is ready.
+    pub fn set_speed(&self, speed: f32) {
+        lock(&self.shared).speed = speed;
+        stretch_for_speed(&self.shared);
     }
 
     /// Jumps to `fraction` (0 to 1) of the audio.
@@ -153,12 +209,25 @@ fn speakers(ctx: egui::Context, shared: Arc<Mutex<State>>) -> Result<cpal::Strea
         for frame in 0..frames {
             let mut value = 0.0;
             if state.playing && state.loaded {
-                let index = state.position as usize;
-                if index + 1 < state.pcm.len() {
-                    let fraction = (state.position - index as f64) as f32;
-                    let (a, b) = (f32::from(state.pcm[index]), f32::from(state.pcm[index + 1]));
-                    value = (a + (b - a) * fraction) / 32_768.0;
-                    state.position += step;
+                // Faster audio is read where the position falls in it; the position stays in
+                // the original's samples, so seeking and the time shown never change.
+                let (speed, sample) = {
+                    let (speed, samples): (f64, &[i16]) = match state.fast() {
+                        Some((speed, fast)) => (f64::from(speed), fast),
+                        None => (1.0, &state.pcm),
+                    };
+                    let at = state.position / speed;
+                    let index = at as usize;
+                    let sample = (index + 1 < samples.len()).then(|| {
+                        let fraction = (at - index as f64) as f32;
+                        let (a, b) = (f32::from(samples[index]), f32::from(samples[index + 1]));
+                        (a + (b - a) * fraction) / 32_768.0
+                    });
+                    (speed, sample)
+                };
+                if let Some(sample) = sample {
+                    value = sample;
+                    state.position += step * speed;
                 } else {
                     // The end: back to the start, paused, like on the phone.
                     state.playing = false;
@@ -218,7 +287,10 @@ pub(crate) fn decode(path: &Path) -> Result<Vec<i16>> {
         let _ = file.read(&mut magic);
     }
     if &magic == b"OggS" {
+        // Voice notes are Opus; an Ogg file sent as a document may be Vorbis, which only the
+        // other decoders might read.
         ogg_opus(&std::fs::read(path).context("read audio")?)
+            .or_else(|opus| other_audio(path).map_err(|_| opus))
     } else {
         other_audio(path)
     }

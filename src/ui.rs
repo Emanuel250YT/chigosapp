@@ -15,6 +15,7 @@ use crate::session::{Activity, Command};
 use crate::theme::{self, glyph};
 
 pub mod attach;
+mod block;
 mod business;
 mod call;
 mod calls;
@@ -27,6 +28,7 @@ mod docview;
 pub mod edits;
 pub mod expressions;
 mod formatting;
+pub mod forward;
 mod gallery;
 pub mod lists;
 mod me;
@@ -100,7 +102,11 @@ impl eframe::App for App {
             return;
         }
         match self.auth {
-            Auth::LoggedIn => main_view(self, ui),
+            Auth::LoggedIn => {
+                // Before the content: it takes the Escape that closes it.
+                forward::dialog(self, &ui.ctx().clone());
+                main_view(self, ui);
+            }
             Auth::LoggedOut => login_view(self, ui),
             Auth::Unknown => splash(self, ui),
         }
@@ -117,6 +123,7 @@ impl eframe::App for App {
         updates::toast(self, &ui.ctx().clone());
         voice::show(self, &ui.ctx().clone());
         notice(self, ui);
+        hand_over_clickables(ui.ctx());
         // GIFs, stickers and the viewer's video that were not drawn this frame stop here, and so
         // does a document no longer shown.
         self.playback.end_frame();
@@ -340,6 +347,41 @@ pub(crate) fn search_field(
             .inner
         })
         .inner
+}
+
+/// Whether a link was clicked open: with the left button, or with the wheel (the middle
+/// button), which opens links in browsers too.
+pub(crate) fn link_opened(response: &egui::Response) -> bool {
+    response.clicked() || response.middle_clicked()
+}
+
+/// The pointing hand over whatever the pointer would click, as in browsers: buttons, menu
+/// entries, rows, icons and tiles. Not over what a click only selects or drags (a message's
+/// text, a slider), not over a backdrop that closes what is on it, and never in place of a
+/// cursor a widget picked this frame (a text field's I-beam).
+fn hand_over_clickables(ctx: &egui::Context) {
+    if ctx.output(|o| o.cursor_icon) != egui::CursorIcon::Default {
+        return;
+    }
+    let Some(pointer) = ctx.pointer_hover_pos() else {
+        return;
+    };
+    let Some(hit) = ctx.viewport(|viewport| viewport.hits.click) else {
+        return;
+    };
+    if !hit.enabled || !hit.sense.senses_click() || hit.sense.senses_drag() {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let rect = ctx
+        .layer_transform_to_global(hit.layer_id)
+        .unwrap_or_default()
+        * hit.interact_rect;
+    let backdrop = rect.width() >= screen.width() * 0.9 && rect.height() >= screen.height() * 0.9;
+    // The hit test also takes a widget a few points away: only one under the pointer counts.
+    if !backdrop && rect.contains(pointer) {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
 }
 
 pub(crate) fn icon_button(ui: &mut Ui, glyph: &str, tooltip: &str, size: f32) -> egui::Response {
@@ -962,6 +1004,8 @@ fn chat_rows(app: &mut App, ui: &mut Ui, archived: bool, selecting: bool) {
         app.search.trim().to_lowercase()
     };
     let now = crate::paths::now_secs();
+    // "yo", "me", your name or your number: your own chat, to send yourself messages.
+    let me_searched = !query.is_empty() && app.search_means_me(&query);
     let mut rows: Vec<(usize, String)> = app
         .chats
         .iter()
@@ -976,7 +1020,11 @@ fn chat_rows(app: &mut App, ui: &mut Ui, archived: bool, selecting: bool) {
             Filter::Favorites | Filter::List(_) => lists::admits(app, filter, chat),
         })
         .map(|(index, chat)| (index, app.chat_title(chat)))
-        .filter(|(_, title)| query.is_empty() || title.to_lowercase().contains(&query))
+        .filter(|(index, title)| {
+            query.is_empty()
+                || title.to_lowercase().contains(&query)
+                || (me_searched && app.is_me(&app.chats[*index].id))
+        })
         .collect();
     // Pinned first, then newest.
     rows.sort_by(|(a, _), (b, _)| {
@@ -984,10 +1032,26 @@ fn chat_rows(app: &mut App, ui: &mut Ui, archived: bool, selecting: bool) {
         b.pinned.cmp(&a.pinned).then(b.last_ts.cmp(&a.last_ts))
     });
 
-    if rows.is_empty() && !archived && lists::empty_filter(app, ui) {
+    // Searched for, but never written to: a row that starts it.
+    let new_me_chat = (me_searched
+        && !archived
+        && !selecting
+        && filter == Filter::All
+        && !rows
+            .iter()
+            .any(|(index, _)| app.is_me(&app.chats[*index].id)))
+    .then(|| app.me.clone())
+    .flatten()
+    .map(|me| {
+        let mut chat = Chat::new(me);
+        chat.preview = t!("Message yourself").to_owned();
+        let title = app.chat_title(&chat);
+        (chat, title)
+    });
+    if rows.is_empty() && new_me_chat.is_none() && !archived && lists::empty_filter(app, ui) {
         return;
     }
-    if rows.is_empty() {
+    if rows.is_empty() && new_me_chat.is_none() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
             let text = if archived {
@@ -1004,13 +1068,16 @@ fn chat_rows(app: &mut App, ui: &mut Ui, archived: bool, selecting: bool) {
     // Searching and the Unread and Archived lists stay flat, so nothing hides in a folder.
     // In select mode too: each group is ticked on its own.
     let folders = query.is_empty() && !selecting && matches!(filter, Filter::All | Filter::Groups);
-    let items = if folders {
+    let mut items = if folders {
         fold_communities(app, rows)
     } else {
         rows.into_iter()
             .map(|(index, title)| Item::Chat(index, title, false))
             .collect()
     };
+    if let Some((chat, title)) = new_me_chat {
+        items.push(Item::NewChat(Box::new(chat), title));
+    }
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show_rows(ui, 72.0, items.len(), |ui, range| {
@@ -1021,6 +1088,7 @@ fn chat_rows(app: &mut App, ui: &mut Ui, archived: bool, selecting: bool) {
                         chat_row(app, ui, &chat, title, now, *inside);
                     }
                     Item::Folder(folder) => folder_row(app, ui, folder, now),
+                    Item::NewChat(chat, title) => chat_row(app, ui, chat, title, now, false),
                 }
             }
         });
@@ -1031,6 +1099,8 @@ enum Item {
     /// A chat (its index in `app.chats` and its title); `true` when it sits inside a community.
     Chat(usize, String, bool),
     Folder(Folder),
+    /// A chat not started yet (your own, searched for) and its title.
+    NewChat(Box<Chat>, String),
 }
 
 /// A community, listed like a folder holding its groups.
@@ -1098,9 +1168,7 @@ fn folder_row(app: &mut App, ui: &mut Ui, folder: &Folder, now: i64) {
         Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), vec2(48.0, 48.0));
     let picture_jid = community_picture(app, &folder.jid);
     avatar_shaped(app, ui, picture, &picture_jid, &folder.name, 12.0);
-    if app.avatar(&folder.jid).is_none() {
-        response.context_menu(|ui| folder_menu(app, ui, folder));
-    }
+    response.context_menu(|ui| folder_menu(app, ui, folder));
 
     let left = rect.left() + 74.0;
     let right = rect.right() - 16.0;
@@ -1169,6 +1237,16 @@ fn folder_row(app: &mut App, ui: &mut Ui, folder: &Folder, now: i64) {
         );
         x = badge.left() - 6.0;
     }
+    if chat_menu::community_muted(&app.chats, &folder.jid, now) {
+        ui.painter().text(
+            pos2(x, bottom_y),
+            Align2::RIGHT_CENTER,
+            glyph::MUTE,
+            theme::icon(13.0),
+            theme::FAINT,
+        );
+        x -= 20.0;
+    }
     // Closed, it says where the latest message is; open, how many groups it holds.
     let summary = match (folder.open, newest) {
         (false, Some(chat)) => {
@@ -1214,9 +1292,14 @@ pub(crate) fn community_picture(app: &mut App, community: &str) -> String {
         .unwrap_or_else(|| community.to_owned())
 }
 
-/// Right-click on a community without a picture of its own: which group's picture its folder
-/// shows.
+/// Right-click on a community: muting it and, without a picture of its own, which group's
+/// picture its folder shows.
 fn folder_menu(app: &mut App, ui: &mut Ui, folder: &Folder) {
+    chat_menu::community_menu(app, ui, &folder.jid);
+    if app.avatar(&folder.jid).is_some() {
+        return;
+    }
+    ui.separator();
     ui.label(
         RichText::new(t!("Folder picture from"))
             .size(12.5)
@@ -1243,7 +1326,12 @@ fn folder_menu(app: &mut App, ui: &mut Ui, folder: &Folder) {
 }
 
 fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, inside: bool) {
-    let (full, response) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::click());
+    let (full, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+    let response = ui.interact(
+        full,
+        egui::Id::unique(("chat-row", &chat.id)),
+        Sense::click(),
+    );
     // In select mode each row has its tick at the left, and a click ticks it.
     let tick = select::ticked(app, &chat.id);
     let selected = tick.unwrap_or(app.open.as_deref() == Some(chat.id.as_str()));
@@ -1315,6 +1403,8 @@ fn chat_row(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str, now: i64, insi
     // Right-click: pin, archive, mute, clear, delete or exit, as on the phone.
     if tick.is_some() {
         // Select mode has its own bar for these.
+    } else if !app.chats.iter().any(|c| c.id == chat.id) {
+        // A chat not started yet (your own, searched for) has nothing to pin or archive.
     } else if app.demo_chat_menu.as_deref() == Some(chat.id.as_str()) {
         egui::Popup::menu(&response)
             .open(true)
@@ -1539,7 +1629,10 @@ pub(crate) mod tests {
             self.app.poll_profile(&self.ctx);
             self.app.poll_search(&self.ctx);
             let app = &mut self.app;
-            let mut output = self.ctx.run_ui(input, |ui| main_view(app, ui));
+            let mut output = self.ctx.run_ui(input, |ui| {
+                main_view(app, ui);
+                hand_over_clickables(ui.ctx());
+            });
             // No renderer here to hand the textures to.
             output.textures_delta.clear();
             output
@@ -1556,6 +1649,171 @@ pub(crate) mod tests {
                 },
             ]);
         }
+    }
+
+    impl Window {
+        /// Clicks at `at` with `button`, then lets what it opens show.
+        pub fn click(&mut self, at: Pos2, button: egui::PointerButton) {
+            for pressed in [true, false] {
+                self.frame(vec![
+                    egui::Event::PointerMoved(at),
+                    egui::Event::PointerButton {
+                        pos: at,
+                        button,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            for _ in 0..3 {
+                self.frame(Vec::new());
+            }
+        }
+
+        /// Where a text (or one ending in it, after its icon) is drawn last, if it is.
+        pub fn find(&mut self, text: &str) -> Option<Pos2> {
+            fn look(shape: &egui::Shape, text: &str, found: &mut Option<Pos2>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| look(s, text, found)),
+                    egui::Shape::Text(t) if t.galley.text().ends_with(text) => {
+                        *found = Some(t.visual_bounding_rect().center());
+                    }
+                    _ => {}
+                }
+            }
+            let mut found = None;
+            for clipped in &self.frame(Vec::new()).shapes {
+                look(&clipped.shape, text, &mut found);
+            }
+            found
+        }
+
+        fn escape(&mut self) {
+            self.frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.frame(Vec::new());
+        }
+    }
+
+    const RIGHT: egui::PointerButton = egui::PointerButton::Secondary;
+    const LEFT: egui::PointerButton = egui::PointerButton::Primary;
+
+    #[test]
+    fn a_right_click_in_the_viewer_opens_the_messages_menu() {
+        let mut window = Window::demo();
+        // A photo message of our own making in the open chat.
+        let mut photo = window.app.messages.last().cloned().expect("a message");
+        photo.id = "PHOTO".to_owned();
+        photo.body = crate::model::Body::Image {
+            caption: None,
+            width: 400,
+            height: 300,
+            thumb: None,
+        };
+        let key = (photo.chat.clone(), photo.id.clone());
+        window.app.messages.push(photo);
+        window
+            .app
+            .media
+            .insert(key.clone(), crate::app::Media::Ready("missing.jpg".into()));
+        window.app.viewer = Some(key);
+        for _ in 0..3 {
+            window.frame(Vec::new());
+        }
+        let middle = pos2(640.0, 410.0);
+        window.click(middle, RIGHT);
+        for entry in ["Copy image", "Save as…", "Forward", "Reply"] {
+            assert!(window.find(entry).is_some(), "{entry}");
+        }
+        // Escape closes the menu, and only then the viewer.
+        window.escape();
+        assert!(window.app.viewer.is_some());
+        assert!(window.find("Copy image").is_none());
+        // So does a click outside.
+        window.click(middle, RIGHT);
+        window.click(pos2(15.0, 780.0), LEFT);
+        assert!(window.app.viewer.is_some());
+        assert!(window.find("Copy image").is_none());
+        // A reply is written in the chat: the viewer makes way.
+        window.click(middle, RIGHT);
+        let reply = window.find("Reply").expect("Reply is offered");
+        window.click(reply, LEFT);
+        assert!(window.app.viewer.is_none());
+        assert_eq!(window.app.reply_to.as_ref().unwrap().id, "PHOTO");
+    }
+
+    #[test]
+    fn a_right_click_on_a_community_mutes_it() {
+        let mut window = Window::demo();
+        let row = window.find("Devs del Norte").expect("the folder is listed");
+        window.click(row, RIGHT);
+        let mute = window.find("Mute community").expect("muting is offered");
+        window.click(mute, LEFT);
+        assert!(window.find("8 hours").is_some());
+    }
+
+    #[test]
+    fn the_communities_section_mutes_communities_and_their_groups() {
+        let mut window = Window::demo();
+        let ctx = window.ctx.clone();
+        window.app.close_chat(&ctx);
+        rail::go(&mut window.app, crate::app::Section::Communities);
+        for _ in 0..5 {
+            window.frame(Vec::new());
+        }
+        let community = window.find("Devs del Norte").expect("the community");
+        window.click(community, RIGHT);
+        assert!(window.find("Mute community").is_some());
+        window.escape();
+        let group = window.find("Announcements").expect("its announcements");
+        window.click(group, RIGHT);
+        assert!(window.find("Mute notifications").is_some());
+    }
+
+    #[test]
+    fn a_right_click_on_someone_in_a_group_blocks_them() {
+        let mut window = Window::demo();
+        let group = window
+            .app
+            .chats
+            .iter()
+            .find(|c| c.kind == ChatKind::Group && c.community.is_none())
+            .map(|c| c.id.clone())
+            .expect("a group");
+        let ctx = window.ctx.clone();
+        window.app.open_chat(&ctx, group);
+        for _ in 0..30 {
+            window.frame(Vec::new());
+        }
+        let (sender, name) = window
+            .app
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| {
+                let id = egui::Id::unique(("sender-name", &m.chat, &m.id));
+                let spot = window.ctx.read_response(id)?.rect.center();
+                (spot.y > 80.0 && spot.y < 700.0).then(|| (m.sender.clone(), spot))
+            })
+            .expect("a name over a message");
+        window.click(name, RIGHT);
+        assert!(
+            window.find("Reply").is_none(),
+            "the person's menu, not the message's"
+        );
+        let block = window.find("Block").expect("blocking is offered");
+        window.click(block, LEFT);
+        let asked = window.app.confirm_chat.clone().expect("it asks first");
+        assert_eq!(asked.chat, sender);
+        assert!(window.app.blocked.is_empty());
+        block::block(&mut window.app, &sender);
+        window.click(name, RIGHT);
+        assert!(window.find("Unblock").is_some());
     }
 
     #[test]
@@ -1602,6 +1860,131 @@ pub(crate) mod tests {
             .expect("Ctrl+C copied nothing");
         assert!(copied.contains("Te dejo el link"), "{copied}");
         assert!(copied.contains("Salimos a las 10"), "{copied}");
+    }
+
+    /// The cursor shown with the pointer at `at`.
+    fn cursor_at(window: &mut Window, at: Pos2) -> egui::CursorIcon {
+        window.frame(vec![egui::Event::PointerMoved(at)]);
+        // Hits are found from the frame before: the second one shows the cursor.
+        window
+            .frame(vec![egui::Event::PointerMoved(at)])
+            .platform_output
+            .cursor_icon
+    }
+
+    #[test]
+    fn the_hand_shows_over_what_a_click_opens_and_nowhere_else() {
+        let mut window = Window::demo();
+        // The chat header's search button (an icon button), and the menu next to "Chats".
+        assert_eq!(
+            cursor_at(&mut window, pos2(1170.0, 31.0)),
+            egui::CursorIcon::PointingHand
+        );
+        assert_eq!(
+            cursor_at(&mut window, pos2(446.0, 31.0)),
+            egui::CursorIcon::PointingHand
+        );
+        // A chat in the list.
+        assert_eq!(
+            cursor_at(&mut window, pos2(300.0, 270.0)),
+            egui::CursorIcon::PointingHand
+        );
+        // The "Chats" title is only text; the message box keeps its I-beam.
+        assert_eq!(
+            cursor_at(&mut window, pos2(108.0, 31.0)),
+            egui::CursorIcon::Default
+        );
+        assert_eq!(
+            cursor_at(&mut window, pos2(880.0, 790.0)),
+            egui::CursorIcon::Text
+        );
+    }
+
+    #[test]
+    fn a_link_in_a_message_shows_the_hand_and_opens_with_the_wheel() {
+        let mut window = Window::demo();
+        let message = window
+            .app
+            .messages
+            .iter()
+            .find(|m| matches!(&m.body, crate::model::Body::Text(text) if text.contains("maps.example.com")))
+            .expect("the demo's link message")
+            .clone();
+        let bubble = window
+            .ctx
+            .read_response(egui::Id::unique(("bubble", &message.chat, &message.id)))
+            .expect("bubble drawn")
+            .rect;
+        // Along the text's line: plain text first, then the link.
+        let y = bubble.top() + 15.0;
+        let mut text = None;
+        let mut link = None;
+        let mut x = bubble.left() + 12.0;
+        while x < bubble.right() - 60.0 && link.is_none() {
+            match cursor_at(&mut window, pos2(x, y)) {
+                egui::CursorIcon::Text => text = text.or(Some(x)),
+                egui::CursorIcon::PointingHand => link = Some(x),
+                _ => {}
+            }
+            x += 8.0;
+        }
+        assert!(text.is_some(), "the plain text shows the I-beam");
+        let link = pos2(link.expect("the link shows the hand"), y);
+        let mut opened = Vec::new();
+        for pressed in [true, false] {
+            let output = window.frame(vec![
+                egui::Event::PointerMoved(link),
+                egui::Event::PointerButton {
+                    pos: link,
+                    button: egui::PointerButton::Middle,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            opened.extend(
+                output
+                    .platform_output
+                    .commands
+                    .into_iter()
+                    .filter_map(|command| match command {
+                        egui::OutputCommand::OpenUrl(open) => Some(open.url),
+                        _ => None,
+                    }),
+            );
+        }
+        assert_eq!(opened, vec!["https://maps.example.com/costa".to_owned()]);
+    }
+
+    #[test]
+    fn searching_me_or_my_name_offers_my_own_chat() {
+        let me = crate::demo::ME;
+        let mut window = Window::demo();
+        assert!(
+            window.app.chats.iter().all(|c| c.id != me),
+            "never written to"
+        );
+        let own_row = |window: &mut Window, query: &str| {
+            window.app.search = query.to_owned();
+            window.frame(Vec::new());
+            window.frame(Vec::new());
+            window
+                .ctx
+                .read_response(egui::Id::unique(("chat-row", me)))
+                .map(|r| r.rect)
+        };
+        crate::i18n::set_for_test(crate::i18n::Language::Spanish);
+        for query in ["yo", "Yo", "me", "Alex", "alex", "envíate", "1100000"] {
+            assert!(own_row(&mut window, query).is_some(), "{query}");
+        }
+        crate::i18n::set_for_test(crate::i18n::Language::English);
+        for query in ["ana", "x", "yoga", "123", "y", "m"] {
+            assert!(own_row(&mut window, query).is_none(), "{query}");
+        }
+        // A click opens it, ready to write to.
+        let row = own_row(&mut window, "me").expect("offered");
+        window.press(row.center(), true);
+        window.press(row.center(), false);
+        assert_eq!(window.app.open.as_deref(), Some(me));
     }
 
     fn key(key: Key, modifiers: egui::Modifiers) -> egui::Event {

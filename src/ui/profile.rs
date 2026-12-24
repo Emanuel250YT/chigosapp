@@ -476,6 +476,9 @@ fn member_row(app: &mut App, ui: &mut Ui, jid: &str, admin: bool, actions: &mut 
     if response.clicked() && !me {
         actions.push(Action::OpenChat(jid.to_owned()));
     }
+    if !me {
+        response.context_menu(|ui| crate::ui::block::person_menu(app, ui, jid));
+    }
 }
 
 fn tabs(ui: &mut Ui, view: &ProfileView, actions: &mut Vec<Action>) {
@@ -741,7 +744,7 @@ pub(super) fn thumbnail_tile(
 
 /// Which square of a picture a tile shows.
 #[derive(Clone, Copy)]
-enum Crop {
+pub(super) enum Crop {
     /// The middle, like the phone's media grid.
     Middle,
     /// The top, where a page's title is.
@@ -750,7 +753,7 @@ enum Crop {
 
 /// What came of painting a picture file.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Painted {
+pub(super) enum Painted {
     Yes,
     Loading,
     /// Not a picture egui can read: the caller draws its stand-in.
@@ -758,7 +761,7 @@ enum Painted {
 }
 
 /// Paints a picture file into `cell`, cropped to its shape.
-fn paint_file(
+pub(super) fn paint_file(
     app: &mut App,
     ui: &Ui,
     path: &std::path::Path,
@@ -806,7 +809,7 @@ pub(super) fn square_crop(w: u32, h: u32) -> Rect {
 
 /// The texture coordinates of the top part of a `w` x `h` picture shaped like `cell`: a page
 /// shows its title, not its middle.
-fn top_crop(w: u32, h: u32, cell: egui::Vec2) -> Rect {
+pub(super) fn top_crop(w: u32, h: u32, cell: egui::Vec2) -> Rect {
     if w == 0 || h == 0 || cell.x <= 0.0 || cell.y <= 0.0 {
         return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     }
@@ -1115,7 +1118,7 @@ fn links(app: &mut App, ui: &mut Ui, list: &SharedList) {
             rect.bottom() - 0.5,
             Stroke::new(1.0, theme::LINE.gamma_multiply(0.6)),
         );
-        if response.clicked() {
+        if crate::ui::link_opened(&response) {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
         }
     }

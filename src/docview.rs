@@ -162,6 +162,28 @@ pub fn kind_of(path: &Path, head: &[u8]) -> Kind {
     Kind::Other
 }
 
+/// Documents that are really media: played or shown inside the viewer rather than as a card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaKind {
+    Video,
+    Audio,
+    Picture,
+}
+
+/// Whether a document is a video, a song or recording, or a picture, by its extension.
+pub fn media_kind(path: &Path) -> Option<MediaKind> {
+    match extension(path).as_str() {
+        "mp4" | "m4v" | "mov" | "3gp" | "3gpp" | "webm" | "mkv" | "avi" | "wmv" => {
+            Some(MediaKind::Video)
+        }
+        "mp3" | "m4a" | "aac" | "wav" | "ogg" | "oga" | "opus" | "flac" | "wma" | "amr" => {
+            Some(MediaKind::Audio)
+        }
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" => Some(MediaKind::Picture),
+        _ => None,
+    }
+}
+
 /// The extension in lower case; empty when there is none.
 fn extension(path: &Path) -> String {
     path.extension()

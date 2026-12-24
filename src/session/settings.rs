@@ -4,12 +4,13 @@
 //! session: marking a chat unread, the notice when a contact's security code changes, and
 //! reactions for notifications.
 //!
-//! Every change here is sent only when the person makes it on the settings pages; reading them
-//! happens when a page opens.
+//! Every change here is sent only when the person makes it, on the settings pages or in a menu;
+//! reading them happens when a page opens, and the blocked list also on connecting.
 
 use std::time::Instant;
 
 use anyhow::{Context as _, Result};
+use whatsapp_rust::features::BlockingError;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::usync::{
     UsyncContext, UsyncMode, UsyncProtocol, UsyncProtocolKind, UsyncProtocolResult, UsyncQuery,
@@ -175,6 +176,8 @@ impl Privacy {
 pub enum SettingsCommand {
     /// Reads the privacy settings, the status audience, the default timer and the blocked list.
     LoadPrivacy,
+    /// Reads the blocked list alone, for the menus.
+    LoadBlocked,
     /// Changes a privacy setting (only on the person's click).
     SetPrivacy(Setting, Audience),
     Block(ChatId),
@@ -227,6 +230,7 @@ impl Ingest {
                 self.out
                     .send(Event::Settings(SettingsEvent::Privacy(Box::new(privacy))));
             }
+            SettingsCommand::LoadBlocked => self.send_blocklist(client).await,
             SettingsCommand::SetPrivacy(setting, audience) => {
                 let result = match audience.value() {
                     Some(value) => client
@@ -325,7 +329,7 @@ impl Ingest {
             })
         });
         privacy.timer = self.default_timer(client).await;
-        privacy.blocked = self.blocklist(client).await;
+        privacy.blocked = self.blocklist(client).await.unwrap_or_default();
         privacy
     }
 
@@ -355,7 +359,8 @@ impl Ingest {
         }
     }
 
-    async fn blocklist(&self, client: &Client) -> Vec<Blocked> {
+    /// `None` when it could not be read.
+    async fn blocklist(&self, client: &Client) -> Option<Vec<Blocked>> {
         match client.blocking().get_blocklist().await {
             Ok(entries) => {
                 let mut blocked = Vec::with_capacity(entries.len());
@@ -366,26 +371,39 @@ impl Ingest {
                         jid: entry.jid.to_non_ad_string(),
                     });
                 }
-                blocked
+                Some(blocked)
             }
             Err(error) => {
                 paths::debug_log(&format!("settings: blocked contacts not read: {error}"));
-                Vec::new()
+                None
             }
         }
     }
 
     async fn send_blocklist(&self, client: &Client) {
-        let blocked = self.blocklist(client).await;
-        self.out
-            .send(Event::Settings(SettingsEvent::Blocked(blocked)));
+        // Not read, what the window shows stays: an empty list would say nobody is blocked.
+        if let Some(blocked) = self.blocklist(client).await {
+            self.out
+                .send(Event::Settings(SettingsEvent::Blocked(blocked)));
+        }
     }
 
     async fn block(&self, client: &Client, jid: &str, block: bool) -> Result<(), String> {
         let jid: Jid = jid.parse().map_err(|_| "not a contact".to_owned())?;
         let blocking = client.blocking();
         if block {
-            blocking.block(&jid).await
+            match blocking.block(&jid).await {
+                // It takes both of the person's ids; asking about them learns the missing one.
+                Err(BlockingError::InvalidJid(_)) if jid.is_pn() || jid.is_lid() => {
+                    client
+                        .contacts()
+                        .get_user_info(std::slice::from_ref(&jid))
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    blocking.block(&jid).await
+                }
+                result => result,
+            }
         } else {
             blocking.unblock(&jid).await
         }

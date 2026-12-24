@@ -15,7 +15,7 @@ use std::path::Path;
 
 use crate::app::{App, Media, Section};
 use crate::demo::{ANA, FUTBOL, LEO, TRABAJO};
-use crate::gallery::{Forward, Tab};
+use crate::gallery::Tab;
 use crate::model::{Body, Message};
 
 /// The scenes this file makes.
@@ -110,10 +110,14 @@ fn gallery(app: &mut App, ctx: &egui::Context, scene: &str) {
             gallery.toggle_pick(m);
         }
         if scene == "gallery-forward" {
-            gallery.forward = Some(Forward {
-                chosen: vec![FUTBOL.to_owned()],
-                search: String::new(),
-            });
+            let items = photos
+                .iter()
+                .map(|m| (m.chat.clone(), m.id.clone()))
+                .collect();
+            app.start_forward(items, true);
+            if let Some(forwarding) = app.forwarding.as_mut() {
+                forwarding.chosen = vec![FUTBOL.to_owned()];
+            }
         }
     }
 }

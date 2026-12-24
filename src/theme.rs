@@ -79,6 +79,7 @@ pub mod glyph {
     pub const SEND: &str = "\u{E724}";
     pub const CLOSE: &str = "\u{E711}";
     pub const REPLY: &str = "\u{E97A}";
+    pub const FORWARD: &str = "\u{EE35}";
     pub const PIN: &str = "\u{E718}";
     pub const MUTE: &str = "\u{E74F}";
     pub const DOCUMENT: &str = "\u{E8A5}";

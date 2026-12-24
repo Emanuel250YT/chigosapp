@@ -11,7 +11,7 @@ use egui::{
 };
 
 use crate::app::{App, Auth, Media};
-use crate::model::{Body, Message, clock};
+use crate::model::{Body, Message, Status, clock};
 use crate::playback::voice::RATE;
 use crate::session::{Command, Samples, VoiceCommand};
 use crate::theme::{self, glyph};
@@ -321,6 +321,7 @@ pub fn paint(app: &mut App, ui: &Ui, m: &Message, rect: Rect, outgoing: bool) ->
         .as_ref()
         .filter(|v| v.chat == m.chat && v.id == m.id)
         .map(|v| &v.player);
+    let started = current.is_some();
     let playing = current.is_some_and(|p| p.playing());
     let loaded = current.is_some_and(|p| p.loaded());
     let mut progress = current.map_or(0.0, |p| p.progress());
@@ -370,8 +371,26 @@ pub fn paint(app: &mut App, ui: &Ui, m: &Message, rect: Rect, outgoing: bool) ->
             }
         }
     }
+    // How fast it plays, under the play button once it was started: 1×, 1.5×, 2×, around.
+    let speed_pill =
+        Rect::from_center_size(pos2(button_center.x, rect.bottom() - 4.5), vec2(34.0, 16.0));
+    let speed = started.then(|| {
+        ui.interact(
+            speed_pill,
+            egui::Id::unique(("voice-speed", &m.chat, &m.id)),
+            Sense::click(),
+        )
+    });
     if button.clicked() {
         app.toggle_audio(ui.ctx(), m);
+    }
+    if let Some(speed) = &speed {
+        if speed.clicked() {
+            app.set_voice_speed(next_speed(app.voice_speed));
+        }
+        if speed.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
     }
     if button.hovered() || seek.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -394,6 +413,25 @@ pub fn paint(app: &mut App, ui: &Ui, m: &Message, rect: Rect, outgoing: bool) ->
             Align2::CENTER_CENTER,
             glyph,
             theme::icon(15.0),
+            theme::ACCENT,
+        );
+    }
+
+    if voice {
+        played_mark(ui, button_center + vec2(14.0, 13.0), m, outgoing);
+    }
+    if let Some(response) = &speed {
+        let fill = if response.hovered() {
+            theme::ACCENT.gamma_multiply(0.32)
+        } else {
+            theme::ACCENT.gamma_multiply(0.18)
+        };
+        ui.painter().rect_filled(speed_pill, 8.0, fill);
+        ui.painter().text(
+            speed_pill.center(),
+            Align2::CENTER_CENTER,
+            speed_label(app.voice_speed),
+            theme::bold(11.0),
             theme::ACCENT,
         );
     }
@@ -459,6 +497,9 @@ pub fn paint(app: &mut App, ui: &Ui, m: &Message, rect: Rect, outgoing: bool) ->
         wave.width() * 0.6,
     );
     let mut controls = button.union(seek);
+    if let Some(speed) = speed {
+        controls = controls.union(speed);
+    }
     let transcribing = app.voice_notes.transcription(&app.db, &key);
     // Not while the line says what went wrong: the two would not fit beside the time.
     let trouble = error.is_some() || matches!(state, Some(Media::Failed(_)));
@@ -506,6 +547,49 @@ pub fn paint(app: &mut App, ui: &Ui, m: &Message, rect: Rect, outgoing: bool) ->
 }
 
 /// A ring with a gap that turns: something is on its way.
+/// The speeds audio plays at, in the order a click goes through them.
+const SPEEDS: [f32; 3] = [1.0, 1.5, 2.0];
+
+pub(super) fn next_speed(speed: f32) -> f32 {
+    let at = SPEEDS.iter().position(|s| *s == speed).unwrap_or(0);
+    SPEEDS[(at + 1) % SPEEDS.len()]
+}
+
+pub(super) fn speed_label(speed: f32) -> &'static str {
+    if speed >= 2.0 {
+        "2×"
+    } else if speed > 1.0 {
+        "1.5×"
+    } else {
+        "1×"
+    }
+}
+
+/// The microphone on a voice message's play button: blue once it was listened to (by them, for
+/// ours; here or on the phone, for theirs), green on theirs not listened to yet, grey on ours
+/// not listened to yet.
+fn played_mark(ui: &Ui, center: egui::Pos2, m: &Message, outgoing: bool) {
+    let played = m.status == Status::Played;
+    let color = match (outgoing, played) {
+        (_, true) => theme::READ,
+        (false, false) => theme::ACCENT,
+        (true, false) => theme::MUTED,
+    };
+    let behind = if outgoing {
+        theme::BUBBLE_OUT
+    } else {
+        theme::BUBBLE_IN
+    };
+    ui.painter().circle_filled(center, 8.0, behind);
+    ui.painter().text(
+        center,
+        Align2::CENTER_CENTER,
+        glyph::MIC,
+        theme::icon(11.0),
+        color,
+    );
+}
+
 fn spinner(ui: &Ui, center: egui::Pos2, radius: f32) {
     let t = ui.input(|i| i.time) as f32;
     let start = t * 5.0;

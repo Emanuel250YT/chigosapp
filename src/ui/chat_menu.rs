@@ -1,5 +1,5 @@
 //! The chat list's right-click menu (pin, archive, mute, mark as read, favorites and lists,
-//! clear, delete, exit a group) and the question asked before what cannot be undone.
+//! clear, block, delete, exit a group), a community's (mute) and the question asked before what cannot be undone.
 
 use egui::{
     Align2, Color32, CornerRadius, Frame, Key, Margin, Pos2, RichText, Sense, Ui, Vec2, vec2,
@@ -16,7 +16,15 @@ use crate::theme;
 pub struct Pending {
     pub chat: ChatId,
     pub title: String,
-    pub action: ChatAction,
+    pub action: Ask,
+}
+
+/// What is asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    Chat(ChatAction),
+    /// Blocking the person (`crate::ui::block`).
+    Block,
 }
 
 /// The menu's entries for a chat, top to bottom. `favorite`: the chat is one of the favorites.
@@ -50,6 +58,9 @@ pub fn entries(chat: &Chat, now: i64, favorite: bool) -> Vec<(&'static str, Entr
     });
     entries.push((t!("Add to list"), Entry::Lists));
     entries.push((t!("Clear chat"), Entry::Ask(ChatAction::Clear)));
+    if chat.kind == ChatKind::Direct {
+        entries.push((t!("Block"), Entry::Block));
+    }
     // As on the phone: a group is exited first, and only then deleted.
     if chat.kind == ChatKind::Group && !chat.left {
         entries.push((t!("Exit group"), Entry::Ask(ChatAction::Exit)));
@@ -73,6 +84,8 @@ pub enum Entry {
     Favorite(bool),
     /// Opens the chat lists, to put the chat in one or take it out.
     Lists,
+    /// Blocks or unblocks the person (its own label says which).
+    Block,
 }
 
 /// The menu's contents.
@@ -85,20 +98,11 @@ pub fn menu(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
         let text = RichText::new(label).color(if danger { theme::RED } else { theme::TEXT });
         match entry {
             Entry::Mute => {
-                ui.menu_button(text, |ui| {
-                    ui.set_min_width(130.0);
-                    for (label, seconds) in [
-                        (t!("8 hours"), Some(EIGHT_HOURS)),
-                        (t!("1 week"), Some(ONE_WEEK)),
-                        (t!("Always"), None),
-                    ] {
-                        if ui.button(label).clicked() {
-                            act(app, &chat.id, ChatAction::Mute(seconds));
-                            ui.close();
-                        }
-                    }
-                });
+                if let Some(seconds) = mute_lengths(ui, text) {
+                    act(app, &chat.id, ChatAction::Mute(seconds));
+                }
             }
+            Entry::Block => crate::ui::block::menu_entry(app, ui, &chat.id, title),
             Entry::Do(action) => {
                 if ui.button(text).clicked() {
                     act(app, &chat.id, action);
@@ -122,11 +126,75 @@ pub fn menu(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
                     app.confirm_chat = Some(Pending {
                         chat: chat.id.clone(),
                         title: title.to_owned(),
-                        action,
+                        action: Ask::Chat(action),
                     });
                     ui.close();
                 }
             }
+        }
+    }
+}
+
+/// A "mute" entry opening the lengths; returns the one picked (`Some(None)`: always).
+fn mute_lengths(ui: &mut Ui, label: RichText) -> Option<Option<i64>> {
+    let mut picked = None;
+    ui.menu_button(label, |ui| {
+        ui.set_min_width(130.0);
+        for (label, seconds) in [
+            (t!("8 hours"), Some(EIGHT_HOURS)),
+            (t!("1 week"), Some(ONE_WEEK)),
+            (t!("Always"), None),
+        ] {
+            if ui.button(label).clicked() {
+                picked = Some(seconds);
+                ui.close();
+            }
+        }
+    });
+    picked
+}
+
+/// The groups of a community we are in, its announcements among them.
+fn groups_of<'a>(chats: &'a [Chat], community: &'a str) -> impl Iterator<Item = &'a Chat> {
+    chats
+        .iter()
+        .filter(move |c| c.community.as_deref() == Some(community) && !c.left)
+}
+
+/// Whether every group of a community we are in is muted.
+pub fn community_muted(chats: &[Chat], community: &str, now: i64) -> bool {
+    let mut groups = groups_of(chats, community).peekable();
+    groups.peek().is_some() && groups.all(|c| c.is_muted(now))
+}
+
+/// The groups that muting a community for `seconds` (`None`: always) changes: not those muted
+/// for longer already.
+fn groups_to_mute(chats: &[Chat], community: &str, seconds: Option<i64>, now: i64) -> Vec<ChatId> {
+    groups_of(chats, community)
+        .filter(|c| c.muted_until != -1)
+        .filter(|c| seconds.is_none_or(|s| c.muted_until < now + s))
+        .map(|c| c.id.clone())
+        .collect()
+}
+
+/// Muting or unmuting a community. WhatsApp mutes groups one by one, so this does it to each
+/// group of it we are in.
+pub fn community_menu(app: &mut App, ui: &mut Ui, community: &str) {
+    ui.set_min_width(190.0);
+    let now = paths::now_secs();
+    if community_muted(&app.chats, community, now) {
+        if ui.button(t!("Unmute community")).clicked() {
+            let muted: Vec<ChatId> = groups_of(&app.chats, community)
+                .map(|c| c.id.clone())
+                .collect();
+            for chat in muted {
+                act(app, &chat, ChatAction::Unmute);
+            }
+            ui.close();
+        }
+    } else if let Some(seconds) = mute_lengths(ui, RichText::new(t!("Mute community"))) {
+        for chat in groups_to_mute(&app.chats, community, seconds, now) {
+            act(app, &chat, ChatAction::Mute(seconds));
         }
     }
 }
@@ -141,7 +209,17 @@ fn act(app: &mut App, chat: &str, action: ChatAction) {
 /// What the question says: (heading, body, button).
 fn wording(pending: &Pending) -> (String, String, &'static str) {
     let title = &pending.title;
-    match pending.action {
+    let action = match pending.action {
+        Ask::Chat(action) => action,
+        Ask::Block => {
+            return (
+                t!("Block {name}?", name = title),
+                t!("Blocked contacts can't call you or send you messages.").to_owned(),
+                t!("Block"),
+            );
+        }
+    };
+    match action {
         ChatAction::Clear => (
             t!("Clear this chat?").to_owned(),
             t!(
@@ -215,7 +293,10 @@ pub fn confirm(app: &mut App, ctx: &egui::Context) {
                             .min_size(vec2(96.0, 32.0));
                         if ui.add(go).clicked() {
                             app.confirm_chat = None;
-                            act(app, &pending.chat, pending.action);
+                            match pending.action {
+                                Ask::Chat(action) => act(app, &pending.chat, action),
+                                Ask::Block => crate::ui::block::block(app, &pending.chat),
+                            }
                         }
                         let cancel = egui::Button::new(t!("Cancel"))
                             .corner_radius(16.0)
@@ -228,7 +309,8 @@ pub fn confirm(app: &mut App, ctx: &egui::Context) {
         });
 }
 
-/// Demo scenes: `chat-menu` opens the menu on a group, `chat-delete` and `chat-exit` ask.
+/// Demo scenes: `chat-menu` opens the menu on a group, `chat-delete`, `chat-exit` and
+/// `chat-block` ask.
 pub fn demo(app: &mut App, scene: &str, chat: &str) {
     let title = app
         .chats
@@ -238,14 +320,14 @@ pub fn demo(app: &mut App, scene: &str, chat: &str) {
         .unwrap_or_default();
     match scene {
         "chat-menu" => app.demo_chat_menu = Some(chat.to_owned()),
-        "chat-delete" | "chat-exit" => {
+        "chat-delete" | "chat-exit" | "chat-block" => {
             app.confirm_chat = Some(Pending {
                 chat: chat.to_owned(),
                 title,
-                action: if scene == "chat-exit" {
-                    ChatAction::Exit
-                } else {
-                    ChatAction::Delete
+                action: match scene {
+                    "chat-exit" => Ask::Chat(ChatAction::Exit),
+                    "chat-block" => Ask::Block,
+                    _ => Ask::Chat(ChatAction::Delete),
                 },
             });
         }
@@ -325,13 +407,46 @@ mod tests {
         let pending = Pending {
             chat: "1@g.us".to_owned(),
             title: "Fútbol".to_owned(),
-            action: ChatAction::Delete,
+            action: Ask::Chat(ChatAction::Delete),
         };
         assert_eq!(wording(&pending).2, "Delete group");
         let exit = Pending {
-            action: ChatAction::Exit,
+            action: Ask::Chat(ChatAction::Exit),
             ..pending
         };
         assert!(wording(&exit).0.contains("Fútbol"));
+    }
+
+    #[test]
+    fn only_people_can_be_blocked() {
+        assert!(labels(&Chat::new("1@s.whatsapp.net".to_owned())).contains(&"Block"));
+        assert!(!labels(&Chat::new("1@g.us".to_owned())).contains(&"Block"));
+    }
+
+    #[test]
+    fn muting_a_community_mutes_its_groups_and_never_shortens_a_mute() {
+        let group = |id: &str, community: &str, muted_until: i64| {
+            let mut chat = Chat::new(id.to_owned());
+            chat.community = Some(community.to_owned());
+            chat.muted_until = muted_until;
+            chat
+        };
+        let mut left = group("5@g.us", "c", 0);
+        left.left = true;
+        let mut chats = vec![
+            group("1@g.us", "c", 0),
+            group("2@g.us", "c", -1),
+            group("3@g.us", "c", 9_000),
+            group("4@g.us", "other", 0),
+            left,
+        ];
+        let now = 1_000;
+        assert_eq!(groups_to_mute(&chats, "c", Some(100), now), ["1@g.us"]);
+        assert_eq!(groups_to_mute(&chats, "c", None, now), ["1@g.us", "3@g.us"]);
+        assert!(!community_muted(&chats, "c", now), "one still sounds");
+        chats[0].muted_until = -1;
+        assert!(community_muted(&chats, "c", now));
+        assert!(!community_muted(&chats, "c", 9_500), "a mute ran out");
+        assert!(!community_muted(&chats, "none", now));
     }
 }

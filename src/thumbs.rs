@@ -1,7 +1,7 @@
-//! Small pictures for the info panel's lists, made from downloaded files on a thread of their
-//! own: a frame of a video (or GIF) that came without a thumbnail, and a PDF's first page. Each
-//! is saved as a PNG in a cache folder, reused on later launches, and drawn through its file
-//! URI. Also remembers which messages' files are on disk from earlier runs.
+//! Small pictures for the info panel's lists and for document bubbles, made from downloaded
+//! files on a thread of their own: a frame of a video (or GIF) that came without a thumbnail, and
+//! a PDF's first page. Each is saved as a PNG in a cache folder, reused on later launches, and
+//! drawn through its file URI. Also remembers which messages' files are on disk from earlier runs.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,8 @@ use crate::paths;
 const POSTER_SIDE: u32 = 320;
 /// A PDF page's width, in pixels (the docs list's tiles are about 44 points wide).
 const PAGE_WIDTH: u32 = 160;
+/// A PDF's first page in its chat bubble (about 300 points wide).
+const PREVIEW_WIDTH: u32 = 600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -21,6 +23,8 @@ pub enum Kind {
     Poster,
     /// A PDF's first page.
     FirstPage,
+    /// A PDF's first page, big enough for its chat bubble.
+    PagePreview,
 }
 
 /// Where a small picture stands.
@@ -161,6 +165,7 @@ fn file_name(source: &Path, kind: Kind) -> String {
     let kind = match kind {
         Kind::Poster => "poster",
         Kind::FirstPage => "page",
+        Kind::PagePreview => "preview",
     };
     format!("{hash:016x}-{kind}.png")
 }
@@ -172,6 +177,7 @@ fn make(job: &Job) -> Result<(), String> {
         Kind::Poster => crate::playback::poster(&job.source, POSTER_SIDE)
             .map_err(|error| format!("{error:#}"))?,
         Kind::FirstPage => crate::docview::pdf::first_page(&job.source, PAGE_WIDTH)?,
+        Kind::PagePreview => crate::docview::pdf::first_page(&job.source, PREVIEW_WIDTH)?,
     };
     let [w, h] = picture.resolution();
     let rgba: Vec<u8> = picture.pixels().iter().flat_map(|p| p.to_array()).collect();

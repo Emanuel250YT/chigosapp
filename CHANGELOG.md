@@ -6,6 +6,46 @@ All notable changes to Chigosapp are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+### Added
+
+- "Forward" in a message's menu: texts, photos, videos, documents, voice messages and audio,
+  stickers (with their sound), locations and contacts go to up to five chats, marked forwarded.
+- Voice messages and audio play at 1×, 1.5× or 2× without raising the voice's pitch.
+- Playing a received voice message tells the sender it was played, and a microphone beside its
+  button shows whether it was.
+- WhatsApp's vector (Lottie) stickers download and move.
+- A document's bubble shows its first page and its page count.
+- Videos, songs, recordings and pictures sent as files play or show inside the document viewer;
+  a song or recording also plays from the play button on its row in the chat.
+- Forwarded messages say "Forwarded" (or "Forwarded many times") at their top.
+- Searching your name, your number, "me" or "yo" (in the interface's language) in the chat list
+  or in "New chat" offers your own chat, also before you ever wrote to it.
+- Links open with the mouse wheel (the middle button) too, and the pointer turns into a hand over
+  links, buttons, menu entries and anything else a click opens.
+- Right-click in the viewer opens the message's menu (copy, save, forward, reply...), over photos,
+  videos and pictures sent as files.
+- Block or unblock someone with a right-click: on their chat, on the open chat's title, on their
+  name or picture in a group, or in the group's member list.
+- Mute a whole community (each group of it you are in) with a right-click on it, in the chat list
+  or in Communities; its groups have the chat menu there too.
+
+### Fixed
+
+- Photos, GIFs and stickers keep their own shape everywhere: photos whose message did not say
+  their size were stretched to 4:3 (and to the whole window in the viewer), and very long or very
+  wide ones were squashed.
+- The message box grows with its text (up to a third of the window) and scrolls from there on;
+  it stayed one line tall.
+- Photos sent from Chigosapp now carry their width and height.
+- Photos taken sideways show upright in the chat and in the preview sent with them.
+- Animated stickers whose message did not say so stood still.
+- A sound sticker's speaker is crossed out while it is silent.
+- Links in a message's text showed the text cursor instead of the hand.
+- Audio files kept their real type on disk (MP3, M4A, AAC, WAV...) instead of all being named
+  `.ogg`.
+
 ## [0.1.0] - 2026-12-13
 
 The first public release.
@@ -55,5 +95,6 @@ The first public release.
   come from Fluent UI System Icons (MIT) built into the program. CI checks both systems next to
   Windows.
 
-[Unreleased]: https://github.com/Emanuel250YT/chigosapp/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Emanuel250YT/chigosapp/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Emanuel250YT/chigosapp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Emanuel250YT/chigosapp/releases/tag/v0.1.0

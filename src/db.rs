@@ -1237,6 +1237,7 @@ impl Row {
         let mut mentions = Vec::new();
         let mut link = None;
         let mut forwarded = false;
+        let mut forwarded_many = false;
         let body = if self.deleted {
             Body::Deleted
         } else if let Some(notice) = self.notice {
@@ -1245,6 +1246,11 @@ impl Row {
             let raw = wa::Message::decode_from_slice(self.raw.as_deref()?).ok()?;
             link = link_of(&raw);
             forwarded = raw.is_forwarded();
+            forwarded_many = forwarded
+                && raw
+                    .context_info()
+                    .and_then(|context| context.forwarding_score)
+                    .is_some_and(|score| score >= crate::model::FORWARDED_MANY);
             match parse(&raw) {
                 Parsed::Content {
                     body,
@@ -1284,6 +1290,7 @@ impl Row {
             reactions: Vec::new(),
             edited,
             forwarded,
+            forwarded_many,
             mentions,
             link: link.map(std::sync::Arc::new),
         })

@@ -45,7 +45,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ),
         ];
         for (icon, title, subtitle, url) in links {
-            if widgets::link(ui, icon, title, Some(subtitle), widgets::OUTSIDE).clicked() {
+            if crate::ui::link_opened(&widgets::link(
+                ui,
+                icon,
+                title,
+                Some(subtitle),
+                widgets::OUTSIDE,
+            )) {
                 ui.ctx().open_url(egui::OpenUrl::new_tab(url));
             }
         }
@@ -59,26 +65,22 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ),
         );
         ui.add_space(6.0);
-        if widgets::link(
+        if crate::ui::link_opened(&widgets::link(
             ui,
             glyph::INFO,
             t!("Chigosapp on GitHub"),
             Some(t!("Source code and releases")),
             widgets::OUTSIDE,
-        )
-        .clicked()
-        {
+        )) {
             ui.ctx().open_url(egui::OpenUrl::new_tab(REPOSITORY));
         }
-        if widgets::link(
+        if crate::ui::link_opened(&widgets::link(
             ui,
             glyph::ERROR,
             t!("Report a problem"),
             Some(t!("Tell the authors what went wrong")),
             widgets::OUTSIDE,
-        )
-        .clicked()
-        {
+        )) {
             ui.ctx().open_url(egui::OpenUrl::new_tab(ISSUES));
         }
         widgets::separator(ui);

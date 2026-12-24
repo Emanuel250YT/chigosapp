@@ -14,7 +14,8 @@ mod github;
 mod sign;
 mod stage;
 mod swap;
-mod zip;
+/// Also unpacks WhatsApp's Lottie stickers (`crate::playback::lottie`).
+pub(crate) mod zip;
 
 #[cfg(test)]
 mod tests;

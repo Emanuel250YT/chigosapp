@@ -279,6 +279,16 @@ impl Body {
                 | Body::Sticker { .. }
         )
     }
+
+    /// Whether a message of this kind can be forwarded: not a poll, a view-once message, a
+    /// deleted one, a notice or something not drawn here.
+    pub fn forwardable(&self) -> bool {
+        self.has_media()
+            || matches!(
+                self,
+                Body::Text(_) | Body::Location { .. } | Body::Contact { .. }
+            )
+    }
 }
 
 fn first_line(text: &str) -> String {
@@ -315,6 +325,9 @@ pub struct Reaction {
     pub emoji: String,
 }
 
+/// How long a chain of forwards makes a message "Forwarded many times", as on the phone.
+pub const FORWARDED_MANY: u32 = 5;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub chat: ChatId,
@@ -333,6 +346,8 @@ pub struct Message {
     pub edited: bool,
     /// Marked forwarded by whoever sent it on (WhatsApp edits only what we wrote ourselves).
     pub forwarded: bool,
+    /// Forwarded along a chain of [`FORWARDED_MANY`] or more: "Forwarded many times".
+    pub forwarded_many: bool,
     pub mentions: Vec<String>,
     /// The link preview the sender's phone attached to a text message (never fetched here).
     pub link: Option<Arc<LinkPreview>>,

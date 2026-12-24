@@ -329,7 +329,8 @@ fn paint_sticker(
     rect: Rect,
     hovered: bool,
 ) {
-    if hovered && sticker.animated {
+    // Whether it moves is read from its file (see `crate::playback::sticker`).
+    if hovered {
         let key = ("stickers-tab".to_owned(), sticker.hash.clone());
         if let Some(texture) = app.playback.sticker(ui.ctx(), &key, file) {
             let size = picture::contain(texture.size, rect.size(), f32::INFINITY);
@@ -341,9 +342,12 @@ fn paint_sticker(
     let preview = preview_path(file);
     let uri = crate::paths::file_uri(if preview.exists() { &preview } else { file });
     app.loaded_uris.insert(uri.clone());
-    egui::Image::from_uri(uri)
-        .show_loading_spinner(false)
-        .paint_at(ui, rect);
+    picture::paint_whole(
+        ui,
+        &egui::Image::from_uri(uri),
+        rect,
+        egui::CornerRadius::ZERO,
+    );
 }
 
 /// The speaker of a sticker with sound.
@@ -357,6 +361,18 @@ fn badge(ui: &Ui, center: egui::Pos2, radius: f32, color: Color32) {
         theme::icon(radius * 1.1),
         color,
     );
+}
+
+/// The speaker of a sticker whose sound is not playing: crossed out, like a muted speaker.
+fn silent_badge(ui: &Ui, center: egui::Pos2, radius: f32) {
+    badge(ui, center, radius, Color32::WHITE);
+    let reach = radius * 0.62;
+    let (from, to) = (center + vec2(-reach, -reach), center + vec2(reach, reach));
+    // A dark edge first, so the line reads apart from the speaker under it.
+    ui.painter()
+        .line_segment([from, to], Stroke::new(3.6, Color32::from_black_alpha(200)));
+    ui.painter()
+        .line_segment([from, to], Stroke::new(1.6, Color32::WHITE));
 }
 
 fn send(app: &mut App, chat_id: &str, hash: &str) {
@@ -403,7 +419,8 @@ fn delete(app: &mut App, sticker: &Sticker) {
 
 // ---- Sound stickers in chats -----------------------------------------------------------------
 
-/// The speaker badge on a sound sticker's bubble: lit while its sound plays.
+/// The speaker badge on a sound sticker's bubble: green while its sound plays, crossed out
+/// while it is silent.
 pub fn sound_badge(app: &App, ui: &Ui, m: &Message, rect: Rect) {
     let key = (m.chat.clone(), m.id.clone());
     let playing = app
@@ -422,17 +439,10 @@ pub fn sound_badge(app: &App, ui: &Ui, m: &Message, rect: Rect) {
             theme::bold(14.0),
             Color32::WHITE,
         );
+    } else if playing {
+        badge(ui, center, 13.0, theme::ACCENT);
     } else {
-        badge(
-            ui,
-            center,
-            13.0,
-            if playing {
-                theme::ACCENT
-            } else {
-                Color32::WHITE
-            },
-        );
+        silent_badge(ui, center, 13.0);
     }
     if playing {
         ui.ctx().request_repaint_after(Duration::from_millis(200));

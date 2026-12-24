@@ -11,7 +11,7 @@ use crate::ui::rail;
 use super::{DEVS, DEVS_GENERAL, JUAN, ME, NICO, VIAJE, mention};
 
 /// The scenes this module draws.
-pub const SCENES: [&str; 17] = [
+pub const SCENES: [&str; 18] = [
     "new-chat",
     "new-chat-dial",
     "new-contact",
@@ -27,6 +27,7 @@ pub const SCENES: [&str; 17] = [
     "communities",
     "community-groups",
     "community-rows",
+    "search-me",
     "home",
     "send-document",
 ];
@@ -103,6 +104,11 @@ pub fn enter(app: &mut App, ctx: &egui::Context, scene: &str) {
             // community's name and picture.
             app.close_chat(ctx);
             app.search = "devs".to_owned();
+        }
+        "search-me" => {
+            // "yo" finds your own chat, never written to, to send yourself messages.
+            app.close_chat(ctx);
+            app.search = "yo".to_owned();
         }
         "home" | "send-document" => crate::ui::start::demo(app, ctx, scene),
         _ => crate::ui::new_chat::demo(app, ctx, scene),

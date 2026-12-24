@@ -848,11 +848,7 @@ fn new_chat_page(app: &mut App, ui: &mut Ui, page: &mut NewChat) -> Flow {
     let found = listed(&people, &query);
     let number = crate::session::looks_like_number(&query);
     let username = query.len() > 1 && query.starts_with('@') && !query.contains(' ');
-    let me_too = query.is_empty() || {
-        let folded = crate::search::fold(&query);
-        crate::search::fold(&app.my_name).contains(&folded)
-            || crate::search::fold(t!("Message yourself")).contains(&folded)
-    };
+    let me_too = query.is_empty() || app.search_means_me(&query);
     let mut lines = Vec::new();
     if query.is_empty() {
         lines.extend([Line::NewGroup, Line::NewCommunity, Line::NewContact]);

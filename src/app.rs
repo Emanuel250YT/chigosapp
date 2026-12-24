@@ -2,7 +2,7 @@
 //! each frame.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -13,7 +13,9 @@ use crate::call::mixer::Mixer;
 use crate::call::{CallUpdate, Participant};
 use crate::db::{Db, Names};
 use crate::model::clock;
-use crate::model::{Body, Chat, ChatId, ChatKind, Message, jid_user, mention_tokens, phone_label};
+use crate::model::{
+    Body, Chat, ChatId, ChatKind, Message, Status, jid_user, mention_tokens, phone_label,
+};
 use crate::paths;
 use crate::playback::Playback;
 use crate::playback::voice::Voice;
@@ -152,6 +154,8 @@ pub struct App {
     pub confirm_logout: bool,
     /// A chat action from the chat list's menu waiting for "are you sure?".
     pub confirm_chat: Option<crate::ui::chat_menu::Pending>,
+    /// The people the account blocked, read on connecting and after each change.
+    pub blocked: Vec<crate::session::settings::Blocked>,
     /// The demo's chat whose menu is shown open.
     pub demo_chat_menu: Option<ChatId>,
     reload_due: Option<Instant>,
@@ -167,6 +171,8 @@ pub struct App {
     pub voice: Option<VoiceNote>,
     /// An audio message to play as soon as its download finishes.
     pub play_when_ready: Option<(ChatId, String)>,
+    /// How fast audio messages play (1, 1.5 or 2): the last one picked, like on the phone.
+    pub voice_speed: f32,
     /// Recording voice messages, audio waveforms and transcripts (`crate::ui::voice`).
     pub voice_notes: crate::voice_note::VoiceNotes,
     /// How big the whole interface is drawn (Ctrl + wheel, Ctrl + plus/minus, Ctrl + 0).
@@ -210,6 +216,8 @@ pub struct App {
     pub starred: crate::starred::Starred,
     /// The media of every chat (the Media section), once shown.
     pub gallery: Option<crate::gallery::Gallery>,
+    /// The "Forward to…" dialog, while it is open.
+    pub forwarding: Option<crate::ui::forward::Forwarding>,
     /// The language picked on the profile page; `None` follows Windows' (`crate::i18n`).
     pub language: Option<crate::i18n::Language>,
     /// The business tools: the account's kind, their pages and quick replies.
@@ -412,6 +420,7 @@ impl App {
             updater: None,
             confirm_logout: false,
             confirm_chat: None,
+            blocked: Vec::new(),
             demo_chat_menu: None,
             reload_due: None,
             loaded_uris: HashSet::new(),
@@ -420,6 +429,7 @@ impl App {
             call: None,
             voice: None,
             play_when_ready: None,
+            voice_speed: 1.0,
             voice_notes: Default::default(),
             zoom: std::fs::read_to_string(zoom_file())
                 .ok()
@@ -446,6 +456,7 @@ impl App {
             channels: Default::default(),
             starred: Default::default(),
             gallery: None,
+            forwarding: None,
             language: crate::i18n::chosen(),
             business: Default::default(),
             tools: Default::default(),
@@ -619,6 +630,9 @@ impl App {
                 // to be missing answer from the disk cache without asking the server.
                 self.avatars.retain(|_, bytes| bytes.is_some());
                 self.send(Command::Available(self.focused));
+                self.send(Command::Settings(
+                    crate::session::settings::SettingsCommand::LoadBlocked,
+                ));
                 self.subscribe_open_chat();
             }
             Event::Disconnected(reason) => self.connection = Connection::Reconnecting(reason),
@@ -627,6 +641,7 @@ impl App {
                 crate::app_lock::forget(self);
                 crate::notify::forget(self);
                 self.settings_view = Default::default();
+                self.blocked.clear();
                 self.chats.clear();
                 self.messages.clear();
                 self.open = None;
@@ -748,11 +763,7 @@ impl App {
                             .is_some_and(|(c, i)| *c == chat && *i == id)
                         {
                             self.play_when_ready = None;
-                            self.voice = Some(VoiceNote {
-                                chat: chat.clone(),
-                                id: id.clone(),
-                                player: Voice::open(ctx, &path),
-                            });
+                            self.play_audio(ctx, chat.clone(), id.clone(), &path);
                         }
                         Media::Ready(path)
                     }
@@ -1038,12 +1049,8 @@ impl App {
         let key = (message.chat.clone(), message.id.clone());
         match self.media.get(&key) {
             Some(Media::Ready(path)) if path.exists() => {
-                let player = Voice::open(ctx, path);
-                self.voice = Some(VoiceNote {
-                    chat: key.0,
-                    id: key.1,
-                    player,
-                });
+                let path = path.clone();
+                self.play_audio(ctx, key.0, key.1, &path);
             }
             Some(Media::Downloading) => self.play_when_ready = Some(key),
             _ => {
@@ -1051,6 +1058,44 @@ impl App {
                 self.download(message);
             }
         }
+    }
+
+    /// Starts an audio message's player: at the speed last picked, and a voice message someone
+    /// sent us is marked played (they see it listened to, unless read receipts are off).
+    fn play_audio(&mut self, ctx: &egui::Context, chat: ChatId, id: String, path: &Path) {
+        let player = Voice::open(ctx, path);
+        player.set_speed(self.voice_speed);
+        self.mark_played(&chat, &id);
+        self.voice = Some(VoiceNote { chat, id, player });
+    }
+
+    /// Picks how fast audio messages play, the one playing included.
+    pub fn set_voice_speed(&mut self, speed: f32) {
+        self.voice_speed = speed;
+        if let Some(voice) = &self.voice {
+            voice.player.set_speed(speed);
+        }
+    }
+
+    fn mark_played(&mut self, chat: &str, id: &str) {
+        let Some(message) = self
+            .messages
+            .iter_mut()
+            .find(|m| m.chat == chat && m.id == id)
+        else {
+            return;
+        };
+        let voice = matches!(message.body, Body::Audio { voice: true, .. });
+        if message.from_me || !voice || message.status == Status::Played {
+            return;
+        }
+        message.status = Status::Played;
+        let sender = message.sender.clone();
+        self.send(Command::MarkPlayed {
+            chat: chat.to_owned(),
+            id: id.to_owned(),
+            sender,
+        });
     }
 
     pub fn notify(&mut self, text: impl Into<String>) {
@@ -1266,6 +1311,46 @@ impl App {
         [jid, pn]
             .iter()
             .any(|j| self.me.as_deref() == Some(*j) || self.my_lid.as_deref() == Some(*j))
+    }
+
+    /// Whether a search is for the person using the app, so their own chat ("Message yourself")
+    /// is offered: their name, their number, or "me", "you" or "Message yourself" in the
+    /// interface's language or in English. Words match from their start, accents ignored.
+    pub fn search_means_me(&self, query: &str) -> bool {
+        let query = crate::search::fold(query.trim());
+        let Some(me) = self.me.as_deref() else {
+            return false;
+        };
+        if query.is_empty() {
+            return false;
+        }
+        // The words, from two letters: one alone ("t", "e") would bring the chat up all the time.
+        let words = [
+            t!("Me"),
+            t!("You"),
+            t!("Message yourself"),
+            "me",
+            "you",
+            "myself",
+        ];
+        let names = std::iter::once(self.my_name.as_str())
+            .chain(words.into_iter().filter(|_| query.chars().count() > 1));
+        let by_name = names.into_iter().any(|name| {
+            let name = crate::search::fold(name);
+            if query.contains(' ') {
+                name.contains(&query)
+            } else {
+                name.split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word.starts_with(&query))
+            }
+        });
+        // A number typed as people write it: "+54 9 387...", at least three digits.
+        let digits: String = query.chars().filter(char::is_ascii_digit).collect();
+        let only_digits = query
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '+' | '-' | '(' | ')'));
+        let number = me.split(['@', ':']).next().unwrap_or_default();
+        by_name || (only_digits && digits.len() >= 3 && number.contains(&digits))
     }
 
     /// A kept notice or preview in the interface's language, with people's names in it ("you"

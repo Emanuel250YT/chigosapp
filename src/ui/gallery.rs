@@ -13,9 +13,8 @@ use egui::{
 
 use crate::app::{App, Media};
 use crate::db::Order;
-use crate::gallery::{Forward, Gallery, Tab};
+use crate::gallery::{Gallery, Tab};
 use crate::model::{Body, ChatKind, Message};
-use crate::session::FORWARD_TO_AT_MOST;
 use crate::theme::{self, glyph};
 use crate::ui::profile::{
     doc_details, doc_tile, link_tile, link_url, list_date, months, thumbnail_tile,
@@ -24,7 +23,6 @@ use crate::ui::starred::menu_button;
 use crate::ui::{icon_button, paint_text, search_field};
 
 /// Glyphs of Segoe Fluent Icons used only here.
-const FORWARD: &str = "\u{EE35}";
 const SAVE: &str = "\u{E74E}";
 const SORT: &str = "\u{E8CB}";
 const SELECT: &str = "\u{E762}";
@@ -82,7 +80,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     let viewer_open = app.viewer.is_some();
     if gallery.selecting
         && !viewer_open
-        && gallery.forward.is_none()
+        && app.forwarding.is_none()
         && !gallery.confirm_delete
         && ui.input(|i| i.key_pressed(Key::Escape))
     {
@@ -92,7 +90,6 @@ pub fn view(app: &mut App, ui: &mut Ui) {
     for action in actions {
         apply(app, &ctx, action);
     }
-    forward_dialog(app, &ctx);
     delete_dialog(app, &ctx);
     crate::ui::chat::viewer(app, &ctx);
 }
@@ -144,11 +141,13 @@ fn apply(app: &mut App, ctx: &egui::Context, action: Action) {
         },
         Action::ShowInChat(m) => app.show_in_chat(ctx, &m.chat, &m.id),
         Action::Forward(messages) => {
-            gallery.picked = messages
+            let items = messages
                 .iter()
                 .map(|m| (m.chat.clone(), m.id.clone()))
                 .collect();
-            gallery.forward = Some(Forward::default());
+            // From select mode, which ends once they are sent; from a menu, nothing is picked.
+            let from_gallery = gallery.selecting;
+            app.start_forward(items, from_gallery);
         }
         Action::Save => app.save_picked(),
         Action::SaveAs(path) => crate::ui::chat::save_as(&path),
@@ -296,7 +295,7 @@ fn selecting_bar(ui: &mut Ui, gallery: &Gallery, actions: &mut Vec<Action>) {
     x -= 44.0;
     // Every file goes up again for each chat: a forward takes a few messages at a time.
     let too_many = count > FORWARD_MESSAGES_AT_MOST;
-    if button(ui, x, FORWARD, t!("Forward"), any && !too_many).clicked() {
+    if button(ui, x, glyph::FORWARD, t!("Forward"), any && !too_many).clicked() {
         actions.push(Action::Forward(gallery.picked_messages()));
     }
 }
@@ -482,6 +481,9 @@ fn clicks(
         } else {
             Action::Open(m.clone())
         });
+    } else if response.middle_clicked() && !gallery.selecting && matches!(m.body, Body::Text(_)) {
+        // A link opens with the wheel too, as in browsers.
+        actions.push(Action::Open(m.clone()));
     }
     response.context_menu(|ui| {
         ui.spacing_mut().button_padding = vec2(10.0, 6.0);
@@ -489,7 +491,7 @@ fn clicks(
             actions.push(Action::ShowInChat(m.clone()));
             ui.close();
         }
-        if menu_button(ui, FORWARD, t!("Forward"), None).clicked() {
+        if menu_button(ui, glyph::FORWARD, t!("Forward"), None).clicked() {
             actions.push(Action::Forward(vec![m.clone()]));
             ui.close();
         }
@@ -757,7 +759,7 @@ fn list_end(ui: &mut Ui, gallery: &Gallery, actions: &mut Vec<Action>) {
     ui.add_space(20.0);
 }
 
-fn dim(ctx: &egui::Context, id: &str) {
+pub(super) fn dim(ctx: &egui::Context, id: &str) {
     egui::Area::new(egui::Id::unique(id))
         .order(egui::Order::Foreground)
         .fixed_pos(egui::Pos2::ZERO)
@@ -769,184 +771,20 @@ fn dim(ctx: &egui::Context, id: &str) {
         });
 }
 
-fn dialog_frame() -> egui::Frame {
+pub(super) fn dialog_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(theme::BAR)
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::same(22))
 }
 
-fn round_button(text: RichText, fill: Option<Color32>) -> egui::Button<'static> {
+pub(super) fn round_button(text: RichText, fill: Option<Color32>) -> egui::Button<'static> {
     let button = egui::Button::new(text)
         .corner_radius(16.0)
         .min_size(vec2(96.0, 32.0));
     match fill {
         Some(fill) => button.fill(fill),
         None => button,
-    }
-}
-
-/// "Forward to…": every chat with a tick, up to five picked, and the button that sends.
-fn forward_dialog(app: &mut App, ctx: &egui::Context) {
-    let Some(mut forward) = app.gallery.as_mut().and_then(|g| g.forward.take()) else {
-        return;
-    };
-    let count = app.gallery.as_ref().map_or(0, |g| g.picked.len());
-    let mut close = false;
-    let mut send = false;
-    dim(ctx, "gallery-forward-dim");
-    egui::Area::new(egui::Id::unique("gallery-forward"))
-        .order(egui::Order::Tooltip)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ctx, |ui| {
-            dialog_frame().show(ui, |ui| {
-                ui.set_width(420.0);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(t!("Forward to…"))
-                            .font(theme::bold(18.0))
-                            .color(theme::BRIGHT),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(ui, glyph::CLOSE, t!("Close"), 32.0).clicked() {
-                            close = true;
-                        }
-                    });
-                });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(tn!(
-                        "{n} message, to up to 5 chats|{n} messages, to up to 5 chats",
-                        n = count
-                    ))
-                    .size(13.0)
-                    .color(theme::MUTED),
-                );
-                ui.add_space(12.0);
-                let width = ui.available_width();
-                search_field(
-                    ui,
-                    &mut forward.search,
-                    egui::Id::unique("gallery-forward-search"),
-                    t!("Search"),
-                    width,
-                );
-                ui.add_space(8.0);
-                chat_picker(app, ui, &mut forward);
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    let label = if forward.chosen.is_empty() {
-                        t!("Forward").to_owned()
-                    } else {
-                        tn!(
-                            "Forward to {n} chat|Forward to {n} chats",
-                            n = forward.chosen.len()
-                        )
-                    };
-                    let go =
-                        round_button(RichText::new(label).color(theme::CHAT), Some(theme::ACCENT));
-                    if ui.add_enabled(!forward.chosen.is_empty(), go).clicked() {
-                        send = true;
-                    }
-                    if ui
-                        .add(round_button(RichText::new(t!("Cancel")), None))
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                });
-            });
-        });
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        close = true;
-    }
-    if close {
-        // Picked from a menu rather than in select mode: nothing stays picked.
-        if let Some(gallery) = app.gallery.as_mut()
-            && !gallery.selecting
-        {
-            gallery.picked.clear();
-        }
-        return;
-    }
-    if let Some(gallery) = app.gallery.as_mut() {
-        gallery.forward = Some(forward);
-    }
-    if send {
-        app.forward_picked();
-    }
-}
-
-/// The chats a forward can go to, most recent first, narrowed by the search; a tick on each
-/// picked one.
-fn chat_picker(app: &mut App, ui: &mut Ui, forward: &mut Forward) {
-    let query = crate::search::fold(forward.search.trim());
-    let rows: Vec<(String, String)> = app
-        .chats
-        .iter()
-        .filter(|chat| !chat.left && chat.kind != ChatKind::Channel)
-        .map(|chat| (chat.id.clone(), app.chat_title(chat)))
-        .filter(|(_, title)| query.is_empty() || crate::search::fold(title).contains(&query))
-        .collect();
-    let full = forward.chosen.len() >= FORWARD_TO_AT_MOST;
-    egui::ScrollArea::vertical()
-        .id_salt("gallery-forward-chats")
-        .max_height(320.0)
-        .auto_shrink([false, false])
-        .show_rows(ui, 50.0, rows.len(), |ui, range| {
-            for (id, title) in &rows[range] {
-                let chosen = forward.chosen.contains(id);
-                let (rect, response) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
-                let blocked = full && !chosen;
-                if response.hovered() && !blocked {
-                    ui.painter().rect_filled(rect, 8.0, theme::HOVER);
-                }
-                let picture = Rect::from_center_size(
-                    pos2(rect.left() + 24.0, rect.center().y),
-                    vec2(36.0, 36.0),
-                );
-                crate::ui::avatar(app, ui, picture, id, title);
-                paint_text(
-                    ui,
-                    pos2(rect.left() + 52.0, rect.center().y),
-                    title,
-                    FontId::proportional(14.5),
-                    if blocked { theme::FAINT } else { theme::BRIGHT },
-                    rect.width() - 52.0 - 44.0,
-                );
-                let tick = Rect::from_center_size(
-                    pos2(rect.right() - 20.0, rect.center().y),
-                    vec2(20.0, 20.0),
-                );
-                if chosen {
-                    ui.painter().rect_filled(tick, 5.0, theme::ACCENT);
-                    ui.painter().text(
-                        tick.center(),
-                        Align2::CENTER_CENTER,
-                        glyph::CHECK,
-                        theme::icon(11.0),
-                        theme::CHAT,
-                    );
-                } else {
-                    ui.painter().rect_stroke(
-                        tick,
-                        5.0,
-                        Stroke::new(1.5, theme::FAINT),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                if response.clicked() {
-                    if chosen {
-                        forward.chosen.retain(|c| c != id);
-                    } else if !full {
-                        forward.chosen.push(id.clone());
-                    }
-                }
-            }
-        });
-    if rows.is_empty() {
-        ui.label(RichText::new(t!("No chats found")).color(theme::MUTED));
     }
 }
 

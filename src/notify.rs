@@ -647,6 +647,7 @@ mod tests {
             reactions: Vec::new(),
             edited: false,
             forwarded: false,
+            forwarded_many: false,
             mentions: Vec::new(),
             link: None,
         }

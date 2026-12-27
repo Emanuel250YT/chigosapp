@@ -6,7 +6,7 @@ All notable changes to Chigosapp are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-24
+## [0.2.0] - 2026-12-27
 
 ### Added
 

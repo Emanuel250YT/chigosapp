@@ -50,6 +50,17 @@ impl State {
             .filter(|(speed, _)| *speed == self.speed())
             .map(|(speed, pcm)| (*speed, pcm.as_slice()))
     }
+
+    /// Keeps `pcm`, just stretched to `speed`, unless the audio for the speed asked for now is
+    /// already here: a stretch for an earlier speed may finish after it.
+    fn stretched(&mut self, speed: f32, pcm: Vec<i16>) {
+        if self.stretching == Some(speed) {
+            self.stretching = None;
+        }
+        if self.fast().is_none() {
+            self.fast = Some((speed, pcm));
+        }
+    }
 }
 
 /// Starts stretching the audio to the speed asked for, unless it is ready or on its way.
@@ -67,11 +78,7 @@ fn stretch_for_speed(shared: &Arc<Mutex<State>>) {
         .name("voice-stretch".into())
         .spawn(move || {
             let fast = crate::playback::stretch::stretch(&pcm, speed);
-            let mut state = lock(&shared_for_thread);
-            if state.stretching == Some(speed) {
-                state.stretching = None;
-            }
-            state.fast = Some((speed, fast));
+            lock(&shared_for_thread).stretched(speed, fast);
         });
     if spawned.is_err() {
         lock(shared).stretching = None;
@@ -631,6 +638,31 @@ mod tests {
             out.extend_from_slice(packet);
         }
         out
+    }
+
+    #[test]
+    fn a_late_stretch_does_not_replace_the_current_speed() {
+        // 1x, 1.5x, 2x in quick clicks; 2x is ready first.
+        let mut state = State {
+            speed: 2.0,
+            stretching: Some(2.0),
+            ..State::default()
+        };
+        state.stretched(2.0, vec![2]);
+        state.stretched(1.5, vec![1]);
+        assert_eq!(state.fast(), Some((2.0, &[2i16][..])));
+        // In the other order the current speed still arrives.
+        let mut state = State {
+            speed: 2.0,
+            stretching: Some(2.0),
+            ..State::default()
+        };
+        state.stretched(1.5, vec![1]);
+        assert_eq!(state.fast(), None);
+        assert_eq!(state.stretching, Some(2.0));
+        state.stretched(2.0, vec![2]);
+        assert_eq!(state.fast(), Some((2.0, &[2i16][..])));
+        assert_eq!(state.stretching, None);
     }
 
     #[test]

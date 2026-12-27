@@ -56,8 +56,9 @@ pub fn composition(bytes: &[u8]) -> Result<Composition, String> {
     if !length.is_finite() || length <= 0.0 || length > MOST_FRAMES {
         return Err(format!("an animation of {length} frames"));
     }
-    if !composition.frame_rate.is_finite() || composition.frame_rate <= 0.0 {
-        return Err("an animation without a frame rate".into());
+    // Below one frame a second, a frame's delay could overflow a `Duration`.
+    if !composition.frame_rate.is_finite() || composition.frame_rate < 1.0 {
+        return Err("an animation without a usable frame rate".into());
     }
     Ok(composition)
 }
@@ -344,15 +345,16 @@ pub fn decode(bytes: &[u8], side: u32, most_bytes: usize) -> Result<Frames, Stri
     let delay = Duration::from_secs_f64(step / composition.frame_rate);
     let mut images = Vec::new();
     let mut delays = Vec::new();
-    let mut frame = composition.frames.start;
-    while frame < composition.frames.end {
+    // Counted, not added up: from a huge first frame, adding a step may not move at all.
+    let count = (length / step).ceil() as usize;
+    for index in 0..count {
+        let frame = composition.frames.start + index as f64 * step;
         let rgba = guarded(|| painter.paint(&composition, frame))?;
         let size = [usize::from(painter.size[0]), usize::from(painter.size[1])];
         images.push(std::sync::Arc::new(
             egui::ColorImage::from_rgba_unmultiplied(size, &rgba),
         ));
         delays.push(delay);
-        frame += step;
     }
     if images.is_empty() {
         return Err("an animation without frames".into());
@@ -446,6 +448,19 @@ mod tests {
     }
 
     #[test]
+    fn a_huge_first_frame_does_not_draw_forever() {
+        // At 1e16 a step of one frame is lost to rounding.
+        let far = square("").replacen(
+            r#""ip":0,"op":60"#,
+            r#""ip":10000000000000000,"op":10000000000000060"#,
+            1,
+        );
+        let frames = decode(far.as_bytes(), 16, 16 << 20).unwrap();
+        // A second at 30 drawn frames, as from any other first frame.
+        assert_eq!(frames.images.len(), 30);
+    }
+
+    #[test]
     fn its_still_picture_is_a_png() {
         let png = still_png(&zipped(&square("")), 48).unwrap();
         let image = image::load_from_memory(&png).unwrap();
@@ -511,6 +526,13 @@ mod tests {
         assert!(composition(huge.as_bytes()).is_err());
         let endless = square("").replace(r#""op":60,"w""#, r#""op":100000,"w""#);
         assert!(composition(endless.as_bytes()).is_err());
+        for rate in ["0", "-30", "1e-300", "0.5"] {
+            let slow = square("").replace(r#""fr":60"#, &format!(r#""fr":{rate}"#));
+            assert!(
+                composition(slow.as_bytes()).is_err(),
+                "{rate} frames a second"
+            );
+        }
         assert!(composition(b"PK\x03\x04 not a zip").is_err());
         assert!(composition(b"{ not json").is_err());
     }

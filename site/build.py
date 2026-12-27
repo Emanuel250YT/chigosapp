@@ -36,7 +36,7 @@ SITE = 'https://chigosapp.dev.ar/'
 # Every measured number on the page lives here, once, and feeds every language: the comparison's
 # multiples ("11x less"), cuts ("-91%") and bar lengths are worked out from the pairs below.
 FACTS = {
-    'version': '0.1.0',
+    'version': '0.2.0',
     # the comparison with the WhatsApp app (section #compare and its footnote)
     'measured': date(2026, 12, 13),
     'ram_us': (146, 'MB'),       # Chigosapp's private bytes with the window open

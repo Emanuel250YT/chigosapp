@@ -251,7 +251,7 @@ fn fields(app: &mut App, ui: &mut Ui, read: &Profile, actions: &mut Vec<Action>)
         false,
     );
     if let Some(url) = map_url(draft) {
-        if link(ui, glyph::MAP_PIN, t!("Open in map")).clicked() {
+        if crate::ui::link_opened(&link(ui, glyph::MAP_PIN, t!("Open in map"))) {
             actions.push(Action::Open(url));
         }
         ui.add_space(4.0);
@@ -310,8 +310,12 @@ fn fields(app: &mut App, ui: &mut Ui, read: &Profile, actions: &mut Vec<Action>)
                 );
             });
             if !site.trim().is_empty()
-                && crate::ui::icon_button(ui, glyph::OPEN_OUTSIDE, t!("Open in your browser"), 28.0)
-                    .clicked()
+                && crate::ui::link_opened(&crate::ui::icon_button(
+                    ui,
+                    glyph::OPEN_OUTSIDE,
+                    t!("Open in your browser"),
+                    28.0,
+                ))
             {
                 actions.push(Action::Open(website_url(site)));
             }

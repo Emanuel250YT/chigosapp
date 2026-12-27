@@ -8,6 +8,8 @@ use crate::model::Body;
 pub const ROADMAP: &str = "Roadmap Q1.pdf";
 pub const NOTES: &str = "notas-daily.md";
 pub const BUDGET: &str = "Presupuesto 2027.xlsx";
+/// A recording sent as a file: it plays in the viewer.
+pub const RECORDING: &str = "Reunión con el cliente.wav";
 /// A PDF sent without its first page drawn: the docs list draws it once it is downloaded.
 pub const REPORT: &str = "Informe anual 2025.pdf";
 
@@ -39,13 +41,14 @@ pub fn download_report(app: &mut App) {
     }
 }
 
-/// `--demo-chat pdf | pdf-broken | textfile | file`: that document of the docs chat downloaded
-/// and open in the viewer (`pdf-broken` swaps the PDF for a damaged one).
+/// `--demo-chat pdf | pdf-broken | textfile | audiofile | file`: that document of the docs chat
+/// downloaded and open in the viewer (`pdf-broken` swaps the PDF for a damaged one).
 pub fn open(app: &mut App, scene: &str) {
     let (name, bytes) = match scene {
         "pdf" => (ROADMAP, roadmap_pdf()),
         "pdf-broken" => (ROADMAP, b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog".to_vec()),
         "textfile" => (NOTES, NOTES_TEXT.as_bytes().to_vec()),
+        "audiofile" => (RECORDING, recording_wav()),
         _ => (BUDGET, b"PK\x03\x04 not a real workbook".to_vec()),
     };
     let dir = std::env::temp_dir().join("chigosapp-demo").join(scene);
@@ -65,6 +68,40 @@ pub fn open(app: &mut App, scene: &str) {
         app.media.insert(key.clone(), Media::Ready(path));
         app.viewer = Some(key);
     }
+}
+
+/// Six seconds of a soft chord as a 16-bit mono WAV file.
+fn recording_wav() -> Vec<u8> {
+    const RATE: u32 = 16_000;
+    let samples: Vec<i16> = (0..RATE * 6)
+        .map(|i| {
+            let t = i as f32 / RATE as f32;
+            let chord = [220.0, 277.2, 329.6]
+                .iter()
+                .map(|f: &f32| (t * f * std::f32::consts::TAU).sin())
+                .sum::<f32>();
+            // Swells once a second, like someone talking.
+            let swell = 0.5 - 0.5 * (t * std::f32::consts::TAU).cos();
+            (chord * swell * 2_500.0) as i16
+        })
+        .collect();
+    let data = (samples.len() * 2) as u32;
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&RATE.to_le_bytes());
+    out.extend_from_slice(&(RATE * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    for sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
 }
 
 /// A fresh copy of the demo PDF for one test (tests run side by side: each gets its own file).

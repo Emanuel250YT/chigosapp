@@ -63,11 +63,13 @@ mod mf {
         }
     }
 }
+pub mod lottie;
 pub mod pacing;
 pub mod picture;
 mod probe;
 mod sound;
-mod sticker;
+pub(crate) mod sticker;
+pub mod stretch;
 #[cfg(windows)]
 pub mod transcode;
 #[cfg(not(windows))]

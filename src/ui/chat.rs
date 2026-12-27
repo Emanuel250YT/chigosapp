@@ -180,6 +180,12 @@ fn header(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
     if response.clicked() {
         app.toggle_profile(ui.ctx());
     }
+    // The chat list's menu here too: muting a group, blocking a person.
+    if matches!(chat.kind, ChatKind::Direct | ChatKind::Group)
+        && app.chats.iter().any(|c| c.id == chat.id)
+    {
+        response.context_menu(|ui| crate::ui::chat_menu::menu(app, ui, chat, title));
+    }
     let search = Rect::from_center_size(
         pos2(rect.right() - 30.0 - 40.0 * calls as f32, y),
         vec2(36.0, 36.0),
@@ -234,6 +240,9 @@ fn subtitle(app: &App, chat: &Chat) -> Option<(String, Color32)> {
         ChatKind::Group => Some((t!("Group").to_owned(), theme::MUTED)),
         ChatKind::Channel => Some((crate::ui::channels::subtitle(app, &chat.id), theme::MUTED)),
         ChatKind::Broadcast => None,
+        ChatKind::Direct if crate::ui::block::state(app, &chat.id) == Some(true) => {
+            Some((t!("Blocked").to_owned(), theme::RED))
+        }
         ChatKind::Direct => match app.presence.get(&chat.id) {
             Some((true, _)) => Some((t!("online").to_owned(), theme::ACCENT)),
             Some((false, Some(seen))) if *seen > 0 => Some((last_seen_line(*seen), theme::MUTED)),
@@ -441,6 +450,8 @@ fn single_line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) ->
     ui.painter().layout_job(job)
 }
 
+/// The box a photo or video gets in its bubble: its own shape, but never too thin for the time
+/// and the play button (a very long picture shows whole inside, see [`picture::place`]).
 fn fit(width: u32, height: u32, max_w: f32, max_h: f32) -> Vec2 {
     if width == 0 || height == 0 {
         return vec2(max_w.min(280.0), max_w.min(280.0) * 0.75);
@@ -454,11 +465,16 @@ fn fit(width: u32, height: u32, max_w: f32, max_h: f32) -> Vec2 {
 
 /// A thumbnail's width and height, read from its header (bubbles ask every frame).
 pub(super) fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()
+    picture::dimensions(bytes)
+}
+
+/// A photo's width and height: what its message says, else (some apps leave them out) its
+/// thumbnail's, which has the same shape.
+fn photo_size(width: u32, height: u32, thumb: Option<&[u8]>) -> Option<(u32, u32)> {
+    if width > 0 && height > 0 {
+        return Some((width, height));
+    }
+    thumb.and_then(picture_size)
 }
 
 pub(super) fn size_label(bytes: u64) -> String {
@@ -496,6 +512,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             inner_max,
         )
     });
+    let forwarded = forwarded_label(ui, m, inner_max);
     let quote = m.quote.as_ref().map(|q| {
         let who = q
             .sender
@@ -520,8 +537,14 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         )
     });
     let media: Option<Vec2> = match &m.body {
-        Body::Image { width, height, .. } => {
-            Some(fit(*width, *height, inner_max.min(330.0), 330.0))
+        Body::Image {
+            width,
+            height,
+            thumb,
+            ..
+        } => {
+            let (w, h) = photo_size(*width, *height, thumb.as_deref()).unwrap_or((0, 0));
+            Some(fit(w, h, inner_max.min(330.0), 330.0))
         }
         Body::Video { thumb, .. } => {
             let (w, h) = thumb.as_deref().and_then(picture_size).unwrap_or((16, 9));
@@ -531,13 +554,19 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         _ => None,
     };
     let row = match &m.body {
-        Body::Document { name, size, .. } => {
+        Body::Document {
+            name, size, pages, ..
+        } => {
             let name = crate::i18n::shown(name).into_owned();
             let kind = std::path::Path::new(&name)
                 .extension()
                 .map(|e| e.to_string_lossy().to_uppercase())
                 .unwrap_or_default();
-            let detail = [size_label(*size), kind]
+            let pages = match *pages {
+                0 => String::new(),
+                n => tn!("{n} page|{n} pages", n = n),
+            };
+            let detail = [pages, kind, size_label(*size)]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
@@ -704,6 +733,10 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         width = width.max(name.size().x);
         height += name.size().y + 2.0;
     }
+    if let Some(label) = &forwarded {
+        width = width.max(label.size().x);
+        height += label.size().y + FORWARDED_GAP;
+    }
     if let Some((who, summary, _)) = &quote {
         width = width.max(who.size().x.max(summary.size().x) + 20.0);
         height += 46.0 + 4.0;
@@ -714,6 +747,13 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         if text_galley.is_some() {
             height += 6.0;
         }
+    }
+    // A document's first page over its row, like on the phone.
+    let doc_preview = document_preview(app, ui, m)
+        .map(|preview| (vec2(inner_max.min(300.0), DOC_PREVIEW_H), preview));
+    if let Some((size, _)) = &doc_preview {
+        width = width.max(size.x);
+        height += size.y + 4.0;
     }
     if row.is_some() {
         width = width.max(inner_max.min(300.0));
@@ -795,6 +835,12 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             vec2(30.0, 30.0),
         );
         avatar(app, ui, picture, &jid, &title);
+        ui.interact(
+            picture,
+            egui::Id::unique(("sender-picture", &m.chat, &m.id)),
+            Sense::click(),
+        )
+        .context_menu(|ui| crate::ui::block::person_menu(app, ui, &m.sender));
     }
     // Dragging selects the text, across bubbles too; Ctrl+C copies it.
     let response = ui.interact(
@@ -836,8 +882,30 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
     let mut y = rect.top() + pad.y;
     if let Some(name) = name {
         let h = name.size().y;
+        // Over the bubble: a right-click on the name is about the person, not the message.
+        ui.interact(
+            Rect::from_min_size(pos2(left, y), name.size()),
+            egui::Id::unique(("sender-name", &m.chat, &m.id)),
+            Sense::click(),
+        )
+        .context_menu(|ui| crate::ui::block::person_menu(app, ui, &m.sender));
         ui.painter().galley(pos2(left, y), name, theme::TEXT);
         y += h + 2.0;
+    }
+    if let Some(label) = forwarded {
+        let size = label.size();
+        if sticker {
+            // A sticker has no bubble: the label gets a backdrop of its own over the wallpaper.
+            let backdrop = Rect::from_min_size(pos2(left, y), size).expand2(vec2(6.0, 2.0));
+            let fill = if outgoing {
+                theme::BUBBLE_OUT
+            } else {
+                theme::BUBBLE_IN
+            };
+            ui.painter().rect_filled(backdrop, 6.0, fill);
+        }
+        ui.painter().galley(pos2(left, y), label, theme::MUTED);
+        y += size.y + FORWARDED_GAP;
     }
     if let Some((who, summary, color)) = quote {
         let q = Rect::from_min_size(pos2(left, y), vec2(inner_w, 46.0));
@@ -895,9 +963,29 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             y += crate::ui::voice::TRANSCRIPT_GAP;
         }
     }
+    if let Some((size, preview)) = doc_preview {
+        let r = Rect::from_min_size(pos2(left, y), vec2(inner_w, size.y));
+        paint_document_preview(app, ui, m, &preview, r);
+        y += size.y + 4.0;
+    }
     if let Some(row) = &row {
         let r = Rect::from_min_size(pos2(left, y), vec2(inner_w, 44.0));
         paint_row(app, ui, m, row, r, outgoing);
+        // A song or recording sent as a file plays from its row; the rest of the bubble opens
+        // the viewer.
+        if audio_document(m) {
+            let play = ui.interact(
+                row_icon(r).expand(4.0),
+                egui::Id::unique(("document-play", &m.chat, &m.id)),
+                Sense::click(),
+            );
+            if play.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if play.clicked() {
+                app.toggle_audio(&ui.ctx().clone(), m);
+            }
+        }
         y += 48.0;
     }
     if let Some((title, detail)) = view_once {
@@ -916,27 +1004,25 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
     if let (Some(galley), Some(rich)) = (text_galley, &rich) {
         let origin = pos2(left, y);
         let h = galley.size().y;
-        // Links: a click on one opens it.
-        if response.clicked()
-            && !rich.links.is_empty()
-            && let Some(pointer) = response.interact_pointer_pos()
-        {
+        // Links: a click on one (or the wheel) opens it.
+        let link_at = |pointer: egui::Pos2| {
             let cursor = galley.cursor_from_pos(pointer - origin);
             let byte = char_to_byte(&galley.job.text, cursor.index.0);
-            if let Some((_, url)) = rich.links.iter().find(|(range, _)| range.contains(&byte)) {
-                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-            }
-        }
-        if response.hovered()
+            rich.links
+                .iter()
+                .find(|(range, _)| range.contains(&byte))
+                .map(|(_, url)| url.clone())
+        };
+        if crate::ui::link_opened(&response)
             && !rich.links.is_empty()
-            && let Some(pointer) = response.hover_pos()
+            && let Some(pointer) = response.interact_pointer_pos().or(response.hover_pos())
+            && let Some(url) = link_at(pointer)
         {
-            let cursor = galley.cursor_from_pos(pointer - origin);
-            let byte = char_to_byte(&galley.job.text, cursor.index.0);
-            if rich.links.iter().any(|(range, _)| range.contains(&byte)) {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
         }
+        let over_link = response.hovered()
+            && !rich.links.is_empty()
+            && response.hover_pos().and_then(link_at).is_some();
         for bar in &quote_bars {
             ui.painter()
                 .rect_filled(bar.translate(origin.to_vec2()), 1.5, theme::FAINT);
@@ -949,6 +1035,10 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             theme::TEXT,
             Stroke::NONE,
         );
+        // After the selection, which shows the text cursor over the whole text.
+        if over_link {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
         y += h;
     }
     let _ = y;
@@ -1031,7 +1121,9 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
     }
     if let Some((card, url)) = card_rect {
         let over = |p: Option<egui::Pos2>| p.is_some_and(|p| card.contains(p));
-        if response.clicked() && over(response.interact_pointer_pos()) {
+        if crate::ui::link_opened(&response)
+            && over(response.interact_pointer_pos().or(response.hover_pos()))
+        {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
         }
         if response.hovered() && over(response.hover_pos()) {
@@ -1046,12 +1138,12 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         egui::Popup::menu(&response)
             .open(true)
             .at_position(pos2(rect.left() - 220.0, rect.top() - 230.0))
-            .show(|ui| message_menu(app, ui, m));
+            .show(|ui| message_menu(app, ui, m, true));
     } else {
-        response.context_menu(|ui| message_menu(app, ui, m));
+        response.context_menu(|ui| message_menu(app, ui, m, true));
     }
     if let Some(player) = player {
-        player.context_menu(|ui| message_menu(app, ui, m));
+        player.context_menu(|ui| message_menu(app, ui, m, true));
     }
     row_rect
 }
@@ -1215,10 +1307,7 @@ fn paint_media(app: &mut App, ui: &Ui, m: &Message, rect: Rect, response: &egui:
         if !matches!(m.body, Body::Sticker { .. }) {
             ui.painter().rect_filled(rect, radius, theme::SELECTED);
         }
-        egui::Image::from_uri(uri)
-            .corner_radius(radius)
-            .show_loading_spinner(false)
-            .paint_at(ui, rect);
+        picture::paint_whole(ui, &egui::Image::from_uri(uri), rect, radius);
     } else {
         let thumb = match &m.body {
             Body::Image { thumb, .. } | Body::Video { thumb, .. } => thumb.clone(),
@@ -1228,9 +1317,9 @@ fn paint_media(app: &mut App, ui: &Ui, m: &Message, rect: Rect, response: &egui:
             Some(bytes) => {
                 let uri = format!("bytes://thumb/{}/{}.jpg", m.chat, m.id);
                 app.loaded_uris.insert(uri.clone());
-                egui::Image::from_bytes(uri, egui::load::Bytes::Shared(bytes))
-                    .corner_radius(radius)
-                    .paint_at(ui, rect);
+                ui.painter().rect_filled(rect, radius, theme::SELECTED);
+                let image = egui::Image::from_bytes(uri, egui::load::Bytes::Shared(bytes));
+                picture::paint_whole(ui, &image, rect, radius);
             }
             None if !matches!(m.body, Body::Sticker { .. }) => {
                 ui.painter().rect_filled(rect, radius, theme::SELECTED);
@@ -1320,7 +1409,8 @@ fn paint_moving(
     };
     let ctx = ui.ctx().clone();
     match &m.body {
-        Body::Sticker { animated: true, .. } => {
+        // Whether it moves is read from its file: many senders never mark it animated.
+        Body::Sticker { .. } => {
             let Some(texture) = app.playback.sticker(&ctx, key, path) else {
                 return false;
             };
@@ -1340,15 +1430,145 @@ fn paint_moving(
                 return false;
             };
             ui.painter().rect_filled(rect, 6.0, theme::SELECTED);
+            let (shown, uv) = picture::place(texture.size, rect);
             egui::Image::from_texture(texture)
-                .uv(picture::cover_uv(texture.size, rect.size()))
+                .uv(uv)
                 .corner_radius(CornerRadius::same(6))
-                .paint_at(ui, rect);
+                .paint_at(ui, shown);
             corner_label(ui, rect, "GIF");
             true
         }
         _ => false,
     }
+}
+
+/// Room under the "Forwarded" line.
+const FORWARDED_GAP: f32 = 3.0;
+
+/// "Forwarded" (or "Forwarded many times") with its arrow, at the top of a forwarded message,
+/// as the phone shows it.
+fn forwarded_label(ui: &Ui, m: &Message, width: f32) -> Option<Arc<Galley>> {
+    if !m.forwarded {
+        return None;
+    }
+    let text = if m.forwarded_many {
+        t!("Forwarded many times")
+    } else {
+        t!("Forwarded")
+    };
+    let mut job = LayoutJob::default();
+    let arrow = egui::TextFormat {
+        font_id: theme::icon(12.0),
+        color: theme::MUTED,
+        valign: Align::Center,
+        ..Default::default()
+    };
+    // Twice the arrow for a long chain, like the phone's double arrow.
+    let arrows = if m.forwarded_many {
+        format!("{0}{0}", glyph::FORWARD)
+    } else {
+        glyph::FORWARD.to_owned()
+    };
+    job.append(&arrows, 0.0, arrow);
+    job.append(
+        text,
+        4.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(12.5),
+            color: theme::MUTED,
+            italics: true,
+            valign: Align::Center,
+            ..Default::default()
+        },
+    );
+    job.wrap = TextWrapping::truncate_at_width(width.max(10.0));
+    Some(ui.painter().layout_job(job))
+}
+
+/// How tall a document's first page shows over its row (its top, where the title is).
+const DOC_PREVIEW_H: f32 = 150.0;
+
+/// What a document bubble shows of its first page.
+enum DocPreview {
+    /// The PDF on disk, its page drawn here (sharper than the sender's).
+    Page(std::path::PathBuf),
+    /// The page is being drawn.
+    Drawing,
+    /// The picture the sender's phone made.
+    Sent(Arc<[u8]>),
+}
+
+/// A document's first page, when there is one to show: drawn here from the downloaded PDF, or
+/// the picture the sender's phone sent with it.
+fn document_preview(app: &mut App, ui: &Ui, m: &Message) -> Option<DocPreview> {
+    let Body::Document { name, thumb, .. } = &m.body else {
+        return None;
+    };
+    let sent = thumb.clone().map(DocPreview::Sent);
+    let pdf = crate::i18n::shown(name)
+        .to_ascii_lowercase()
+        .ends_with(".pdf");
+    if !pdf {
+        return sent;
+    }
+    let key = (m.chat.clone(), m.id.clone());
+    let path = match app.media.get(&key) {
+        Some(Media::Ready(path)) => Some(path.clone()),
+        Some(_) => None,
+        None => app.thumbs.stored_file(app.demo, m),
+    };
+    let Some(path) = path else {
+        return sent;
+    };
+    match app
+        .thumbs
+        .get(ui.ctx(), &path, crate::thumbs::Kind::PagePreview)
+    {
+        crate::thumbs::Thumb::Ready(page) => Some(DocPreview::Page(page)),
+        crate::thumbs::Thumb::Making => sent.or(Some(DocPreview::Drawing)),
+        crate::thumbs::Thumb::Failed => sent,
+    }
+}
+
+fn paint_document_preview(app: &mut App, ui: &Ui, m: &Message, preview: &DocPreview, rect: Rect) {
+    use crate::ui::profile::{Crop, paint_file, top_crop};
+    let radius = CornerRadius::same(6);
+    // Pages are white: the picture is laid on white, which also shows while it loads.
+    ui.painter().rect_filled(rect, radius, Color32::WHITE);
+    match preview {
+        DocPreview::Page(page) => {
+            paint_file(app, ui, page, rect, radius, Crop::Top);
+        }
+        DocPreview::Drawing => {}
+        DocPreview::Sent(bytes) => {
+            let uri = format!("bytes://docthumb/{}/{}.jpg", m.chat, m.id);
+            app.loaded_uris.insert(uri.clone());
+            let image = egui::Image::from_bytes(uri, egui::load::Bytes::Shared(bytes.clone()));
+            if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                image.load_for_size(ui.ctx(), rect.size())
+            {
+                let uv = top_crop(texture.size.x as u32, texture.size.y as u32, rect.size());
+                egui::Image::from_texture(texture)
+                    .uv(uv)
+                    .corner_radius(radius)
+                    .paint_at(ui, rect);
+            }
+        }
+    }
+}
+
+/// Whether a message is a song or recording sent as a file (an MP3, an Ogg, a WAV...).
+fn audio_document(m: &Message) -> bool {
+    let Body::Document { name, .. } = &m.body else {
+        return false;
+    };
+    crate::docview::media_kind(std::path::Path::new(crate::i18n::shown(name).as_ref()))
+        == Some(crate::docview::MediaKind::Audio)
+}
+
+/// The round icon at the start of a row (a document's, or its play button).
+fn row_icon(row: Rect) -> Rect {
+    Rect::from_center_size(pos2(row.left() + 24.0, row.center().y), vec2(32.0, 32.0))
 }
 
 fn paint_row(app: &App, ui: &Ui, m: &Message, row: &Row, rect: Rect, outgoing: bool) {
@@ -1361,12 +1581,28 @@ fn paint_row(app: &App, ui: &Ui, m: &Message, row: &Row, rect: Rect, outgoing: b
             theme::QUOTE_IN
         },
     );
-    let icon = Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(32.0, 32.0));
+    let icon = row_icon(rect);
     ui.painter()
         .circle_filled(icon.center(), 16.0, theme::ACCENT.gamma_multiply(0.22));
     let state = app.media.get(&(m.chat.clone(), m.id.clone()));
-    let glyph = match state {
-        Some(Media::Downloading) => "…",
+    // An audio file's own player, once it was started here.
+    let player = audio_document(m)
+        .then(|| {
+            app.voice
+                .as_ref()
+                .filter(|v| v.chat == m.chat && v.id == m.id)
+                .map(|v| &v.player)
+        })
+        .flatten();
+    if player.is_some_and(|p| p.playing()) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    let glyph = match (state, player) {
+        (Some(Media::Downloading), _) => "…",
+        (_, Some(p)) if p.error().is_none() && !p.loaded() => "…",
+        (_, Some(p)) if p.playing() => glyph::PAUSE,
+        _ if audio_document(m) => glyph::PLAY,
         _ => row.glyph,
     };
     ui.painter().text(
@@ -1386,9 +1622,22 @@ fn paint_row(app: &App, ui: &Ui, m: &Message, row: &Row, rect: Rect, outgoing: b
         theme::BRIGHT,
         width,
     );
-    let detail = match state {
-        Some(Media::Downloading) => t!("Downloading…").to_owned(),
-        Some(Media::Failed(_)) => t!("Download failed, click to retry").to_owned(),
+    let detail = match (state, player) {
+        (Some(Media::Downloading), _) => t!("Downloading…").to_owned(),
+        (Some(Media::Failed(_)), _) => t!("Download failed, click to retry").to_owned(),
+        (_, Some(p)) => match p.error() {
+            Some(error) => error,
+            None if p.loaded() => {
+                let (played, total) = p.times();
+                format!(
+                    "{} / {} · {}",
+                    clock(played as u32),
+                    clock(total as u32),
+                    crate::ui::voice::speed_label(app.voice_speed)
+                )
+            }
+            None => t!("Loading…").to_owned(),
+        },
         _ => row.detail.clone(),
     };
     paint_text(
@@ -1446,7 +1695,9 @@ fn reactions_pill(app: &App, ui: &Ui, m: &Message, bubble: Rect, outgoing: bool)
     });
 }
 
-fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
+/// A message's menu. `in_chat`: its chat is on screen, so it can be replied to, edited, pinned
+/// and deleted there.
+fn message_menu(app: &mut App, ui: &mut Ui, m: &Message, in_chat: bool) {
     // A channel update takes reactions only (no replies), counted by the channel.
     if !matches!(m.body, Body::Deleted) && !crate::ui::channels::reaction_row(app, ui, m) {
         ui.horizontal(|ui| {
@@ -1477,14 +1728,24 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
         });
         ui.separator();
         let reply = crate::ui::icon_text(ui, glyph::REPLY, t!("Reply"), None, true);
-        if ui.button(reply).clicked() {
+        if in_chat && ui.button(reply).clicked() {
             // A reply is not an edit: an edit going on ends, its draft back in the box.
             app.end_edit();
             app.reply_to = Some(m.clone());
             app.focus_composer = true;
             ui.close();
         }
-        crate::ui::edits::edit_entry(app, ui, m);
+        if in_chat {
+            crate::ui::edits::edit_entry(app, ui, m);
+        }
+    }
+    // A message still on its way, or one that failed, has nothing to send on yet.
+    if m.body.forwardable() && !matches!(m.status, Status::Pending | Status::Failed) {
+        let forward = crate::ui::icon_text(ui, glyph::FORWARD, t!("Forward"), None, true);
+        if ui.button(forward).clicked() {
+            app.start_forward(vec![(m.chat.clone(), m.id.clone())], false);
+            ui.close();
+        }
     }
     let text = match &m.body {
         Body::Text(text) => Some(crate::i18n::shown(text).into_owned()),
@@ -1511,10 +1772,16 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
                 open_file(&path);
                 ui.close();
             }
-            if matches!(m.body, Body::Image { .. } | Body::Sticker { .. })
-                && ui.button(t!("Copy image")).clicked()
-            {
-                copy_image(ui.ctx(), &path);
+            let picture = matches!(m.body, Body::Image { .. } | Body::Sticker { .. })
+                || crate::docview::media_kind(&path) == Some(crate::docview::MediaKind::Picture);
+            if picture && ui.button(t!("Copy image")).clicked() {
+                // A vector sticker is no picture: its preview is.
+                let picture = if is_vector_file(&path) {
+                    crate::session::preview_path(&path)
+                } else {
+                    path.clone()
+                };
+                copy_image(ui.ctx(), &picture);
                 ui.close();
             }
             if ui.button(t!("Save as…")).clicked() {
@@ -1528,12 +1795,14 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
     }
     crate::ui::stickers::menu_entry(app, ui, m);
     // Channel updates cannot be pinned.
-    if !crate::channels::is_channel(&m.chat) {
+    if in_chat && !crate::channels::is_channel(&m.chat) {
         crate::ui::pins::menu_entry(app, ui, m);
     }
     crate::ui::voice::menu_entry(app, ui, m);
     crate::ui::starred::menu_entry(app, ui, m);
-    crate::ui::edits::delete_entry(app, ui, m);
+    if in_chat {
+        crate::ui::edits::delete_entry(app, ui, m);
+    }
     ui.separator();
     let when = Local
         .timestamp_opt(m.ts, 0)
@@ -1541,6 +1810,15 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
         .map(|t| t.format("%d/%m/%Y %H:%M").to_string())
         .unwrap_or_default();
     ui.label(RichText::new(when).size(11.5).color(theme::FAINT));
+}
+
+/// Whether a downloaded sticker is a vector one (Lottie), by its first bytes.
+fn is_vector_file(path: &std::path::Path) -> bool {
+    use std::io::Read as _;
+    let mut head = Vec::with_capacity(64);
+    std::fs::File::open(path)
+        .and_then(|file| file.take(64).read_to_end(&mut head))
+        .is_ok_and(|_| crate::playback::lottie::is_vector(&head))
 }
 
 /// Puts a downloaded picture on the clipboard, replacing whatever was copied before.
@@ -1579,6 +1857,26 @@ pub(super) fn save_as(path: &std::path::Path) {
 /// The composer's text box, which the expressions panel types emoji into.
 pub(crate) fn composer_id(chat_id: &str) -> egui::Id {
     egui::Id::unique(("composer", chat_id))
+}
+
+/// The scroll area of a message box: as tall as its text up to a third of the window, then it
+/// scrolls.
+pub(super) fn growing_box<R>(ui: &mut Ui, chat_id: &str, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let most = (ui.ctx().content_rect().height() * 0.35).clamp(100.0, 360.0);
+    // Top down: a row's layout would centre the text in all the height it may take.
+    ui.vertical(|ui| {
+        // The panel around it only has the room its last frame needed: without a minimum as
+        // tall as the maximum, the box would stay at one line for ever. Shorter text still
+        // shrinks it.
+        egui::ScrollArea::vertical()
+            .id_salt(("composer-scroll", chat_id))
+            .max_height(most)
+            .min_scrolled_height(most)
+            .stick_to_bottom(true)
+            .show(ui, contents)
+            .inner
+    })
+    .inner
 }
 
 fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
@@ -1665,49 +1963,72 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
     let mut draft = app.drafts.remove(chat_id).unwrap_or_default();
     let has_files = !editing && app.pending.contains_key(chat_id);
     let mut changed = crate::ui::formatting::shortcuts(ui, id, &mut draft);
-    ui.horizontal(|ui| {
-        crate::ui::expressions::button(app, ui, chat_id);
-        if !editing {
-            crate::ui::attach::button(app, ui);
-        }
+    ui.horizontal_top(|ui| {
+        // The buttons stay beside the box's last line while it grows, so the box goes first.
+        ui.set_min_height(40.0);
+        let start = ui.cursor().left();
+        let buttons = if editing { 1.0 } else { 2.0 };
+        ui.add_space(buttons * (38.0 + ui.spacing().item_spacing.x));
         let send_room = 46.0;
-        Frame::new()
+        let text_box = Frame::new()
             .fill(theme::INPUT)
             .corner_radius(20.0)
             .inner_margin(Margin::symmetric(14, 9))
             .show(ui, |ui| {
                 let width = ui.available_width() - send_room - 28.0;
-                egui::ScrollArea::vertical()
-                    .max_height(140.0)
-                    .min_scrolled_height(0.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        let mut layouter = crate::ui::formatting::layouter(15.0, theme::TEXT);
-                        let response = ui.add(
-                            TextEdit::multiline(&mut draft)
-                                .id(id)
-                                .layouter(&mut layouter)
-                                .hint_text(if has_files {
-                                    t!("Add a caption")
-                                } else {
-                                    t!("Type a message")
-                                })
-                                .desired_rows(1)
-                                .desired_width(width)
-                                .frame(Frame::NONE)
-                                .font(FontId::proportional(15.0)),
-                        );
-                        changed |= response.changed();
-                        response.context_menu(|ui| {
-                            changed |= crate::ui::formatting::menu(ui, id, &mut draft);
-                        });
-                        if app.focus_composer {
-                            response.request_focus();
-                            app.focus_composer = false;
-                        }
-                        crate::ui::edits::place_cursor(app, ui.ctx(), id, &draft);
+                growing_box(ui, chat_id, |ui| {
+                    let mut layouter = crate::ui::formatting::layouter(15.0, theme::TEXT);
+                    let response = ui.add(
+                        TextEdit::multiline(&mut draft)
+                            .id(id)
+                            .layouter(&mut layouter)
+                            .hint_text(if has_files {
+                                t!("Add a caption")
+                            } else {
+                                t!("Type a message")
+                            })
+                            .desired_rows(1)
+                            .desired_width(width)
+                            .frame(Frame::NONE)
+                            .font(FontId::proportional(15.0)),
+                    );
+                    changed |= response.changed();
+                    response.context_menu(|ui| {
+                        changed |= crate::ui::formatting::menu(ui, id, &mut draft);
                     });
-            });
+                    if app.focus_composer {
+                        response.request_focus();
+                        app.focus_composer = false;
+                    }
+                    crate::ui::edits::place_cursor(app, ui.ctx(), id, &draft);
+                });
+            })
+            .response
+            .rect;
+        let line = text_box.bottom() - 19.0;
+        let mut left = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("composer-left")
+                .max_rect(Rect::from_min_max(
+                    pos2(start, line - 19.0),
+                    pos2(text_box.left(), line + 19.0),
+                ))
+                .layout(egui::Layout::left_to_right(Align::Center)),
+        );
+        crate::ui::expressions::button(app, &mut left, chat_id);
+        if !editing {
+            crate::ui::attach::button(app, &mut left);
+        }
+        let mut right = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("composer-right")
+                .max_rect(Rect::from_min_size(
+                    pos2(text_box.right() + ui.spacing().item_spacing.x, line - 20.0),
+                    vec2(40.0, 40.0),
+                ))
+                .layout(egui::Layout::left_to_right(Align::Center)),
+        );
+        let ui = &mut right;
         let active = has_files || !draft.trim().is_empty();
         if !active && !editing {
             // Nothing to send: the microphone records a voice message instead.
@@ -1957,7 +2278,9 @@ pub(super) fn viewer(app: &mut App, ctx: &egui::Context) {
     }
     let video = matches!(message.body, Body::Video { .. });
     let screen = ctx.content_rect();
-    let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+    // Escape and a click outside close an open menu first.
+    let menu_open = egui::Popup::is_any_open(ctx);
+    let mut close = !menu_open && ctx.input(|i| i.key_pressed(Key::Escape));
     egui::Area::new(egui::Id::unique("viewer"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
@@ -2021,7 +2344,15 @@ pub(super) fn viewer(app: &mut App, ctx: &egui::Context) {
                     open_file(path);
                 }
             }
-            if background.clicked() {
+            // The message's menu, over the picture and around it; a video takes its own clicks.
+            let mut spot = background.clone();
+            if video && let Some(player) = ctx.read_response(egui::Id::unique("viewer-video")) {
+                spot = spot.union(player);
+            }
+            if viewer_menu(app, &spot, &message) {
+                close = true;
+            }
+            if background.clicked() && !menu_open {
                 let pointer = background.interact_pointer_pos().unwrap_or_default();
                 if !keep.iter().any(|rect| rect.contains(pointer)) {
                     close = true;
@@ -2041,6 +2372,18 @@ pub(super) fn viewer(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// The message's right-click menu in a viewer; returns whether what was picked goes on outside
+/// of it (a reply, an edit, the forward and delete dialogs).
+pub(super) fn viewer_menu(app: &mut App, spot: &egui::Response, m: &Message) -> bool {
+    // Opened from the gallery, the message box in sight is no chat's.
+    let in_chat = app.open.as_deref() == Some(m.chat.as_str()) && app.gallery.is_none();
+    let focus = std::mem::take(&mut app.focus_composer);
+    spot.context_menu(|ui| message_menu(app, ui, m, in_chat));
+    let leaves = app.focus_composer || app.forwarding.is_some() || app.edits.delete.is_some();
+    app.focus_composer |= focus;
+    leaves
+}
+
 /// A photo, as big as fits; returns where it is drawn.
 fn show_picture(
     app: &mut App,
@@ -2049,38 +2392,49 @@ fn show_picture(
     state: Option<&Media>,
     area: Rect,
 ) -> Rect {
-    let image = match state {
-        Some(Media::Ready(path)) => {
-            let uri = crate::paths::file_uri(path);
-            app.loaded_uris.insert(uri.clone());
-            Some(egui::Image::from_uri(uri))
-        }
-        _ => match &message.body {
-            Body::Image {
-                thumb: Some(bytes), ..
-            } => {
-                let uri = format!("bytes://thumb/{}/{}.jpg", message.chat, message.id);
-                Some(egui::Image::from_bytes(
-                    uri,
-                    egui::load::Bytes::Shared(bytes.clone()),
-                ))
-            }
-            _ => None,
-        },
+    let (declared, thumb) = match &message.body {
+        Body::Image {
+            width,
+            height,
+            thumb,
+            ..
+        } => (
+            (*width > 0 && *height > 0).then(|| vec2(*width as f32, *height as f32)),
+            thumb.as_ref(),
+        ),
+        _ => (None, None),
     };
-    let (w, h) = match &message.body {
-        Body::Image { width, height, .. } if *width > 0 && *height > 0 => {
-            (*width as f32, *height as f32)
-        }
-        _ => (area.width(), area.height()),
+    // Small pictures grow to twice their size at most, big ones never past their own.
+    let shown = |size: Vec2| {
+        let most = if size.x < 400.0 { 2.0 } else { 1.0 };
+        picture::contain(size, area.size(), most)
     };
-    let scale = (area.width() / w)
-        .min(area.height() / h)
-        .min(1.0f32.max(if w < 400.0 { 2.0 } else { 1.0 }));
-    let size = vec2(w * scale, h * scale);
-    let picture = Rect::from_center_size(area.center(), size);
-    if let Some(image) = image {
-        image.paint_at(ui, picture);
+    // Until the file is decoded: what the message says, else the thumbnail's shape.
+    let expected = declared.map(shown).unwrap_or_else(|| {
+        let size = thumb
+            .and_then(|bytes| picture_size(bytes))
+            .map_or(vec2(4.0, 3.0), |(w, h)| vec2(w as f32, h as f32));
+        picture::contain(size, area.size(), f32::INFINITY)
+    });
+    let mut picture = Rect::from_center_size(area.center(), expected);
+    let mut drawn = false;
+    if let Some(Media::Ready(path)) = state {
+        let uri = crate::paths::file_uri(path);
+        app.loaded_uris.insert(uri.clone());
+        if let Ok(egui::load::TexturePoll::Ready { texture }) =
+            egui::Image::from_uri(uri).load_for_size(ui.ctx(), expected)
+        {
+            // The file's own shape, whatever its message said.
+            picture = Rect::from_center_size(area.center(), shown(texture.size));
+            egui::Image::from_texture(texture).paint_at(ui, picture);
+            drawn = true;
+        }
+    }
+    if !drawn && let Some(bytes) = thumb {
+        let uri = format!("bytes://thumb/{}/{}.jpg", message.chat, message.id);
+        app.loaded_uris.insert(uri.clone());
+        let image = egui::Image::from_bytes(uri, egui::load::Bytes::Shared(bytes.clone()));
+        picture::paint_whole(ui, &image, picture, CornerRadius::ZERO);
     }
     if matches!(state, Some(Media::Downloading) | None) {
         ui.painter().text(
@@ -2106,9 +2460,23 @@ fn show_video(
     let Body::Video { thumb, gif, .. } = &message.body else {
         return Vec::new();
     };
-    let gif = *gif;
-    let ctx = ui.ctx().clone();
     let key = (message.chat.clone(), message.id.clone());
+    play_video(app, ui, &key, state, thumb.as_ref(), *gif, area)
+}
+
+/// The video of the message `key` (its file's download is `state`) playing in `area`, its
+/// controls under it: a video message's, or a video sent as a document. Returns where they are
+/// drawn.
+pub(super) fn play_video(
+    app: &mut App,
+    ui: &mut Ui,
+    key: &(String, String),
+    state: Option<&Media>,
+    thumb: Option<&Arc<[u8]>>,
+    gif: bool,
+    area: Rect,
+) -> Vec<Rect> {
+    let ctx = ui.ctx().clone();
     let player = match state {
         Some(Media::Ready(path)) => {
             // Never decoded bigger than the screen can show (nor than a texture can hold).
@@ -2120,12 +2488,12 @@ fn show_video(
                 screen.x.min(limit).max(64.0) as u32,
                 screen.y.min(limit).max(64.0) as u32,
             ];
-            Some(app.playback.viewer(&ctx, &key, path, gif, max_size))
+            Some(app.playback.viewer(&ctx, key, path, gif, max_size))
         }
         _ => None,
     };
     let thumb_size = thumb
-        .as_deref()
+        .map(|bytes| &bytes[..])
         .and_then(picture_size)
         .map(|(w, h)| vec2(w as f32, h as f32));
     let size = player
@@ -2138,7 +2506,7 @@ fn show_video(
         Some(texture) => egui::Image::from_texture(texture).paint_at(ui, rect),
         None => match thumb {
             Some(bytes) => {
-                let uri = format!("bytes://thumb/{}/{}.jpg", message.chat, message.id);
+                let uri = format!("bytes://thumb/{}/{}.jpg", key.0, key.1);
                 egui::Image::from_bytes(uri, egui::load::Bytes::Shared(bytes.clone()))
                     .paint_at(ui, rect);
             }
@@ -2217,4 +2585,50 @@ fn show_video(
         app.playback.volume = volume;
     }
     keep
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ui::chat::*;
+    use crate::ui::tests::Window;
+
+    #[test]
+    fn the_message_box_grows_with_its_text_up_to_a_limit() {
+        let mut window = Window::demo();
+        let chat = window.app.open.clone().expect("a chat is open");
+        let mut height = |lines: usize| {
+            let draft = vec!["line"; lines].join("\n");
+            window.app.drafts.insert(chat.clone(), draft);
+            for _ in 0..4 {
+                window.frame(Vec::new());
+            }
+            // The part of the text that shows.
+            window
+                .ctx
+                .read_response(composer_id(&chat))
+                .expect("the box was drawn")
+                .interact_rect
+                .height()
+        };
+        let (one, five, many, more) = (height(1), height(5), height(60), height(90));
+        assert!(one < 30.0, "one line: {one}");
+        assert!(five > one + 50.0, "{one} -> {five}");
+        assert!(many > five, "{five} -> {many}");
+        assert_eq!(many, more, "scrolls from there on");
+        assert_eq!(height(1), one, "shrinks back");
+    }
+
+    #[test]
+    fn a_photo_without_its_size_takes_its_thumbnails_shape() {
+        let mut thumb = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(54, 96)
+            .write_to(&mut thumb, image::ImageFormat::Jpeg)
+            .unwrap();
+        let thumb = thumb.into_inner();
+        assert_eq!(photo_size(0, 0, Some(&thumb)), Some((54, 96)));
+        assert_eq!(photo_size(1600, 1200, Some(&thumb)), Some((1600, 1200)));
+        assert_eq!(photo_size(0, 0, None), None);
+        let box_size = fit(54, 96, 312.0, 330.0);
+        assert!((box_size.x / box_size.y - 54.0 / 96.0).abs() < 0.001);
+    }
 }

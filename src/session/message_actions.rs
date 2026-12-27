@@ -1,13 +1,15 @@
 //! What the window does to stored messages: starring and unstarring (app state, so the phone
 //! follows, and the phone's own stars and history sync's applied here), deleting for me (here and
 //! on the phone, both ways), editing ours and deleting for everyone (ours, or a member's in a
-//! group we admin), and forwarding (each file uploaded again, never sent by its old media
-//! reference).
+//! group we admin), and forwarding (texts, photos, videos, GIFs, audio and voice messages,
+//! documents, stickers with their sound, locations and contacts; each file uploaded again, never
+//! sent by its old media reference).
 
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::types::message::AddressingMode;
 use whatsapp_rust::waproto::whatsapp as wa;
 use whatsapp_rust::{GroupMetadata, GroupParticipant};
@@ -15,6 +17,21 @@ use whatsapp_rust::{GroupMetadata, GroupParticipant};
 use crate::model::{Body, ChatId, ChatKind, Message};
 use crate::paths;
 use crate::session::{Event, Ingest, Upload, media_dir};
+
+/// Puts a fresh upload's reference on a media message (photo, audio, sticker...), in place of
+/// the one it came with: a forward never sends an old reference, which may have expired.
+macro_rules! fresh_reference {
+    ($media:expr, $upload:expr) => {{
+        let upload = &$upload;
+        $media.url = Some(upload.url.clone());
+        $media.direct_path = Some(upload.direct_path.clone());
+        $media.media_key = Some(upload.media_key.to_vec());
+        $media.file_sha256 = Some(upload.file_sha256.to_vec());
+        $media.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+        $media.file_length = Some(upload.file_length);
+        $media.media_key_timestamp = Some(upload.media_key_timestamp);
+    }};
+}
 
 /// What the window asks of stored messages.
 #[derive(Debug)]
@@ -381,8 +398,10 @@ impl Ingest {
         }
     }
 
-    /// The message a forward sends: a file uploaded again (with its caption), or the text with
-    /// its link preview, marked forwarded.
+    /// The message a forward sends, marked forwarded: a photo, video or document uploaded again
+    /// (with its caption), the text with its link preview, an audio or a sticker uploaded again
+    /// as it came (a voice message stays one, a sticker keeps its sound), a location or a
+    /// contact as they are.
     async fn forwardable(&self, client: &Client, chat: &str, id: &str) -> Result<wa::Message> {
         let stored = self
             .db
@@ -392,6 +411,11 @@ impl Ingest {
             .db
             .raw(chat, id)?
             .context(said!("the message is not here"))?;
+        anyhow::ensure!(
+            stored.body.forwardable() && !raw.is_view_once(),
+            said!("this message cannot be forwarded")
+        );
+        let base = raw.get_base_message();
         let mut message = match &stored.body {
             Body::Image { caption, .. }
             | Body::Video { caption, .. }
@@ -415,34 +439,125 @@ impl Ingest {
             Body::Text(text) if stored.edited => {
                 wa::Message::text(crate::i18n::written(text).into_owned())
             }
-            Body::Text(_) => {
-                let base = raw.get_base_message();
-                match base.extended_text_message.as_option() {
-                    Some(text) => {
-                        let mut text = text.clone();
-                        text.context_info = MessageField::none();
-                        let mut message = wa::Message::default();
-                        message.extended_text_message = MessageField::some(text);
-                        message
-                    }
-                    None => wa::Message::text(base.conversation.clone().unwrap_or_default()),
+            Body::Text(_) => match base.extended_text_message.as_option() {
+                Some(text) => {
+                    let mut text = text.clone();
+                    text.context_info = MessageField::none();
+                    let mut message = wa::Message::default();
+                    message.extended_text_message = MessageField::some(text);
+                    message
                 }
+                None => wa::Message::text(base.conversation.clone().unwrap_or_default()),
+            },
+            Body::Audio { .. } => {
+                let mut audio = base
+                    .audio_message
+                    .as_option()
+                    .context(said!("this message cannot be forwarded"))?
+                    .clone();
+                let path = self.download(client, chat, id).await?;
+                let upload = upload_file(client, &path, MediaType::Audio).await?;
+                fresh_reference!(audio, upload);
+                audio.streaming_sidecar = upload.streaming_sidecar.clone();
+                audio.context_info = MessageField::none();
+                let mut message = wa::Message::default();
+                message.audio_message = MessageField::some(audio);
+                message
+            }
+            Body::Sticker { sound, .. } => {
+                let original = base
+                    .sticker_message
+                    .as_option()
+                    .context(said!("this message cannot be forwarded"))?;
+                let path = self.download(client, chat, id).await?;
+                let upload = upload_file(client, &path, MediaType::Sticker).await?;
+                let mut sticker = original.clone();
+                fresh_reference!(sticker, upload);
+                sticker.context_info = MessageField::some(forwarded(&raw));
+                sticker.audio = None;
+                let mut message = wa::Message::default();
+                message.sticker_message = MessageField::some(sticker);
+                // The sound goes up again too, and the sticker inside its wrapper keeps the
+                // forwarded mark (set above: the wrapper has no context of its own).
+                if *sound && let Some(original) = crate::stickers::sound_of(original) {
+                    let sound_path = self.sticker_sound(client, chat, id).await?;
+                    let upload = upload_file(client, &sound_path, MediaType::Audio).await?;
+                    let mut audio = original.clone();
+                    fresh_reference!(audio, upload);
+                    audio.streaming_sidecar = upload.streaming_sidecar.clone();
+                    audio.context_info = MessageField::none();
+                    message = crate::stickers::with_sound(message, audio);
+                }
+                return Ok(message);
+            }
+            Body::Location { .. } => {
+                let mut location = match (
+                    base.location_message.as_option(),
+                    base.live_location_message.as_option(),
+                ) {
+                    (Some(location), _) => location.clone(),
+                    // A live location goes on as where it was last.
+                    (None, Some(live)) => {
+                        let mut location = wa::message::LocationMessage::default();
+                        location.degrees_latitude = live.degrees_latitude;
+                        location.degrees_longitude = live.degrees_longitude;
+                        location
+                    }
+                    (None, None) => anyhow::bail!(said!("this message cannot be forwarded")),
+                };
+                location.context_info = MessageField::none();
+                let mut message = wa::Message::default();
+                message.location_message = MessageField::some(location);
+                message
+            }
+            Body::Contact { .. } => {
+                let mut message = wa::Message::default();
+                if let Some(contact) = base.contact_message.as_option() {
+                    let mut contact = contact.clone();
+                    contact.context_info = MessageField::none();
+                    message.contact_message = MessageField::some(contact);
+                } else if let Some(contacts) = base.contacts_array_message.as_option() {
+                    let mut contacts = contacts.clone();
+                    contacts.context_info = MessageField::none();
+                    message.contacts_array_message = MessageField::some(contacts);
+                } else {
+                    anyhow::bail!(said!("this message cannot be forwarded"));
+                }
+                message
             }
             _ => anyhow::bail!(said!("this message cannot be forwarded")),
         };
-        let score = raw
-            .get_base_message()
-            .extended_text_message
-            .as_option()
-            .and_then(|text| text.context_info.as_option())
-            .and_then(|context| context.forwarding_score)
-            .unwrap_or(0);
-        let mut context = wa::ContextInfo::default();
-        context.is_forwarded = Some(true);
-        context.forwarding_score = Some(score.saturating_add(1));
-        message.set_context_info(context);
+        message.set_context_info(forwarded(&raw));
         Ok(message)
     }
+}
+
+/// Uploads a downloaded file again, as `kind`.
+async fn upload_file(
+    client: &Client,
+    path: &std::path::Path,
+    kind: MediaType,
+) -> Result<whatsapp_rust::upload::UploadResponse> {
+    let data = tokio::fs::read(path).await.with_context(|| {
+        let file = path.display();
+        said!("read {file}", file = file)
+    })?;
+    client
+        .upload(data, kind, Default::default())
+        .await
+        .context(crate::session::said_upload())
+}
+
+/// The context a forward carries: marked forwarded, one more time than the message was.
+fn forwarded(raw: &wa::Message) -> wa::ContextInfo {
+    let score = raw
+        .context_info()
+        .and_then(|context| context.forwarding_score)
+        .unwrap_or(0);
+    let mut context = wa::ContextInfo::default();
+    context.is_forwarded = Some(true);
+    context.forwarding_score = Some(score.saturating_add(1));
+    context
 }
 
 /// Whether one of a group's members is us, by number or by LID.

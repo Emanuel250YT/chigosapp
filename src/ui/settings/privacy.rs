@@ -487,11 +487,13 @@ pub fn event(app: &mut App, event: SettingsEvent) {
         SettingsEvent::Privacy(privacy) => {
             page.saving.clear();
             page.privacy = Some(*privacy);
+            // `app.blocked` has its own answer: here a list not read looks empty.
         }
         SettingsEvent::Blocked(blocked) => {
             if let Some(privacy) = &mut page.privacy {
-                privacy.blocked = blocked;
+                privacy.blocked = blocked.clone();
             }
+            app.blocked = blocked;
         }
         SettingsEvent::Saved { what, result } => {
             if let Saved::Privacy(setting, _) = what {
@@ -500,6 +502,12 @@ pub fn event(app: &mut App, event: SettingsEvent) {
             if let (Saved::LinkPreviews(on), Err(_)) = (what, &result) {
                 crate::settings::change(|s| s.link_previews = !on);
             }
+            match (what, &result) {
+                (Saved::Block, Ok(())) => app.notify(t!("Contact blocked")),
+                (Saved::Unblock, Ok(())) => app.notify(t!("Contact unblocked")),
+                _ => {}
+            }
+            let page = &mut app.settings_view.privacy;
             if result.is_err() {
                 // Show what the server has again.
                 page.asked = false;

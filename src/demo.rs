@@ -55,6 +55,17 @@ fn text(body: &str) -> wa::Message {
     wa::Message::text(body)
 }
 
+/// A message as someone forwarded it, `score` forwards down the chain ("Forwarded many times"
+/// from five on).
+fn forwarded(mut message: wa::Message, score: u32) -> wa::Message {
+    use whatsapp_rust::prelude::MessageExt;
+    let mut context = message.context_info().cloned().unwrap_or_default();
+    context.is_forwarded = Some(true);
+    context.forwarding_score = Some(score);
+    message.set_context_info(context);
+    message
+}
+
 fn reply(body: &str, quoted_id: &str, quoted_sender: &str, quoted_text: &str) -> wa::Message {
     let mut context = wa::ContextInfo::default();
     context.stanza_id = Some(quoted_id.to_owned());
@@ -383,6 +394,13 @@ pub fn fill(db: &Db) {
         put(
             ANA,
             ANA,
+            minutes(96),
+            forwarded(text("Miércoles 2x1 en el cine de la peatonal 🍿"), 1),
+            Status::Read,
+        )?;
+        put(
+            ANA,
+            ANA,
             minutes(95),
             text("Che, ¿al final vamos el sábado?"),
             Status::Read,
@@ -478,6 +496,16 @@ pub fn fill(db: &Db) {
         )?;
         put(
             FUTBOL,
+            LEO,
+            minutes(8),
+            forwarded(
+                text("⚠️ Corte de luz programado el jueves de 19 a 22 en la zona del club"),
+                7,
+            ),
+            Status::None,
+        )?;
+        put(
+            FUTBOL,
             JUAN,
             minutes(8),
             text("Llevo la pelota nueva"),
@@ -560,6 +588,13 @@ pub fn fill(db: &Db) {
             LEO,
             minutes(144),
             document(docs::BUDGET, 18_400),
+            Status::None,
+        )?;
+        put(
+            TRABAJO,
+            JUAN,
+            minutes(142),
+            document(docs::RECORDING, 192_044),
             Status::None,
         )?;
         put(
@@ -890,7 +925,8 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
     let open = match chat {
         Some("group") => FUTBOL,
         Some(
-            "docs" | "pdf" | "pdf-broken" | "textfile" | "file" | "formatting" | "shared-docs",
+            "docs" | "pdf" | "pdf-broken" | "textfile" | "audiofile" | "file" | "formatting"
+            | "shared-docs",
         ) => TRABAJO,
         Some("voice" | "voice-record" | "voice-transcript" | "voice-model") => MAMA,
         Some("voice-group") => FUTBOL,
@@ -916,9 +952,17 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         Some(scene @ ("attach-menu" | "contact-picker" | "location")) => {
             crate::ui::attach::demo(app, scene)
         }
-        Some(scene @ ("pdf" | "pdf-broken" | "textfile" | "file")) => docs::open(app, scene),
+        Some(scene @ ("pdf" | "pdf-broken" | "textfile" | "audiofile" | "file")) => {
+            docs::open(app, scene)
+        }
         Some(scene @ ("message-menu" | "edit" | "delete" | "reply")) => {
             crate::ui::edits::demo(app, scene)
+        }
+        Some("long-draft") => {
+            let lines: Vec<String> = (1..=8)
+                .map(|n| format!("{n}. Cosas para el finde"))
+                .collect();
+            app.drafts.insert(ANA.to_owned(), lines.join("\n"));
         }
         Some("formatting") => {
             app.drafts.insert(
@@ -930,8 +974,12 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         Some("search") => search(app, ctx),
         Some("shared" | "shared-links") => old_media(app),
         Some("shared-docs") => docs::download_report(app),
-        Some(scene @ ("chat-menu" | "chat-delete" | "chat-exit")) => {
-            let chat = if scene == "chat-delete" { ANA } else { FUTBOL };
+        Some(scene @ ("chat-menu" | "chat-delete" | "chat-exit" | "chat-block")) => {
+            let chat = if matches!(scene, "chat-delete" | "chat-block") {
+                ANA
+            } else {
+                FUTBOL
+            };
             crate::ui::chat_menu::demo(app, scene, chat);
         }
         Some(scene @ ("lists" | "list" | "list-editor")) => crate::ui::lists::demo(app, scene),

@@ -56,7 +56,8 @@ pub enum Kind {
 }
 
 /// Whether a stored message (as `Db::raw` gives it) is a photo or a sticker to keep on disk.
-/// View-once media never is, nor animated stickers drawn from vectors (no picture to keep).
+/// View-once media never is. Vector (Lottie) stickers are kept too: a frame of theirs is their
+/// preview (see `crate::session::sticker_preview_png`).
 pub fn kind_of(raw: &wa::Message) -> Option<Kind> {
     if raw.is_view_once() {
         return None;
@@ -69,10 +70,7 @@ pub fn kind_of(raw: &wa::Message) -> Option<Kind> {
     if base.video_message.is_set() || base.audio_message.is_set() {
         return None;
     }
-    let sticker = base.sticker_message.as_option()?;
-    let vector =
-        sticker.is_lottie == Some(true) || sticker.mimetype.as_deref() == Some("application/was");
-    (!vector).then_some(Kind::Sticker)
+    base.sticker_message.as_option().map(|_| Kind::Sticker)
 }
 
 /// A photo or sticker for the queue.
@@ -510,8 +508,8 @@ mod tests {
     fn only_photos_and_stickers_are_kept_and_never_view_once_ones() {
         assert_eq!(kind_of(&photo()), Some(Kind::Photo));
         assert_eq!(kind_of(&sticker(false)), Some(Kind::Sticker));
-        // Animated vector stickers have no picture to keep.
-        assert_eq!(kind_of(&sticker(true)), None);
+        // Vector stickers keep a frame as their preview.
+        assert_eq!(kind_of(&sticker(true)), Some(Kind::Sticker));
         assert_eq!(kind_of(&video()), None);
         assert_eq!(kind_of(&voice()), None);
         assert_eq!(kind_of(&document()), None);
@@ -568,6 +566,7 @@ mod tests {
             ids,
             [
                 ("NEWEST", Kind::Photo),
+                ("LOTTIE", Kind::Sticker),
                 ("STICKER", Kind::Sticker),
                 ("PHOTO", Kind::Photo),
                 ("EDGE", Kind::Sticker),

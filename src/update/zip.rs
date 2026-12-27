@@ -25,6 +25,11 @@ fn u32_at(data: &[u8], at: usize) -> anyhow::Result<u32> {
 
 /// The file called `name` (in any folder, any case) from `zip`.
 pub fn extract(zip: &[u8], name: &str) -> anyhow::Result<Vec<u8>> {
+    extract_at_most(zip, name, MOST_BYTES)
+}
+
+/// [`extract`], refusing a file of more than `most` bytes (packed or not) before unpacking it.
+pub fn extract_at_most(zip: &[u8], name: &str, most: usize) -> anyhow::Result<Vec<u8>> {
     const END: u32 = 0x0605_4b50;
     const ENTRY: u32 = 0x0201_4b50;
     const LOCAL: u32 = 0x0403_4b50;
@@ -57,7 +62,7 @@ pub fn extract(zip: &[u8], name: &str) -> anyhow::Result<Vec<u8>> {
         if !file.eq_ignore_ascii_case(name) {
             continue;
         }
-        if size > MOST_BYTES || packed > MOST_BYTES {
+        if size > most || packed > most {
             bail!("{name} in the zip is {size} bytes");
         }
         if u32_at(zip, local)? != LOCAL {

@@ -109,8 +109,6 @@ pub struct Gallery {
     /// Select mode, and what is picked in it (in the order picked).
     pub selecting: bool,
     pub picked: Vec<Picked>,
-    /// The chats to forward the picked messages to, while that dialog is open.
-    pub forward: Option<Forward>,
     /// "Delete for me?" is asked.
     pub confirm_delete: bool,
     /// Files waiting for their download before they are saved into a folder.
@@ -120,13 +118,6 @@ pub struct Gallery {
     pub last_frame: u64,
     requests: Option<Sender<Request>>,
     replies: Option<Receiver<Reply>>,
-}
-
-/// The forward dialog: the chats picked to send to, and the search over them.
-#[derive(Default)]
-pub struct Forward {
-    pub chosen: Vec<ChatId>,
-    pub search: String,
 }
 
 impl Gallery {
@@ -141,7 +132,6 @@ impl Gallery {
             sorting: false,
             selecting: false,
             picked: Vec::new(),
-            forward: None,
             confirm_delete: false,
             saving: Vec::new(),
             last_frame: 0,
@@ -205,7 +195,6 @@ impl Gallery {
     pub fn stop_selecting(&mut self) {
         self.selecting = false;
         self.picked.clear();
-        self.forward = None;
         self.confirm_delete = false;
     }
 
@@ -523,26 +512,6 @@ impl App {
             }
             self.send(Command::Messages(MessageCommand::DeleteForMe { chat, ids }));
         }
-    }
-
-    /// Forwards the picked messages to the chats chosen in the forward dialog.
-    pub fn forward_picked(&mut self) {
-        let Some(gallery) = self.gallery.as_mut() else {
-            return;
-        };
-        let Some(forward) = gallery.forward.take() else {
-            return;
-        };
-        let items = std::mem::take(&mut gallery.picked);
-        gallery.stop_selecting();
-        if forward.chosen.is_empty() || items.is_empty() {
-            return;
-        }
-        self.send(Command::Messages(MessageCommand::Forward {
-            targets: forward.chosen,
-            items,
-        }));
-        self.notify(t!("Forwarding…"));
     }
 }
 

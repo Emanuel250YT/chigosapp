@@ -929,16 +929,15 @@ fn pill(ui: &Ui, center: Pos2, text: &str) {
         .galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
 }
 
-/// The status's own thumbnail, stretched to its picture's place, while the file downloads.
+/// The status's own thumbnail in its picture's place, while the file downloads.
 fn thumbnail(ui: &Ui, update: &Update, rect: Rect) {
     match &update.thumb {
         Some(bytes) => {
-            egui::Image::from_bytes(
+            let image = egui::Image::from_bytes(
                 bytes_uri("status-thumb", bytes),
                 egui::load::Bytes::Shared(bytes.clone()),
-            )
-            .show_loading_spinner(false)
-            .paint_at(ui, rect);
+            );
+            picture::paint_whole(ui, &image, rect, egui::CornerRadius::ZERO);
         }
         None => {
             ui.painter().rect_filled(rect, 0.0, theme::SELECTED);

@@ -97,6 +97,35 @@ fn answers(window: isize, within: Duration) -> bool {
 /// Writes the stacks of every thread (no heap) into `dir`; returns the file.
 #[cfg(windows)]
 fn dump(dir: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
+    use windows::Win32::Foundation::ERROR_BAD_LENGTH;
+    use windows::core::HRESULT;
+
+    /// Windows fails with "bad length" when a library loads or unloads while it lists them:
+    /// trying again is what it asks for.
+    const TRIES: usize = 10;
+
+    let name = format!("hang-{}.dmp", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+    let path = dir.join(name);
+    let mut tries = 1;
+    loop {
+        match write_dump(&std::fs::File::create(&path)?) {
+            Ok(()) => return Ok(path),
+            Err(error)
+                if tries < TRIES && error.code() == HRESULT::from_win32(ERROR_BAD_LENGTH.0) =>
+            {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(error.into());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_dump(file: &std::fs::File) -> windows::core::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Diagnostics::Debug::{
@@ -104,9 +133,6 @@ fn dump(dir: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
 
-    let name = format!("hang-{}.dmp", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-    let path = dir.join(name);
-    let file = std::fs::File::create(&path)?;
     unsafe {
         MiniDumpWriteDump(
             GetCurrentProcess(),
@@ -116,9 +142,8 @@ fn dump(dir: &std::path::Path) -> anyhow::Result<std::path::PathBuf> {
             None,
             None,
             None,
-        )?;
+        )
     }
-    Ok(path)
 }
 
 #[cfg(all(test, windows))]

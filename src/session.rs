@@ -102,6 +102,13 @@ pub enum Command {
         chat: ChatId,
         messages: Vec<(String, String)>,
     },
+    /// A voice message someone sent us was played here: the played receipt goes to them (or
+    /// only to our own devices when read receipts are off), and it shows as played.
+    MarkPlayed {
+        chat: ChatId,
+        id: String,
+        sender: String,
+    },
     /// Something from the chat list's menu: pin, archive, mute, clear, delete, exit.
     ChatAction {
         chat: ChatId,
@@ -185,6 +192,7 @@ impl Command {
                 | Command::Subscribe(_)
                 | Command::Available(_)
                 | Command::MarkRead { .. }
+                | Command::MarkPlayed { .. }
                 | Command::Profile(_)
                 | Command::MyProfile
                 | Command::FetchSticker(_)
@@ -368,7 +376,7 @@ impl Out {
 }
 
 /// The upload step of an error, a common one.
-fn said_upload() -> Said {
+pub(super) fn said_upload() -> Said {
     said!("upload")
 }
 
@@ -462,6 +470,27 @@ impl MediaFile {
             }
             _ => return None,
         })
+    }
+}
+
+/// The extension an audio message's file gets from its type: voice notes and most audio are Ogg
+/// Opus, but a song or a recording shared from another app may be MP3, AAC (M4A), WAV or AMR.
+fn audio_extension(mimetype: Option<&str>) -> &'static str {
+    let mimetype = mimetype
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match mimetype.as_str() {
+        "audio/mpeg" | "audio/mp3" | "audio/mpeg3" => "mp3",
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
+        "audio/aac" | "audio/aacp" | "audio/x-aac" => "aac",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "audio/amr" | "audio/3gpp" => "amr",
+        "audio/flac" | "audio/x-flac" => "flac",
+        _ => "ogg",
     }
 }
 
@@ -1494,7 +1523,30 @@ impl Ingest {
             ReceiptType::Read => Status::Read,
             ReceiptType::Played => Status::Played,
             ReceiptType::ReadSelf | ReceiptType::PlayedSelf => {
+                // Played on the phone (or another device of ours): those voice messages show
+                // as played here too.
+                let played: Vec<String> = if matches!(receipt.r#type, ReceiptType::PlayedSelf) {
+                    self.db
+                        .write(|b| {
+                            let mut changed = Vec::new();
+                            for id in &receipt.message_ids {
+                                if b.raise_status(&chat, id.as_str(), Status::Played)? {
+                                    changed.push(id.to_string());
+                                }
+                            }
+                            Ok(changed)
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let _ = self.db.write(|b| b.clear_unread(&chat));
+                for id in played {
+                    self.out.send(Event::Changed {
+                        chat: chat.clone(),
+                        id,
+                    });
+                }
                 self.out.send(Event::ChatChanged);
                 return;
             }
@@ -1754,6 +1806,32 @@ impl Ingest {
                         .await
                         .context("read receipt")?;
                 }
+                Ok(())
+            }
+            Command::MarkPlayed { chat, id, sender } => {
+                // Shown played at once, whatever the receipt does.
+                if self
+                    .db
+                    .write(|b| b.raise_status(&chat, &id, Status::Played))?
+                {
+                    self.out.send(Event::Changed {
+                        chat: chat.clone(),
+                        id: id.clone(),
+                    });
+                }
+                if ChatKind::of(&chat) == ChatKind::Channel {
+                    return Ok(());
+                }
+                let jid: Jid = chat.parse().context("chat id")?;
+                let sender: Option<Jid> = if ChatKind::of(&chat) == ChatKind::Group {
+                    sender.parse().ok()
+                } else {
+                    None
+                };
+                client
+                    .mark_as_played(&jid, sender.as_ref(), &[id.as_str()])
+                    .await
+                    .context("played receipt")?;
                 Ok(())
             }
             Command::Typing { chat, typing } => {
@@ -2174,6 +2252,7 @@ impl Ingest {
             } else {
                 to_jpeg(&data)?
             };
+            let size = crate::playback::picture::dimensions(&data);
             let upload = client
                 .upload(data, MediaType::Image, Default::default())
                 .await
@@ -2182,7 +2261,15 @@ impl Ingest {
             options.caption = caption;
             options.mimetype = Some("image/jpeg".to_owned());
             options.jpeg_thumbnail = thumbnail;
-            return Ok(media::image_message(upload, options));
+            let mut message = media::image_message(upload, options);
+            // Without its size every app has to guess the photo's shape until it downloads.
+            if let (Some(image), Some((width, height))) =
+                (message.image_message.as_option_mut(), size)
+            {
+                image.width = Some(width);
+                image.height = Some(height);
+            }
+            return Ok(message);
         }
         if !document && VIDEOS.contains(&extension.as_str()) {
             // Length, size and a thumbnail, read with Media Foundation off the async threads.
@@ -2281,8 +2368,12 @@ impl Ingest {
             (MediaFile::Named("jpg"), Some(PHOTO_PREVIEW))
         } else if base.video_message.is_set() || base.ptv_message.is_set() {
             (MediaFile::Named("mp4"), None)
-        } else if base.audio_message.as_option().is_some() {
-            (MediaFile::Named("ogg"), None)
+        } else if let Some(audio) = base.audio_message.as_option() {
+            // Named for what it is: players (and the Linux opener's checks) go by the name.
+            (
+                MediaFile::Named(audio_extension(audio.mimetype.as_deref())),
+                None,
+            )
         } else if base.sticker_message.as_option().is_some() {
             (MediaFile::Named("webp"), Some(STICKER_PREVIEW))
         } else if let Some(doc) = base.document_message.as_option() {
@@ -2328,10 +2419,16 @@ impl Ingest {
             .download_stored(client, chat, id, &raw, recovery)
             .await?;
         // Pictures are decoded for their preview first: one that cannot be leaves no file.
+        // A sticker may be a vector one (Lottie): its preview is one of its frames.
+        let sticker = base.sticker_message.is_set();
         let (bytes, preview) = match preview_side {
             Some(side) => {
                 let (bytes, preview) = tokio::task::spawn_blocking(move || {
-                    let preview = preview_png(&bytes, side);
+                    let preview = if sticker {
+                        sticker_preview_png(&bytes, side)
+                    } else {
+                        preview_png(&bytes, side)
+                    };
                     (bytes, preview)
                 })
                 .await?;
@@ -2711,6 +2808,15 @@ pub(crate) fn preview_png(bytes: &[u8], side: u32) -> Result<Vec<u8>> {
     Ok(png.into_inner())
 }
 
+/// [`preview_png`] for a sticker, which may also be a vector one (WhatsApp's `.was`, Lottie): a
+/// frame of it is drawn.
+pub(crate) fn sticker_preview_png(bytes: &[u8], side: u32) -> Result<Vec<u8>> {
+    if crate::playback::lottie::is_vector(&bytes[..bytes.len().min(64)]) {
+        return crate::playback::lottie::still_png(bytes, side).map_err(anyhow::Error::msg);
+    }
+    preview_png(bytes, side)
+}
+
 /// The step of keeping a picture's preview, for an error.
 fn said_save_preview() -> Said {
     said!("save preview")
@@ -2919,7 +3025,7 @@ fn mime_of(extension: &str) -> &'static str {
 
 /// A small JPEG preview, like the one phones attach, so the photo shows before it downloads.
 fn thumbnail(data: &[u8]) -> Option<Vec<u8>> {
-    let image = image::load_from_memory(data).ok()?;
+    let image = crate::playback::picture::decode_own(data).ok()?;
     let small = image.thumbnail(96, 96).to_rgb8();
     let mut out = std::io::Cursor::new(Vec::new());
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 60)
@@ -2929,7 +3035,7 @@ fn thumbnail(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn to_jpeg(data: &[u8]) -> Result<Vec<u8>> {
-    let picture = image::load_from_memory(data).context(said_decode_picture())?;
+    let picture = crate::playback::picture::decode_own(data).context(said_decode_picture())?;
     encode_jpeg(&picture)
 }
 
@@ -2940,7 +3046,7 @@ fn said_decode_picture() -> Said {
 
 /// A profile photo: the picture's centre square at most 640 px wide, as the phone sends it.
 fn profile_jpeg(data: &[u8]) -> Result<Vec<u8>> {
-    let picture = image::load_from_memory(data).context(said_decode_picture())?;
+    let picture = crate::playback::picture::decode_own(data).context(said_decode_picture())?;
     let side = picture.width().min(picture.height());
     anyhow::ensure!(side > 0, said!("the picture is empty"));
     let square = picture.crop_imm(
@@ -3173,6 +3279,7 @@ mod tests {
             reactions: Vec::new(),
             edited: false,
             forwarded: false,
+            forwarded_many: false,
             mentions: Vec::new(),
             link: None,
         };
@@ -3243,6 +3350,17 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("timed out"));
+    }
+
+    #[test]
+    fn audio_files_are_named_for_their_type() {
+        use super::audio_extension;
+        assert_eq!(audio_extension(Some("audio/ogg; codecs=opus")), "ogg");
+        assert_eq!(audio_extension(Some("audio/mpeg")), "mp3");
+        assert_eq!(audio_extension(Some("audio/mp4")), "m4a");
+        assert_eq!(audio_extension(Some("Audio/AAC")), "aac");
+        assert_eq!(audio_extension(Some("audio/wav")), "wav");
+        assert_eq!(audio_extension(None), "ogg");
     }
 
     #[test]

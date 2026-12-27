@@ -1,5 +1,7 @@
-//! Animated stickers (animated WebP): every frame decoded once, small (stickers are drawn at
-//! 150 points), on a background thread; while drawn, one texture gets each frame in turn.
+//! Animated stickers (animated WebP, and Lottie vector stickers through `lottie`): every frame
+//! decoded once, small (stickers are drawn at 150 points), on a background thread; while drawn,
+//! one texture gets each frame in turn. Whether a sticker moves is read from its file: many
+//! senders never set the message's "animated" flag.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -17,6 +19,10 @@ use crate::playback::pacing::{frame_at, frame_delay};
 pub const SIDE: u32 = 192;
 /// Decoded frames of one sticker stop here; the rest is dropped and it loops early.
 const MAX_BYTES: usize = 16 << 20;
+/// A vector sticker is drawn less often instead, to fit in this.
+const MAX_VECTOR_BYTES: usize = 8 << 20;
+/// What a still sticker "fails" with: its preview is drawn instead.
+const STILL: &str = "a still sticker";
 
 pub struct Frames {
     pub images: Vec<Arc<ColorImage>>,
@@ -66,6 +72,25 @@ pub fn decode_webp(bytes: &[u8], side: u32) -> Result<Frames, String> {
     Ok(Frames { images, delays })
 }
 
+/// Whether a WebP file is animated: its extended header (`VP8X`) has the animation flag.
+pub fn webp_moves(bytes: &[u8]) -> bool {
+    bytes.get(0..4) == Some(b"RIFF")
+        && bytes.get(8..16) == Some(b"WEBPVP8X")
+        && bytes.get(20).is_some_and(|flags| flags & 0x02 != 0)
+}
+
+/// The frames of a sticker file that moves, whatever its message says; an error for a still one
+/// (its preview is drawn instead).
+pub fn decode_moving(bytes: &[u8], side: u32) -> Result<Frames, String> {
+    if crate::playback::lottie::is_vector(&bytes[..bytes.len().min(64)]) {
+        return crate::playback::lottie::decode(bytes, side, MAX_VECTOR_BYTES);
+    }
+    if !webp_moves(bytes) {
+        return Err(STILL.into());
+    }
+    decode_webp(bytes, side)
+}
+
 fn shrink(image: image::RgbaImage, side: u32) -> image::RgbaImage {
     let [w, h] = crate::playback::picture::fit_within([image.width(), image.height()], [side; 2]);
     if [w, h] == [image.width(), image.height()] {
@@ -103,7 +128,7 @@ impl Sticker {
             .spawn(move || {
                 let result = std::fs::read(&path)
                     .map_err(|e| e.to_string())
-                    .and_then(|bytes| decode_webp(&bytes, SIDE));
+                    .and_then(|bytes| decode_moving(&bytes, SIDE));
                 *out.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
                 ctx.request_repaint();
             });
@@ -179,6 +204,23 @@ mod tests {
         assert_ne!(frames.images[0].pixels(), frames.images[1].pixels());
         let full = decode_webp(&bytes, 192).unwrap();
         assert_eq!(full.images[0].resolution(), [64, 64], "never enlarged");
+    }
+
+    #[test]
+    fn whether_a_sticker_moves_is_read_from_its_file() {
+        use crate::playback::sticker::{decode_moving, webp_moves};
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sticker.webp");
+        let bytes = std::fs::read(path).unwrap();
+        assert!(webp_moves(&bytes));
+        assert_eq!(decode_moving(&bytes, 32).unwrap().images.len(), 3);
+        // A still WebP (lossless, simple header) draws its preview.
+        let mut still = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(4, 4)
+            .write_to(&mut still, image::ImageFormat::WebP)
+            .unwrap();
+        let still = still.into_inner();
+        assert!(!webp_moves(&still));
+        assert!(decode_moving(&still, 32).is_err());
     }
 
     #[test]

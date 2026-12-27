@@ -879,7 +879,9 @@ fn gif_tile(app: &mut App, ui: &Ui, gif: &SeenGif, rect: Rect, response: &egui::
     } else if let Some(thumb) = &gif.thumb {
         let uri = format!("bytes://gif-thumb/{}/{}.jpg", gif.chat, gif.id);
         app.loaded_uris.insert(uri.clone());
-        let size = vec2(gif.width as f32, gif.height as f32);
+        // The thumbnail's own shape: some messages leave the GIF's size out.
+        let size =
+            picture::dimensions(thumb).map_or(rect.size(), |(w, h)| vec2(w as f32, h as f32));
         egui::Image::from_bytes(uri, egui::load::Bytes::Shared(thumb.clone()))
             .uv(picture::cover_uv(size, rect.size()))
             .corner_radius(radius)

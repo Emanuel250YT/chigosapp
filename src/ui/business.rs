@@ -112,7 +112,9 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
                         Entry::Page(page) => (current == Some(*page), false),
                         Entry::Web(_) => (false, true),
                     };
-                    if row(ui, icon, title, text, selected, web).clicked() {
+                    let response = row(ui, icon, title, text, selected, web);
+                    // A web page opens with the wheel too, as links do in browsers.
+                    if response.clicked() || (web && response.middle_clicked()) {
                         picked = Some(*entry);
                     }
                 }

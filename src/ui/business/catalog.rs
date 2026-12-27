@@ -356,7 +356,7 @@ fn product_page(app: &mut App, ui: &mut Ui, product: &Product, actions: &mut Vec
     }
     if let Some(url) = &product.url {
         ui.add_space(8.0);
-        if link(ui, glyph::OPEN_OUTSIDE, url).clicked() {
+        if crate::ui::link_opened(&link(ui, glyph::OPEN_OUTSIDE, url)) {
             actions.push(Action::Web(crate::business::website_url(url)));
         }
     }

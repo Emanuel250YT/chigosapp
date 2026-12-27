@@ -847,14 +847,16 @@ fn admin_composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
                 // Enter sends, Shift+Enter starts a new line.
                 let enter = ui.memory(|m| m.has_focus(id))
                     && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-                let response = ui.add(
-                    TextEdit::multiline(draft)
-                        .id(id)
-                        .hint_text(t!("Write an update"))
-                        .frame(Frame::NONE)
-                        .desired_rows(1)
-                        .desired_width(f32::INFINITY),
-                );
+                let response = crate::ui::chat::growing_box(ui, chat_id, |ui| {
+                    ui.add(
+                        TextEdit::multiline(draft)
+                            .id(id)
+                            .hint_text(t!("Write an update"))
+                            .frame(Frame::NONE)
+                            .desired_rows(1)
+                            .desired_width(f32::INFINITY),
+                    )
+                });
                 if focus {
                     response.request_focus();
                 }

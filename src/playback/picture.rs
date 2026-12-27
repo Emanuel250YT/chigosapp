@@ -47,6 +47,48 @@ pub fn contain(size: Vec2, area: Vec2, max_scale: f32) -> Vec2 {
     size * scale
 }
 
+/// How far a picture's shape may be from its box's and still fill it: a thumbnail's few pixels
+/// round the photo's shape, and a thin cut edge looks better than a thin bar.
+const SAME_SHAPE: f32 = 0.04;
+
+/// Where a picture of `size` goes in `frame`, never stretched: over all of it when they have
+/// (nearly) the same shape, else whole in its middle. Also returns the part of the picture to
+/// draw, as texture coordinates.
+pub fn place(size: Vec2, frame: Rect) -> (Rect, Rect) {
+    let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    let target = frame.size();
+    if size.x <= 0.0 || size.y <= 0.0 || target.x <= 0.0 || target.y <= 0.0 {
+        return (frame, whole);
+    }
+    let ratio = (size.x / size.y) / (target.x / target.y);
+    if (ratio.max(1.0 / ratio) - 1.0) <= SAME_SHAPE {
+        return (frame, cover_uv(size, target));
+    }
+    let shown = contain(size, target, f32::INFINITY);
+    (Rect::from_center_size(frame.center(), shown), whole)
+}
+
+/// Paints `image` in `frame` without stretching it (see [`place`]); `false` when it is not
+/// decoded yet or cannot be.
+pub fn paint_whole(
+    ui: &egui::Ui,
+    image: &egui::Image<'_>,
+    frame: Rect,
+    radius: egui::CornerRadius,
+) -> bool {
+    let Ok(egui::load::TexturePoll::Ready { texture }) =
+        image.load_for_size(ui.ctx(), frame.size())
+    else {
+        return false;
+    };
+    let (rect, uv) = place(texture.size, frame);
+    egui::Image::from_texture(texture)
+        .uv(uv)
+        .corner_radius(radius)
+        .paint_at(ui, rect);
+    true
+}
+
 /// Where the decoded picture is inside its buffer and how to turn it for display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // Media Foundation's pictures only (Windows).
@@ -137,16 +179,69 @@ pub fn limits() -> image::Limits {
     limits
 }
 
-/// A picture from someone else, decoded under [`limits`]: one over them fails with
-/// [`TooBig`] instead of taking the memory it claims.
+/// A picture from someone else, turned the way its EXIF says and decoded under [`limits`]: one
+/// over them fails with [`TooBig`] instead of taking the memory it claims.
 pub fn decode(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| anyhow::anyhow!("read picture: {e}"))?;
     reader.limits(limits());
-    reader.decode().map_err(|error| match error {
+    upright(reader, limits()).map_err(|error| match error {
         image::ImageError::Limits(_) => anyhow::Error::new(TooBig),
         other => anyhow::Error::new(other).context("decode picture"),
+    })
+}
+
+/// A picture from this computer, turned the way its EXIF says.
+pub fn decode_own(bytes: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    upright(
+        image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?,
+        image::Limits::default(),
+    )
+}
+
+fn upright(
+    reader: image::ImageReader<std::io::Cursor<&[u8]>>,
+    mut limits: image::Limits,
+) -> image::ImageResult<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = reader.into_decoder()?;
+    // `ImageReader::decode` checks these itself; a decoder taken out of it does not.
+    let (width, height) = decoder.dimensions();
+    limits.check_dimensions(width, height)?;
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    // Unreadable EXIF is no reason to refuse the picture.
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut picture = image::DynamicImage::from_decoder(decoder)?;
+    picture.apply_orientation(orientation);
+    Ok(picture)
+}
+
+/// A picture's width and height as it is shown (turned the way its EXIF says), read from its
+/// header.
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    use image::ImageDecoder;
+    use image::metadata::Orientation;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let (width, height) = decoder.dimensions();
+    let sideways = matches!(
+        decoder.orientation(),
+        Ok(Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH)
+    );
+    Some(if sideways {
+        (height, width)
+    } else {
+        (width, height)
     })
 }
 
@@ -164,7 +259,7 @@ impl std::error::Error for TooBig {}
 
 #[cfg(test)]
 mod tests {
-    use egui::{Color32, Vec2, vec2};
+    use egui::{Color32, Rect, Vec2, pos2, vec2};
 
     use crate::playback::picture::*;
 
@@ -250,6 +345,53 @@ mod tests {
             (same.min.x, same.max.x, same.min.y, same.max.y),
             (0.0, 1.0, 0.0, 1.0)
         );
+    }
+
+    #[test]
+    fn placed_pictures_are_never_stretched() {
+        let frame = Rect::from_min_size(pos2(10.0, 20.0), vec2(300.0, 225.0));
+        for size in [
+            vec2(1600.0, 1200.0),
+            vec2(96.0, 71.0),
+            vec2(1080.0, 1920.0),
+            vec2(2000.0, 100.0),
+            vec2(512.0, 512.0),
+        ] {
+            let (rect, uv) = place(size, frame);
+            assert!(frame.expand(0.01).contains_rect(rect), "{size:?}");
+            let drawn = rect.width() / rect.height();
+            let part = (size.x * uv.width()) / (size.y * uv.height());
+            assert!((drawn / part - 1.0).abs() < 0.001, "{size:?}");
+        }
+        // The same shape but for a thumbnail's rounding fills the box; another shows whole.
+        assert_eq!(place(vec2(96.0, 71.0), frame).0, frame);
+        let (tall, uv) = place(vec2(1080.0, 1920.0), frame);
+        assert_eq!(tall.height(), 225.0);
+        assert_eq!(uv.size(), vec2(1.0, 1.0));
+    }
+
+    /// A 40 x 20 JPEG whose EXIF says to turn it a quarter clockwise, as phones save portraits.
+    fn sideways_jpeg() -> Vec<u8> {
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(40, 20)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let mut exif = b"\xFF\xE1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        exif.extend(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+        let mut bytes = jpeg.into_inner();
+        bytes.splice(2..2, exif);
+        bytes
+    }
+
+    #[test]
+    fn photos_taken_sideways_are_turned() {
+        let bytes = sideways_jpeg();
+        assert_eq!(dimensions(&bytes), Some((20, 40)));
+        let picture = decode(&bytes).unwrap();
+        assert_eq!((picture.width(), picture.height()), (20, 40));
+        let own = decode_own(&bytes).unwrap();
+        assert_eq!((own.width(), own.height()), (20, 40));
+        assert_eq!(dimensions(b"not a picture"), None);
     }
 
     #[test]

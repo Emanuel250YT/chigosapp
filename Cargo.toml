@@ -1,6 +1,6 @@
 [package]
 name = "chigosapp"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A native WhatsApp client for Windows, written in Rust: no Electron, no browser"
@@ -37,6 +37,12 @@ emojis = "0.9"
 flate2 = "1"
 epaint = { version = "0.38", default-features = false, features = ["color_fonts"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+# WhatsApp's vector stickers (Lottie, `.was`): velato reads and animates them, vello_cpu paints
+# the frames (the same vello_cpu, kurbo and peniko egui's epaint already builds).
+kurbo = "0.13"
+peniko = "0.6"
+velato = { version = "0.13", default-features = false }
+vello_cpu = { version = "0.4", default-features = false, features = ["std", "f32_pipeline"] }
 log = "0.4"
 memmap2 = "0.9"
 # Voice notes (Ogg Opus) play inside the app; the same libopus the calls already build.

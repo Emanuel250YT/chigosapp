@@ -12,6 +12,7 @@ use crate::app::App;
 use crate::model::{Chat, ChatId, Status};
 use crate::session::{Command, GroupsCommand, Subgroup};
 use crate::theme::{self, glyph};
+use crate::ui::chat_menu;
 use crate::ui::new_chat::{Flow, Page, action_row, header, heading, note, row, rows};
 use crate::ui::new_group::{GroupPicker, LinkTarget};
 use crate::ui::paint_text;
@@ -191,7 +192,7 @@ pub fn pane(app: &mut App, ui: &mut Ui) {
                     );
                     None
                 }
-                Line::Community(i) => Some(community_row(app, ui, rect, &list[i])),
+                Line::Community(i) => Some(community_row(app, ui, rect, &list[i], now)),
                 Line::Group(chat, news) => {
                     let chat = app.chats[chat].clone();
                     Some(group_row(app, ui, rect, &chat, news, now))
@@ -283,20 +284,40 @@ fn new_row(ui: &mut Ui, rect: Rect) -> egui::Response {
     response
 }
 
-fn community_row(app: &mut App, ui: &mut Ui, rect: Rect, community: &Community) -> egui::Response {
+fn community_row(
+    app: &mut App,
+    ui: &mut Ui,
+    rect: Rect,
+    community: &Community,
+    now: i64,
+) -> egui::Response {
     let response = row(ui, rect, ("community", &community.jid));
     let picture =
         Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), vec2(48.0, 48.0));
     let shown = crate::ui::community_picture(app, &community.jid);
     crate::ui::avatar_shaped(app, ui, picture, &shown, &community.name, 12.0);
+    let mut right = rect.right() - 16.0;
+    if chat_menu::community_muted(&app.chats, &community.jid, now) {
+        ui.painter().text(
+            pos2(right, rect.center().y),
+            Align2::RIGHT_CENTER,
+            glyph::MUTE,
+            theme::icon(13.0),
+            theme::FAINT,
+        );
+        right -= 22.0;
+    }
     paint_text(
         ui,
         pos2(rect.left() + 74.0, rect.center().y),
         &community.name,
         theme::bold(16.5),
         theme::BRIGHT,
-        rect.width() - 74.0 - 16.0,
+        right - rect.left() - 74.0,
     );
+    if community.announcements.is_some() || !community.groups.is_empty() {
+        response.context_menu(|ui| chat_menu::community_menu(app, ui, &community.jid));
+    }
     response
 }
 
@@ -426,6 +447,7 @@ fn group_row(
         theme::MUTED,
         x - text_left - 6.0,
     );
+    response.context_menu(|ui| chat_menu::menu(app, ui, chat, &title));
     response
 }
 

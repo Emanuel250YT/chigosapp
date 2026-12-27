@@ -16,8 +16,8 @@ use crate::docview::pages::{
 };
 use crate::docview::pdf::{PdfError, PdfView, TileKey};
 use crate::docview::text::{LIMIT, TextDoc};
-use crate::docview::{Content, DocView, Family, type_family, type_label};
-use crate::model::{Body, Message};
+use crate::docview::{Content, DocView, Family, MediaKind, media_kind, type_family, type_label};
+use crate::model::{Body, Message, clock};
 use crate::theme::{self, glyph};
 use crate::ui::chat::{save_as, size_label};
 use crate::ui::{icon_button, paint_text};
@@ -50,7 +50,9 @@ pub fn show(app: &mut App, ctx: &egui::Context, message: &Message, state: Option
     let name = name.as_ref();
     let who = app.person_name(&message.sender);
     let screen = ctx.content_rect();
-    let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+    // Escape and a click outside close an open menu first.
+    let menu_open = egui::Popup::is_any_open(ctx);
+    let mut close = !menu_open && ctx.input(|i| i.key_pressed(Key::Escape));
     egui::Area::new(egui::Id::unique("document-viewer"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
@@ -66,6 +68,13 @@ pub fn show(app: &mut App, ctx: &egui::Context, message: &Message, state: Option
             let area = Rect::from_min_max(pos2(screen.left(), bar.bottom()), screen.max);
             // Clicks on what `keep` covers do not close the viewer.
             let keep = match state {
+                // A video, song or picture sent as a document plays or shows here.
+                Some(Media::Ready(path)) if let Some(kind) = media_kind(path) => {
+                    title(ui, bar, name, &details(&who, *size, path));
+                    let keep = media(app, ui, message, path, kind, area);
+                    bar_buttons(ui, bar, Some(path), &mut close);
+                    keep
+                }
                 Some(Media::Ready(path)) => {
                     let key = (message.chat.clone(), message.id.clone());
                     let (doc, opened) = app.documents.view(ctx, &key, path);
@@ -103,7 +112,10 @@ pub fn show(app: &mut App, ctx: &egui::Context, message: &Message, state: Option
                     Rect::NOTHING
                 }
             };
-            if background.clicked() {
+            if crate::ui::chat::viewer_menu(app, &background, message) {
+                close = true;
+            }
+            if background.clicked() && !menu_open {
                 let pointer = background.interact_pointer_pos().unwrap_or_default();
                 if !keep.contains(pointer) && !bar.contains(pointer) {
                     close = true;
@@ -111,9 +123,241 @@ pub fn show(app: &mut App, ctx: &egui::Context, message: &Message, state: Option
             }
         });
     if close {
-        // The document (its pages, renderer and textures) goes at the end of this frame.
+        // The document (its pages, renderer and textures) goes at the end of this frame, and so
+        // does a video's player; a song stops.
         app.viewer = None;
+        if let Some(voice) = app
+            .voice
+            .as_ref()
+            .filter(|v| v.chat == message.chat && v.id == message.id)
+        {
+            voice.player.pause();
+        }
     }
+}
+
+/// A document that is media, in `area`: a video playing with its controls, a song's player, or
+/// the picture. Returns what keeps the viewer open when clicked.
+fn media(
+    app: &mut App,
+    ui: &mut Ui,
+    message: &Message,
+    path: &Path,
+    kind: MediaKind,
+    area: Rect,
+) -> Rect {
+    match kind {
+        MediaKind::Video => {
+            let room = Rect::from_min_max(
+                area.min + vec2(40.0, 10.0),
+                area.max - vec2(40.0, 30.0 + crate::ui::player::HEIGHT + 16.0),
+            );
+            let key = (message.chat.clone(), message.id.clone());
+            let ready = Media::Ready(path.to_path_buf());
+            crate::ui::chat::play_video(app, ui, &key, Some(&ready), None, false, room)
+                .into_iter()
+                .fold(Rect::NOTHING, |all, rect| all.union(rect))
+        }
+        MediaKind::Audio => audio_player(app, ui, message, area),
+        MediaKind::Picture => {
+            let room = area.shrink2(vec2(40.0, 30.0));
+            let uri = crate::paths::file_uri(path);
+            app.loaded_uris.insert(uri.clone());
+            match egui::Image::from_uri(uri).load_for_size(ui.ctx(), room.size()) {
+                Ok(egui::load::TexturePoll::Ready { texture }) => {
+                    let size = crate::playback::picture::contain(texture.size, room.size(), 2.0);
+                    let rect = Rect::from_center_size(room.center(), size);
+                    egui::Image::from_texture(texture).paint_at(ui, rect);
+                    rect
+                }
+                Ok(egui::load::TexturePoll::Pending { .. }) => {
+                    ui.painter().text(
+                        room.center(),
+                        Align2::CENTER_CENTER,
+                        t!("Loading…"),
+                        theme::bold(16.0),
+                        Color32::WHITE,
+                    );
+                    Rect::NOTHING
+                }
+                Err(_) => notice(
+                    ui,
+                    area,
+                    glyph::DOCUMENT,
+                    t!("This picture cannot be shown"),
+                    t!(
+                        "It may be damaged or of a kind Chigosapp cannot read. Another app may still open it."
+                    ),
+                    Some(path),
+                ),
+            }
+        }
+    }
+}
+
+/// A song or recording sent as a document: a card with play and pause, the part played (a click
+/// or a drag seeks), the time and the speed.
+fn audio_player(app: &mut App, ui: &mut Ui, message: &Message, area: Rect) -> Rect {
+    let card = Rect::from_center_size(
+        area.center() - vec2(0.0, 20.0),
+        vec2(area.width().min(460.0) - 20.0, 132.0),
+    );
+    ui.painter().rect_filled(card, 16.0, theme::BAR);
+    let current = app
+        .voice
+        .as_ref()
+        .filter(|v| v.chat == message.chat && v.id == message.id)
+        .map(|v| &v.player);
+    let started = current.is_some();
+    let playing = current.is_some_and(|p| p.playing());
+    let loaded = current.is_some_and(|p| p.loaded());
+    let error = current.and_then(|p| p.error());
+    let mut progress = current.map_or(0.0, |p| p.progress());
+    let total = current.map_or(0.0, |p| p.times().1);
+
+    let button_center = pos2(card.left() + 52.0, card.top() + 52.0);
+    let button = ui.interact(
+        Rect::from_center_size(button_center, vec2(56.0, 56.0)),
+        egui::Id::unique(("document-audio-play", &message.chat, &message.id)),
+        Sense::click(),
+    );
+    let bar = Rect::from_min_max(
+        pos2(button_center.x + 46.0, button_center.y - 3.0),
+        pos2(card.right() - 28.0, button_center.y + 3.0),
+    );
+    let seek = ui.interact(
+        bar.expand2(vec2(6.0, 12.0)),
+        egui::Id::unique(("document-audio-seek", &message.chat, &message.id)),
+        Sense::click_and_drag(),
+    );
+    let at = |x: f32| ((x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+    if seek.dragged()
+        && let Some(pointer) = seek.interact_pointer_pos()
+    {
+        progress = at(pointer.x);
+    }
+    let speed_pill = Rect::from_center_size(
+        pos2(button_center.x, card.bottom() - 24.0),
+        vec2(40.0, 20.0),
+    );
+    let speed = ui.interact(
+        speed_pill,
+        egui::Id::unique(("document-audio-speed", &message.chat, &message.id)),
+        Sense::click(),
+    );
+    let seek_to = (seek.drag_stopped() || seek.clicked())
+        .then(|| seek.interact_pointer_pos())
+        .flatten()
+        .map(|pointer| at(pointer.x));
+    if let Some(fraction) = seek_to {
+        progress = fraction;
+        match current {
+            Some(player) if loaded => player.seek(fraction),
+            _ => {
+                app.voice_notes.pending_seek =
+                    Some(((message.chat.clone(), message.id.clone()), fraction));
+                if !started {
+                    app.toggle_audio(ui.ctx(), message);
+                }
+            }
+        }
+    } else if button.clicked() {
+        app.toggle_audio(ui.ctx(), message);
+    }
+    if speed.clicked() {
+        app.set_voice_speed(crate::ui::voice::next_speed(app.voice_speed));
+    }
+    // A seek asked for before the audio was decoded.
+    if let Some((_, fraction)) = app
+        .voice_notes
+        .pending_seek
+        .clone()
+        .filter(|(k, _)| k.0 == message.chat && k.1 == message.id)
+        && let Some(note) = app
+            .voice
+            .as_ref()
+            .filter(|v| v.chat == message.chat && v.id == message.id)
+        && (note.player.loaded() || note.player.error().is_some())
+    {
+        note.player.seek(fraction);
+        app.voice_notes.pending_seek = None;
+    }
+    if button.hovered() || seek.hovered() || speed.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if playing {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(60));
+    }
+
+    ui.painter().circle_filled(
+        button_center,
+        26.0,
+        theme::ACCENT.gamma_multiply(if button.hovered() { 0.34 } else { 0.24 }),
+    );
+    let loading = started && !loaded && error.is_none();
+    if loading {
+        ui.painter().text(
+            button_center,
+            Align2::CENTER_CENTER,
+            "…",
+            theme::bold(18.0),
+            theme::ACCENT,
+        );
+    } else {
+        ui.painter().text(
+            button_center,
+            Align2::CENTER_CENTER,
+            if playing { glyph::PAUSE } else { glyph::PLAY },
+            theme::icon(20.0),
+            theme::ACCENT,
+        );
+    }
+    ui.painter().rect_filled(bar, 3.0, theme::FAINT);
+    let filled = Rect::from_min_max(
+        bar.min,
+        pos2(bar.left() + bar.width() * progress, bar.max.y),
+    );
+    ui.painter().rect_filled(filled, 3.0, theme::ACCENT);
+    ui.painter().circle_filled(
+        pos2(bar.left() + bar.width() * progress, bar.center().y),
+        if seek.hovered() || seek.dragged() {
+            8.0
+        } else {
+            7.0
+        },
+        theme::ACCENT,
+    );
+    let line = match &error {
+        Some(error) => error.clone(),
+        None if total > 0.0 => format!(
+            "{} / {}",
+            clock((f64::from(progress) * total) as u32),
+            clock(total as u32)
+        ),
+        None => String::new(),
+    };
+    paint_text(
+        ui,
+        pos2(bar.left(), bar.bottom() + 22.0),
+        &line,
+        FontId::proportional(13.0),
+        theme::MUTED,
+        bar.width(),
+    );
+    ui.painter().rect_filled(
+        speed_pill,
+        10.0,
+        theme::ACCENT.gamma_multiply(if speed.hovered() { 0.32 } else { 0.18 }),
+    );
+    ui.painter().text(
+        speed_pill.center(),
+        Align2::CENTER_CENTER,
+        crate::ui::voice::speed_label(app.voice_speed),
+        theme::bold(12.0),
+        theme::ACCENT,
+    );
+    card
 }
 
 /// "Juan · 2.4 MB · PDF document".

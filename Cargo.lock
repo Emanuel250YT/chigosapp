@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "chigosapp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -797,6 +797,7 @@ dependencies = [
  "epaint",
  "flate2",
  "image",
+ "kurbo",
  "libc",
  "log",
  "memmap2",
@@ -805,6 +806,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "opus",
+ "peniko",
  "qrcode",
  "raw-window-handle",
  "rfd",
@@ -821,6 +823,8 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "ureq",
+ "velato",
+ "vello_cpu",
  "webp",
  "whatsapp-rust",
  "windows",
@@ -5623,6 +5627,19 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "velato"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15a2cb2a1b8eddf320da985e9e4831176fe14752e6a1c20ffd33a5406749b2c9"
+dependencies = [
+ "kurbo",
+ "peniko",
+ "serde",
+ "serde_json",
+ "serde_repr",
+]
 
 [[package]]
 name = "vello_common"

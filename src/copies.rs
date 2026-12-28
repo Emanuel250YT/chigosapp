@@ -133,28 +133,29 @@ fn tie_of(message: &wa::Message) -> Option<&wa::MessageAssociation> {
 
 /// Whether a copy that names its message shows what that one does. Both are written by their
 /// sender, who could otherwise put another picture in the place of one already seen, or make a
-/// message vanish: a copy is a photo or video sent right after its message, the `better` ones
-/// of the same kind, with the same proportions and, when both came with one, the same small
-/// picture. Times are the server's.
+/// message vanish: a copy is a photo or video sent right after its message, of the same kind
+/// and proportions, and with the same small picture. What cannot be told apart is no copy: a
+/// real one says its size, and comes with a small picture whenever its message does. Only one
+/// that is never shown (not `better`) may be of another kind: a motion photo's few seconds.
+/// Times are the server's.
 pub fn belongs(better: bool, copy: (&wa::Message, i64), message: (&wa::Message, i64)) -> bool {
     let (Some(one), Some(other)) = (Shown::of(copy.0), Shown::of(message.0)) else {
         return false;
     };
-    if !(-BEFORE..=APART).contains(&(copy.1 - message.1)) {
-        return false;
-    }
-    // A motion photo's seconds, or the original file, are never shown.
-    if !better {
-        return true;
-    }
-    one.photo == other.photo
-        && (!one.photo || same_shape(one.size, other.size))
-        && match (
-            one.thumb.as_deref().and_then(shrink),
-            other.thumb.as_deref().and_then(shrink),
-        ) {
-            (Some(one), Some(other)) => difference(&one, &other) < ALIKE,
-            _ => true,
+    let shape = if one.photo == other.photo {
+        one.sized() && other.sized() && same_shape(one.size, other.size)
+    } else {
+        !better
+    };
+    shape
+        && (-BEFORE..=APART).contains(&(copy.1 - message.1))
+        && match (one.thumb, other.thumb) {
+            (None, None) => true,
+            (Some(one), Some(other)) => match (shrink(&one), shrink(&other)) {
+                (Some(one), Some(other)) => difference(&one, &other) < ALIKE,
+                _ => false,
+            },
+            _ => false,
         }
 }
 
@@ -178,8 +179,15 @@ impl Shown {
         Some(Self {
             photo,
             size: (width.unwrap_or(0), height.unwrap_or(0)),
-            thumb: thumb.as_deref().map(<[u8]>::to_vec),
+            thumb: thumb
+                .as_deref()
+                .filter(|thumb| !thumb.is_empty())
+                .map(<[u8]>::to_vec),
         })
+    }
+
+    fn sized(&self) -> bool {
+        self.size.0 > 0 && self.size.1 > 0
     }
 }
 

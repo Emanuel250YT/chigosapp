@@ -521,7 +521,7 @@ mod tests {
     fn an_hd_photo_is_one_message() {
         let db = Db::memory().unwrap();
         assert!(arrive(&db, "SD", 100, &sd(1)));
-        let copy = tied(hd(None), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
+        let copy = tied(hd(Some(1)), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
         assert!(!arrive(&db, "HD", 101, &copy), "not a message of its own");
         assert_eq!(ids(&db), ["SD"]);
         assert_eq!(db.better_copy(CHAT, "SD").unwrap().as_deref(), Some("HD"));
@@ -612,15 +612,39 @@ mod tests {
         assert!(arrive(&db, "SD", 100, &sd(1)));
         assert_eq!(ids(&db), ["OTHER", "SD"]);
         assert_eq!(db.better_copy(CHAT, "SD").unwrap(), None);
-        // One without a picture to compare, of other proportions or long after.
-        let wide = photo(Paired::HD_IMAGE_CHILD, (4000, 3000), None);
+        // The same picture in other proportions, or long after; and one that shows nothing to
+        // compare, or something that is no picture, or says no size.
+        let wide = photo(Paired::HD_IMAGE_CHILD, (4000, 3000), Some(jpeg(1, 48)));
         let db = Db::memory().unwrap();
         assert!(arrive(&db, "SD", 100, &sd(1)));
         let wide = tied(wide, Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
         assert!(arrive(&db, "WIDE", 101, &wide));
-        let late = tied(hd(None), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
+        let late = tied(hd(Some(1)), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
         assert!(arrive(&db, "LATE", 100 + crate::copies::APART + 1, &late));
+        for (id, size, thumb) in [
+            ("BARE", (3000, 4000), None),
+            ("BROKEN", (3000, 4000), Some(vec![1, 2, 3])),
+            ("SIZELESS", (0, 0), Some(jpeg(1, 48))),
+        ] {
+            let copy = photo(Paired::HD_IMAGE_CHILD, size, thumb);
+            let copy = tied(copy, Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
+            assert!(arrive(&db, id, 101, &copy), "{id}");
+        }
+        // Not even one that would only be hidden.
+        let original = photo(
+            Paired::ORIGINAL_IMAGE_CHILD,
+            (3000, 4000),
+            Some(jpeg(5, 48)),
+        );
+        let original = tied(original, Tie::ORIGINAL_IMAGE_DUAL_UPLOAD, "SD");
+        assert!(arrive(&db, "ORIGINAL", 102, &original));
         assert_eq!(db.better_copy(CHAT, "SD").unwrap(), None);
+        // Neither has a small picture (as history brings them): they are one.
+        let db = Db::memory().unwrap();
+        let bare = photo(Paired::SD_IMAGE_PARENT, (900, 1200), None);
+        assert!(arrive(&db, "SD", 100, &bare));
+        let copy = tied(hd(None), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
+        assert!(!arrive(&db, "HD", 101, &copy));
         // The first copy stays, whether another comes with its id or with one of its own.
         let db = Db::memory().unwrap();
         assert!(arrive(&db, "SD", 100, &sd(1)));
@@ -660,13 +684,13 @@ mod tests {
                 from_me: false,
                 ts: 101,
                 status: Status::None,
-                raw: Some(&hd(None)),
+                raw: Some(&hd(Some(1))),
                 notice: None,
             })
         })
         .unwrap();
         assert_eq!(ids(&db), ["SD", "HD"]);
-        let copy = tied(hd(None), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
+        let copy = tied(hd(Some(1)), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
         assert!(!arrive(&db, "HD", 101, &copy));
         assert_eq!(ids(&db), ["SD"]);
         assert_eq!(db.better_copy(CHAT, "SD").unwrap().as_deref(), Some("HD"));
@@ -677,7 +701,7 @@ mod tests {
         let db = Db::memory().unwrap();
         db.write(|b| b.set_alias("999@lid", CHAT)).unwrap();
         assert!(arrive_from(&db, "999@lid", "SD", 100, &sd(1)));
-        let copy = tied(hd(None), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
+        let copy = tied(hd(Some(1)), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
         assert!(!arrive_from(&db, CHAT, "HD", 101, &copy));
         assert_eq!(db.better_copy(CHAT, "SD").unwrap().as_deref(), Some("HD"));
     }
@@ -685,7 +709,7 @@ mod tests {
     #[test]
     fn a_copy_that_comes_first_waits_for_its_message() {
         let db = Db::memory().unwrap();
-        let copy = tied(hd(None), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
+        let copy = tied(hd(Some(1)), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
         assert!(arrive(&db, "HD", 101, &copy), "all there is of it so far");
         db.write(|b| b.set_reaction(CHAT, "HD", CHAT, "❤")).unwrap();
         assert_eq!(ids(&db), ["HD"]);
@@ -696,6 +720,41 @@ mod tests {
         assert_eq!(messages[0].reactions.len(), 1, "the reaction went along");
         assert_eq!(db.better_copy(CHAT, "SD").unwrap().as_deref(), Some("HD"));
         assert_eq!(db.chat(CHAT).unwrap().unwrap().last_ts, 100);
+    }
+
+    #[test]
+    fn a_copy_of_nobody_knows_which_photo_goes_with_the_chat_up_to_its_time() {
+        let db = Db::memory().unwrap();
+        // Two photos it could be of, and nothing to tell them apart.
+        let bare = photo(Paired::SD_IMAGE_PARENT, (900, 1200), None);
+        for (id, ts, message) in [
+            ("A", 100, &bare),
+            ("B", 101, &bare),
+            ("copy", 102, &hd(None)),
+            ("later", 500, &sd(1)),
+        ] {
+            db.write(|b| {
+                b.insert_message(&Stored {
+                    chat: CHAT,
+                    id,
+                    sender: CHAT,
+                    push_name: None,
+                    from_me: false,
+                    ts,
+                    status: Status::None,
+                    raw: Some(message),
+                    notice: None,
+                })
+            })
+            .unwrap();
+        }
+        assert_eq!(db.sort_stored_copies(|_, _| None).unwrap(), (0, 1));
+        assert_eq!(ids(&db), ["A", "B", "later"]);
+        let clear = |up_to| db.write(|b| b.clear_chat(CHAT, Some(up_to))).unwrap();
+        assert_eq!(clear(101), ["A", "B"], "it is newer");
+        assert_eq!(clear(200), ["copy"], "its file goes too");
+        assert_eq!(db.raw(CHAT, "copy").unwrap(), None);
+        assert_eq!(ids(&db), ["later"]);
     }
 
     #[test]

@@ -786,6 +786,40 @@ mod tests {
     }
 
     #[test]
+    fn orders_read_before_their_chat_was_locked_do_not_show() {
+        let mut app = Window::demo().app;
+        let order = |chat: &str| crate::business::Order {
+            chat: chat.to_owned(),
+            id: "ORDER1".to_owned(),
+            ts: 1,
+            from_me: false,
+            order_id: String::new(),
+            token: None,
+            seller: None,
+            title: String::new(),
+            items: 1,
+            status: crate::business::OrderStatus::Inquiry,
+            total: None,
+            note: String::new(),
+            thumb: None,
+        };
+        let (locked, other) = ("1@s.whatsapp.net", "2@s.whatsapp.net");
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.business.orders.found = Some(rx);
+        tx.send(vec![order(locked), order(other)]).unwrap();
+        app.locked.insert(locked.to_owned());
+        app.poll_orders();
+        let shown: Vec<&str> = app
+            .business
+            .orders
+            .orders
+            .iter()
+            .map(|o| &*o.chat)
+            .collect();
+        assert_eq!(shown, [other]);
+    }
+
+    #[test]
     fn every_page_draws() {
         let mut window = Window::demo();
         let ctx = window.ctx.clone();

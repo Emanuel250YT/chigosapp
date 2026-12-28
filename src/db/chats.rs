@@ -118,7 +118,7 @@ impl Db {
 /// server's): one this close after a chat's deletion was deleted with it.
 const OUR_CLOCK: i64 = 10;
 
-/// The messages of a chat (?1) a removal up to ?2 covers.
+/// The messages (or copies) of a chat (?1) a removal up to ?2 covers.
 const COVERED: &str = "chat = ?1 AND (ts <= ?2 OR (from_me = 1 AND ts <= ?3))";
 
 impl Batch<'_> {
@@ -135,9 +135,6 @@ impl Batch<'_> {
             let rows = stmt.query_map(params![chat, bound, ours], |row| row.get(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        if ids.is_empty() {
-            return Ok(ids);
-        }
         // Each table with the column naming the message.
         for (table, column) in [
             ("reactions", "target"),
@@ -156,18 +153,22 @@ impl Batch<'_> {
             &format!("DELETE FROM messages WHERE {COVERED}"),
             params![chat, bound, ours],
         )?;
-        // The better copies go with the photos they are of, also one a moment newer.
+        // The better copies go with the photos they are of, also one a moment newer; one whose
+        // photo is not known goes by its own time.
         let copies: Vec<String> = {
-            let mut stmt = self.conn.prepare(
-                "DELETE FROM copies WHERE chat = ?1 AND NOT EXISTS
-                 (SELECT 1 FROM messages m WHERE m.chat = ?1
-                  AND (m.id = copies.parent OR m.id = copies.id OR copies.parent = ''))
-                 RETURNING id",
-            )?;
-            let rows = stmt.query_map([chat], |row| row.get(0))?;
+            let mut stmt = self.conn.prepare(&format!(
+                "DELETE FROM copies WHERE chat = ?1 AND CASE parent WHEN '' THEN {COVERED}
+                 ELSE NOT EXISTS (SELECT 1 FROM messages m WHERE m.chat = ?1
+                                  AND (m.id = copies.parent OR m.id = copies.id)) END
+                 RETURNING id"
+            ))?;
+            let rows = stmt.query_map(params![chat, bound, ours], |row| row.get(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         ids.extend(copies);
+        if ids.is_empty() {
+            return Ok(ids);
+        }
         // The preview shows what is left, if anything.
         let newest: Option<String> = self
             .conn
@@ -222,7 +223,7 @@ impl Batch<'_> {
         // The search text is filed by time too.
         self.conn.execute(
             "UPDATE OR REPLACE search SET ts = ?3 WHERE chat = ?1 AND id = ?2
-             AND ts = (SELECT ts FROM messages WHERE chat = ?1 AND id = ?2)",
+             AND ts = (SELECT ts FROM messages WHERE chat = ?1 AND id = ?2 AND from_me = 1)",
             params![chat, id, ts],
         )?;
         let moved = self.conn.execute(
@@ -576,6 +577,7 @@ mod tests {
             !db.write(|b| b.set_time(chat, "THEIRS", 1)).unwrap(),
             "only ours"
         );
+        assert_eq!(db.search(chat, "before", None, 10).unwrap().len(), 1);
     }
 
     #[test]

@@ -156,7 +156,8 @@ impl Situation {
     pub fn of(app: &App, message: &Message) -> Self {
         let now = paths::now_secs();
         let listed = app.chats.iter().find(|c| c.id == message.chat);
-        // The first message of a chat arrives before the list has it.
+        // The first message of a chat arrives before the list has it, and a locked one is not
+        // in it.
         let stored = match listed {
             Some(_) => None,
             None => app.db.chat(&message.chat).ok().flatten(),
@@ -400,15 +401,41 @@ pub fn reaction(
     app.toasts.show(ctx, &toast);
 }
 
+/// Whether a chat is muted now and whether it is locked on the phone. The list leaves the locked
+/// ones out, so the store tells about those.
+fn muted_and_locked(app: &App, chat: &str) -> (bool, bool) {
+    let now = paths::now_secs();
+    let listed = app.chats.iter().find(|c| c.id == chat);
+    let stored = match listed {
+        Some(_) => None,
+        None => app.db.chat(chat).ok().flatten(),
+    };
+    let found = listed.or(stored.as_ref());
+    (
+        found.is_some_and(|c| c.is_muted(now)),
+        found.is_some_and(|c| c.locked) || app.locked.contains(chat),
+    )
+}
+
+/// Who a ringing call's toast says it is from, and their picture: nobody while the app is locked
+/// or when their chat is locked on the phone. It rings all the same.
+fn call_shown(
+    app: &App,
+    chat: &str,
+    caller: &str,
+    locked: bool,
+) -> (String, Option<std::path::PathBuf>) {
+    if locked || app.lock.locked {
+        ("Chigosapp".to_owned(), None)
+    } else {
+        (app.chat_title_for(caller), picture_of(chat))
+    }
+}
+
 /// A call started ringing: a toast that rings until the call is answered or ends.
 pub fn call_ringing(app: &mut App, ctx: &egui::Context, chat: &str, caller: &str, video: bool) {
     let settings = crate::settings::with(|s| s.notifications.clone());
-    let now = paths::now_secs();
-    let muted = app
-        .chats
-        .iter()
-        .find(|c| c.id == chat)
-        .is_some_and(|c| c.is_muted(now));
+    let (muted, locked) = muted_and_locked(app, chat);
     if !live(app) || !settings.calls || muted || app.focused {
         return;
     }
@@ -417,11 +444,7 @@ pub fn call_ringing(app: &mut App, ctx: &egui::Context, chat: &str, caller: &str
     } else {
         t!("Incoming voice call")
     };
-    let (title, picture) = if app.lock.locked {
-        ("Chigosapp".to_owned(), None)
-    } else {
-        (app.chat_title_for(caller), picture_of(chat))
-    };
+    let (title, picture) = call_shown(app, chat, caller, locked);
     let toast = Toast {
         title,
         body: what.to_owned(),
@@ -811,6 +834,36 @@ mod tests {
         };
         assert!(!notifies(&no_messages, &message, away()));
         assert!(notifies(&no_messages, &message, in_group));
+    }
+
+    #[test]
+    fn a_call_from_a_locked_chat_rings_without_saying_who() {
+        use crate::db::ChatFlag;
+        let mut app = crate::ui::tests::Window::demo().app;
+        let chat = app
+            .chats
+            .iter()
+            .find(|c| c.kind == ChatKind::Direct)
+            .map(|c| c.id.clone())
+            .expect("a chat with a person");
+        let name = app.chat_title_for(&chat);
+        assert_eq!(muted_and_locked(&app, &chat), (false, false));
+        assert_eq!(call_shown(&app, &chat, &chat, false).0, name);
+        let flag = |app: &App, flag, on| {
+            app.db
+                .write(|b| b.set_chat_flag(&chat, flag, on))
+                .expect("stored")
+        };
+        flag(&app, ChatFlag::Locked, 1);
+        app.reload();
+        assert!(!app.chats.iter().any(|c| c.id == chat), "not listed");
+        assert_eq!(muted_and_locked(&app, &chat), (false, true));
+        let (title, picture) = call_shown(&app, &chat, &chat, true);
+        assert_eq!((title.as_str(), picture), ("Chigosapp", None));
+        // Muted stays muted, though the list does not have it.
+        flag(&app, ChatFlag::MutedUntil, -1);
+        app.reload();
+        assert_eq!(muted_and_locked(&app, &chat), (true, true));
     }
 
     #[test]

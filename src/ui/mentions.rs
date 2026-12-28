@@ -298,6 +298,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_draft_put_aside_for_an_edit_keeps_its_mentions() {
+        let (mut window, chat) = group();
+        write(&mut window, "hola @");
+        write(&mut window, "nic");
+        window.frame(key(Key::Enter));
+        let draft = window.app.drafts[&chat].clone();
+        let mine = window.app.messages.iter().rev().find(|m| m.from_me);
+        let mut mine = mine.cloned().expect("a message of ours");
+        mine.ts = crate::paths::now_secs();
+        for saved in [true, false] {
+            window.app.start_edit(&mine);
+            assert!(window.app.edits.editing.is_some());
+            assert!(window.app.mentioned_in(&chat).is_empty(), "the edit's own");
+            if saved {
+                // What sending an edit does with its text.
+                window.app.take_mentions(&chat, "cambiado");
+                window.app.drafts.insert(chat.clone(), "cambiado".into());
+                window.app.save_edit();
+            } else {
+                window.app.end_edit();
+            }
+            assert_eq!(window.app.drafts[&chat], draft);
+            assert_eq!(window.app.mentioned_in(&chat).len(), 1);
+        }
+        let (_, people) = window.app.take_mentions(&chat, &draft);
+        assert_eq!(people.len(), 1);
+    }
+
     /// Nobody is on offer: the next Enter is the message's.
     fn closed(window: &Window) -> bool {
         let picker = &window.app.mentions.picker;

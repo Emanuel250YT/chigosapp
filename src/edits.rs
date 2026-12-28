@@ -143,6 +143,8 @@ pub struct Editing {
     pub caption: bool,
     /// The chat's draft from before the edit, put back when the edit ends.
     pub draft: String,
+    /// The people picked for that draft, put back with it.
+    pub picked: Vec<(String, String)>,
 }
 
 /// What saving an edit does with the text in the box.
@@ -202,6 +204,7 @@ impl App {
         };
         self.end_edit();
         self.reply_to = None;
+        let picked = self.set_picked(&m.chat, Vec::new());
         // The people it mentions read as names in the box too.
         let original = self.with_mention_labels(m, &original);
         let draft = self.drafts.remove(&m.chat).unwrap_or_default();
@@ -213,6 +216,7 @@ impl App {
             ts: m.ts,
             caption: !matches!(m.body, Body::Text(_)),
             draft,
+            picked,
         });
         self.edits.cursor_to_end = true;
         self.focus_composer = true;
@@ -224,6 +228,7 @@ impl App {
             return;
         };
         self.edits.cursor_to_end = false;
+        self.set_picked(&editing.chat, editing.picked);
         if editing.draft.is_empty() {
             self.drafts.remove(&editing.chat);
         } else {
@@ -575,6 +580,7 @@ mod tests {
             ts: NOW - 60,
             caption: false,
             draft: String::new(),
+            picked: Vec::new(),
         };
         assert_eq!(editing.save("  ", NOW), Save::Empty);
         assert_eq!(editing.save("Salimos a las 10 ", NOW), Save::Unchanged);

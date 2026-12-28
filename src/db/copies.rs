@@ -5,8 +5,11 @@
 //!
 //! What names a message is written by whoever sent the copy, so a copy only ever counts for a
 //! message of the same author: in a group, anyone could name someone else's photo to show theirs
-//! under that person's name, or reuse its id to take it away.
+//! under that person's name, or reuse its id to take it away. Nor can an author change what they
+//! already sent: a copy has to look like its message (`crate::copies::belongs`), the first one
+//! stays, and only a photo or video sent as a copy ever leaves the chat.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -176,7 +179,7 @@ impl Batch<'_> {
     /// Files a copy that arrived under the message it belongs to. False when that one is not
     /// stored: the copy is then a message of its own, until it comes (see
     /// [`Batch::adopt_copies`]). False too for one that names or takes the id of someone else's
-    /// message: it stays a message, under its real author.
+    /// message, or that is not what its message shows: it stays a message, under its real author.
     pub fn add_copy(&self, m: &Stored<'_>, copy: &CopyOf) -> Result<bool> {
         if self.someone_elses(m, m.id)? {
             return Ok(false);
@@ -186,7 +189,8 @@ impl Batch<'_> {
         {
             return Ok(false);
         }
-        // Filed before (history repeats what arrived live).
+        // Filed before (history repeats what arrived live): it stays as it was, unless only now
+        // it says which message it belongs to.
         let known: Option<String> = self
             .conn
             .query_row(
@@ -195,17 +199,37 @@ impl Batch<'_> {
                 |row| row.get(0),
             )
             .optional()?;
-        let parent = match (&copy.parent, known) {
-            (Some(parent), _) => Some(parent.clone()),
-            (None, Some(known)) => return Ok(known.is_empty() || self.stored(m.chat, &known)?),
-            (None, None) => self.guess_parent(m)?,
+        if let Some(known) = &known
+            && (!known.is_empty() || copy.parent.is_none())
+        {
+            return Ok(known.is_empty() || self.stored(m.chat, known)?);
+        }
+        let hidden = known.is_some();
+        let parent = match &copy.parent {
+            Some(parent) => Some(parent.clone()),
+            None => self.guess_parent(m)?,
         };
         let (Some(parent), Some(raw)) = (parent, m.raw) else {
-            return Ok(false);
+            return Ok(hidden);
         };
+        // A message already here (an earlier version stored copies so) goes as it was stored,
+        // and only when it was a copy then too.
+        let (raw, ts) = match self.sent(m.chat, m.id)? {
+            None => (Cow::Borrowed(raw), m.ts),
+            Some((Some(raw), ts)) if crate::copies::marked(&raw).is_some() => (Cow::Owned(raw), ts),
+            Some(_) => return Ok(false),
+        };
+        if let Some((message, sent)) = self.sent(m.chat, &parent)?
+            && !message.is_some_and(|message| {
+                crate::copies::belongs(copy.kind.better(), (&raw, ts), (&message, sent))
+            })
+        {
+            return Ok(hidden);
+        }
         // Nothing that reaches a view-once message's media is kept, copies neither.
-        let safe = crate::view_once::sanitized(raw);
-        let better = copy.kind.better() && safe.is_none();
+        let safe = crate::view_once::sanitized(&raw);
+        let better =
+            copy.kind.better() && safe.is_none() && !self.has_better(m.chat, &parent, m.id)?;
         self.conn.execute(
             "INSERT OR REPLACE INTO copies (chat, id, parent, better, sender, from_me, ts, raw)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -216,8 +240,8 @@ impl Batch<'_> {
                 better as i64,
                 m.sender,
                 m.from_me as i64,
-                m.ts,
-                safe.as_ref().unwrap_or(raw).encode_to_vec()
+                ts,
+                safe.as_ref().unwrap_or(&raw).encode_to_vec()
             ],
         )?;
         if !self.stored(m.chat, &parent)? {
@@ -264,18 +288,65 @@ impl Batch<'_> {
                 same_author("p", "c")
             ))?
             .execute(params![chat, id])?;
-        let waiting: Vec<String> = {
+        let waiting: Vec<(String, i64, Vec<u8>, bool)> = {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT c.id FROM copies c JOIN messages m ON m.chat = c.chat AND m.id = c.id
+                "SELECT c.id, c.ts, c.raw, c.better FROM copies c
+                 JOIN messages m ON m.chat = c.chat AND m.id = c.id
                  WHERE c.chat = ?1 AND c.parent = ?2",
             )?;
-            let rows = stmt.query_map(params![chat, id], |row| row.get(0))?;
+            let rows = stmt.query_map(params![chat, id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get::<_, i64>(3)? != 0,
+                ))
+            })?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        for copy in waiting {
-            self.remove_as_message(chat, &copy, id)?;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        let Some((Some(message), sent)) = self.sent(chat, id)? else {
+            return Ok(());
+        };
+        for (copy, ts, raw, better) in waiting {
+            let belongs = wa::Message::decode_from_slice(&raw)
+                .is_ok_and(|raw| crate::copies::belongs(better, (&raw, ts), (&message, sent)));
+            if belongs {
+                self.remove_as_message(chat, &copy, id)?;
+            } else {
+                // Not what the message shows: it stays a message.
+                self.conn.execute(
+                    "DELETE FROM copies WHERE chat = ?1 AND id = ?2",
+                    params![chat, copy],
+                )?;
+            }
         }
         Ok(())
+    }
+
+    /// A stored message as it was sent (nothing for a notice), and when.
+    fn sent(&self, chat: &str, id: &str) -> Result<Option<(Option<wa::Message>, i64)>> {
+        let row: Option<(Option<Vec<u8>>, i64)> = self
+            .conn
+            .prepare_cached("SELECT raw, ts FROM messages WHERE chat = ?1 AND id = ?2")?
+            .query_row(params![chat, id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        Ok(row.map(|(raw, ts)| {
+            let raw = raw.and_then(|raw| wa::Message::decode_from_slice(&raw).ok());
+            (raw, ts)
+        }))
+    }
+
+    /// Whether a message has a better copy other than `copy`.
+    fn has_better(&self, chat: &str, id: &str, copy: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT 1 FROM copies WHERE chat = ?1 AND parent = ?2 AND better = 1 AND id != ?3",
+            )?
+            .exists(params![chat, id, copy])?)
     }
 
     /// Turns a stored message into the copy of another. A starred one of an unknown message
@@ -525,6 +596,80 @@ mod tests {
         let itself = tied(hd(None), Tie::HD_IMAGE_DUAL_UPLOAD, "SELF");
         assert!(arrive_from(&db, eva, "SELF", 103, &itself));
         assert!(ids(&db).contains(&"SELF".to_owned()));
+    }
+
+    #[test]
+    fn an_author_cannot_change_what_they_sent_with_a_copy() {
+        let other = |seed| tied(hd(Some(seed)), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
+        // Another picture, before or after its message.
+        let db = Db::memory().unwrap();
+        assert!(arrive(&db, "SD", 100, &sd(1)));
+        assert!(arrive(&db, "OTHER", 101, &other(5)));
+        assert_eq!(ids(&db), ["SD", "OTHER"]);
+        assert_eq!(db.better_copy(CHAT, "SD").unwrap(), None);
+        let db = Db::memory().unwrap();
+        assert!(arrive(&db, "OTHER", 99, &other(5)));
+        assert!(arrive(&db, "SD", 100, &sd(1)));
+        assert_eq!(ids(&db), ["OTHER", "SD"]);
+        assert_eq!(db.better_copy(CHAT, "SD").unwrap(), None);
+        // One without a picture to compare, of other proportions or long after.
+        let wide = photo(Paired::HD_IMAGE_CHILD, (4000, 3000), None);
+        let db = Db::memory().unwrap();
+        assert!(arrive(&db, "SD", 100, &sd(1)));
+        let wide = tied(wide, Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
+        assert!(arrive(&db, "WIDE", 101, &wide));
+        let late = tied(hd(None), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
+        assert!(arrive(&db, "LATE", 100 + crate::copies::APART + 1, &late));
+        assert_eq!(db.better_copy(CHAT, "SD").unwrap(), None);
+        // The first copy stays, whether another comes with its id or with one of its own.
+        let db = Db::memory().unwrap();
+        assert!(arrive(&db, "SD", 100, &sd(1)));
+        assert!(!arrive(&db, "HD", 101, &other(1)));
+        assert!(!arrive(&db, "HD", 102, &late));
+        let shown = db.raw(CHAT, "HD").unwrap().expect("the copy");
+        assert_eq!(shown.image_message.jpeg_thumbnail, Some(jpeg(1, 48)));
+        assert!(!arrive(&db, "AGAIN", 103, &late));
+        assert_eq!(db.better_copy(CHAT, "SD").unwrap().as_deref(), Some("HD"));
+        // A message already read does not vanish: not a text, nor a photo of its own.
+        let db = Db::memory().unwrap();
+        let mut text = wa::Message::default();
+        text.conversation = Some("a promise".to_owned());
+        assert!(arrive(&db, "SD", 100, &sd(1)));
+        assert!(arrive(&db, "TEXT", 101, &text));
+        assert!(arrive(&db, "PHOTO", 102, &sd(5)));
+        arrive(&db, "TEXT", 103, &late);
+        arrive(&db, "PHOTO", 104, &late);
+        assert_eq!(ids(&db), ["SD", "TEXT", "PHOTO"]);
+        assert_eq!(db.better_copy(CHAT, "SD").unwrap(), None);
+        // Nor does a text go for a copy, whatever it says it is.
+        let said = tied(text, Tie::ORIGINAL_IMAGE_DUAL_UPLOAD, "SD");
+        assert!(arrive(&db, "SAID", 105, &said));
+        assert_eq!(ids(&db), ["SD", "TEXT", "PHOTO", "SAID"]);
+    }
+
+    #[test]
+    fn a_copy_an_earlier_version_stored_joins_its_message_when_history_names_it() {
+        let db = Db::memory().unwrap();
+        assert!(arrive(&db, "SD", 100, &sd(1)));
+        db.write(|b| {
+            b.insert_message(&Stored {
+                chat: CHAT,
+                id: "HD",
+                sender: CHAT,
+                push_name: None,
+                from_me: false,
+                ts: 101,
+                status: Status::None,
+                raw: Some(&hd(None)),
+                notice: None,
+            })
+        })
+        .unwrap();
+        assert_eq!(ids(&db), ["SD", "HD"]);
+        let copy = tied(hd(None), Tie::HD_IMAGE_DUAL_UPLOAD, "SD");
+        assert!(!arrive(&db, "HD", 101, &copy));
+        assert_eq!(ids(&db), ["SD"]);
+        assert_eq!(db.better_copy(CHAT, "SD").unwrap().as_deref(), Some("HD"));
     }
 
     #[test]

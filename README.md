@@ -463,8 +463,8 @@ tests on macOS; the app itself has not been tried on a Mac yet.
 - Windows notifications: shown under the AppUserModelID `Chigosapp.Desktop`, registered for your
   user only (`HKCU\Software\Classes\AppUserModelId\Chigosapp.Desktop`, a name and the icon
   copied to `notification-icon.png`) the first time one is shown and removed when you log out.
-  Muted, archived and locked chats never notify, nor anything while the window has the focus; a click
-  brings the window back and opens the chat. Windows' Do not disturb and focus settings apply;
+  Muted, archived and locked chats never notify (a call from a locked one rings without saying who it
+  is), nor anything while the window has the focus; a click brings the window back and opens the chat. Windows' Do not disturb and focus settings apply;
   during full-screen games and presentations they go straight to the notification center.
 - Keyboard shortcuts as WhatsApp's: Ctrl+N new chat, Ctrl+Shift+] / Ctrl+Tab next chat, Ctrl+Shift+[ /
   Ctrl+Shift+Tab previous chat, Ctrl+E archive, Ctrl+Shift+M mute, Ctrl+Shift+U mark as unread,

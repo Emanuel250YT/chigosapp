@@ -476,6 +476,51 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_never_shows_what_another_chat_says() {
+        use whatsapp_rust::prelude::{MessageBuilderExt, MessageExt};
+        use whatsapp_rust::waproto::whatsapp as wa;
+        let db = Db::memory().unwrap();
+        let (group, chat) = ("120363000000000099@g.us", "222@s.whatsapp.net");
+        store(&db, group, "SECRET", 100, "the surprise is on Friday");
+        store(&db, chat, "HERE", 101, "see you there");
+        // Whoever writes names any message and says nothing of what it says.
+        let quoting = |id: &str, from: Option<&str>| {
+            let mut context = wa::ContextInfo::default();
+            context.stanza_id = Some(id.to_owned());
+            context.participant = Some(chat.to_owned());
+            context.remote_jid = from.map(str::to_owned);
+            let mut message = wa::Message::text("look");
+            message.set_context_info(context);
+            message
+        };
+        for (ts, id, message) in [
+            (102, "ACROSS", quoting("SECRET", Some(group))),
+            (103, "ITS_OWN", quoting("HERE", None)),
+        ] {
+            db.write(|b| {
+                b.insert_message(&crate::db::Stored {
+                    chat,
+                    id,
+                    sender: chat,
+                    push_name: None,
+                    from_me: false,
+                    ts,
+                    status: crate::model::Status::None,
+                    raw: Some(&message),
+                    notice: None,
+                })
+            })
+            .unwrap();
+        }
+        let shown = |id: &str| {
+            let message = db.message(chat, id).unwrap().expect("stored");
+            message.quote.expect("a quote").summary
+        };
+        assert!(!shown("ACROSS").contains("surprise"), "{}", shown("ACROSS"));
+        assert!(shown("ITS_OWN").contains("see you there"));
+    }
+
+    #[test]
     fn a_muted_community_mutes_its_groups_the_new_ones_too() {
         use crate::db::ChatFlag;
         let db = Db::memory().unwrap();

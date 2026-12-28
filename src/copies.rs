@@ -131,6 +131,67 @@ fn tie_of(message: &wa::Message) -> Option<&wa::MessageAssociation> {
     None
 }
 
+/// Whether a copy that names its message shows what that one does. Both are written by their
+/// sender, who could otherwise put another picture in the place of one already seen, or make a
+/// message vanish: a copy is a photo or video sent right after its message, the `better` ones
+/// of the same kind, with the same proportions and, when both came with one, the same small
+/// picture. Times are the server's.
+pub fn belongs(better: bool, copy: (&wa::Message, i64), message: (&wa::Message, i64)) -> bool {
+    let (Some(one), Some(other)) = (Shown::of(copy.0), Shown::of(message.0)) else {
+        return false;
+    };
+    if !(-BEFORE..=APART).contains(&(copy.1 - message.1)) {
+        return false;
+    }
+    // A motion photo's seconds, or the original file, are never shown.
+    if !better {
+        return true;
+    }
+    one.photo == other.photo
+        && (!one.photo || same_shape(one.size, other.size))
+        && match (
+            one.thumb.as_deref().and_then(shrink),
+            other.thumb.as_deref().and_then(shrink),
+        ) {
+            (Some(one), Some(other)) => difference(&one, &other) < ALIKE,
+            _ => true,
+        }
+}
+
+/// What a photo or video says of itself.
+struct Shown {
+    photo: bool,
+    size: (u32, u32),
+    thumb: Option<Vec<u8>>,
+}
+
+impl Shown {
+    /// `None` for any other message.
+    fn of(message: &wa::Message) -> Option<Self> {
+        let base = message.get_base_message();
+        let (photo, width, height, thumb) = if let Some(image) = base.image_message.as_option() {
+            (true, image.width, image.height, &image.jpeg_thumbnail)
+        } else {
+            let video = base.video_message.as_option()?;
+            (false, video.width, video.height, &video.jpeg_thumbnail)
+        };
+        Some(Self {
+            photo,
+            size: (width.unwrap_or(0), height.unwrap_or(0)),
+            thumb: thumb.as_deref().map(<[u8]>::to_vec),
+        })
+    }
+}
+
+/// Whether two sizes have the same proportions, as far as they are known.
+fn same_shape(one: (u32, u32), other: (u32, u32)) -> bool {
+    let shape = |(w, h): (u32, u32)| (w > 0 && h > 0).then(|| w as f32 / h as f32);
+    match (shape(one), shape(other)) {
+        (Some(one), Some(other)) => (one - other).abs() < 0.03,
+        _ => true,
+    }
+}
+
 /// What tells which message a copy belongs to when it does not say it.
 #[derive(Clone, Debug)]
 pub struct Look {
@@ -177,14 +238,9 @@ impl Look {
             .context_info()?
             .paired_media_type
             .filter(|paired| *paired != Paired::NOT_PAIRED_MEDIA)?;
-        let base = message.get_base_message();
-        let (size, thumb) = if let Some(image) = base.image_message.as_option() {
-            ((image.width, image.height), &image.jpeg_thumbnail)
-        } else {
-            let video = base.video_message.as_option()?;
-            ((video.width, video.height), &video.jpeg_thumbnail)
-        };
-        let picture = thumb
+        let shown = Shown::of(message)?;
+        let picture = shown
+            .thumb
             .as_deref()
             .and_then(shrink)
             .or_else(|| preview().as_deref().and_then(shrink));
@@ -192,7 +248,7 @@ impl Look {
             id: id.to_owned(),
             ts,
             paired,
-            size: (size.0.unwrap_or(0), size.1.unwrap_or(0)),
+            size: shown.size,
             picture,
         })
     }
@@ -222,11 +278,7 @@ impl Look {
             self.paired,
             Paired::HD_IMAGE_CHILD | Paired::ORIGINAL_IMAGE_CHILD
         );
-        let shape = |(w, h): (u32, u32)| (w > 0 && h > 0).then(|| w as f32 / h as f32);
-        match (shape(self.size), shape(other.size)) {
-            (Some(a), Some(b)) if photo => (a - b).abs() < 0.03,
-            _ => true,
-        }
+        !photo || same_shape(self.size, other.size)
     }
 }
 

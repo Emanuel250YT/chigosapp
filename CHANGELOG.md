@@ -15,7 +15,8 @@ All notable changes to Chigosapp are listed here. The format follows
 - Mentions: typing `@` in a group opens a list of its members that narrows as you type (arrows,
   Enter, Tab or a click pick one), in messages, captions and edits. The person is notified.
 - Chats locked on the phone ("Locked chats") stay out of the chat list, the searches, the Media
-  section, the starred messages and the notifications.
+  section, the starred messages, the calls, the orders and the notifications; a call from one rings
+  without saying who it is.
 - A click on a reply's quote goes to the message it answers, in its group too when it was answered
   in private.
 - An audio message goes on playing when you leave its chat: a bar at the top of the window, in every

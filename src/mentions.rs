@@ -231,6 +231,20 @@ impl App {
         self.mentions.chosen.get(chat).cloned().unwrap_or_default()
     }
 
+    /// Changes the people picked for a chat's draft (another text takes its place in the box);
+    /// returns the ones there were.
+    pub fn set_picked(
+        &mut self,
+        chat: &str,
+        picked: Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
+        let before = self.mentions.chosen.remove(chat).unwrap_or_default();
+        if !picked.is_empty() {
+            self.mentions.chosen.insert(chat.to_owned(), picked);
+        }
+        before
+    }
+
     /// A draft's text as it is sent and the people it mentions. They are forgotten with it.
     pub fn take_mentions(&mut self, chat: &str, text: &str) -> (String, Vec<String>) {
         match self.mentions.chosen.remove(chat) {

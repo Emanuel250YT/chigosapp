@@ -529,7 +529,14 @@ impl App {
             Ok(chats) => {
                 let (locked, listed): (Vec<Chat>, Vec<Chat>) =
                     chats.into_iter().partition(|chat| chat.locked);
-                self.locked = locked.into_iter().map(|chat| chat.id).collect();
+                let locked: HashSet<ChatId> = locked.into_iter().map(|chat| chat.id).collect();
+                if locked != self.locked {
+                    // The call history and the orders leave them out too.
+                    crate::calls::changed(self);
+                    let orders = &mut self.business.orders.orders;
+                    orders.retain(|order| !locked.contains(&order.chat));
+                    self.locked = locked;
+                }
                 self.chats = listed;
             }
             Err(error) => paths::debug_log(&format!("chats: {error:#}")),

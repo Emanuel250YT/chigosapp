@@ -1329,7 +1329,9 @@ fn longest_mute(a: i64, b: i64) -> i64 {
 }
 
 /// Fills in what a quote shows when the message did not carry it (a comment names only the
-/// message it is on): the quoted message's summary, from the store.
+/// message it is on): the quoted message's summary, from the store. Only from this chat: whoever
+/// wrote the message says which one it quotes, and another chat's words (a locked one's, even)
+/// have no place here.
 fn fill_quotes(conn: &Connection, chat: &str, messages: &mut [Message]) -> Result<()> {
     let mut stmt = conn
         .prepare_cached("SELECT sender, notice, raw FROM messages WHERE chat = ?1 AND id = ?2")?;
@@ -1337,12 +1339,15 @@ fn fill_quotes(conn: &Connection, chat: &str, messages: &mut [Message]) -> Resul
         let Some(quote) = message.quote.as_mut().filter(|q| q.summary.is_empty()) else {
             continue;
         };
-        let found: Option<(String, Option<String>, Option<Vec<u8>>)> = stmt
-            .query_row(
-                params![quote.chat.as_deref().unwrap_or(chat), quote.id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
+        let here = quote.chat.as_deref().is_none_or(|from| from == chat);
+        let found: Option<(String, Option<String>, Option<Vec<u8>>)> = if here {
+            stmt.query_row(params![chat, quote.id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?
+        } else {
+            None
+        };
         let summary = found.and_then(|(sender, notice, raw)| {
             if quote.sender.is_none() {
                 quote.sender = Some(sender.clone());

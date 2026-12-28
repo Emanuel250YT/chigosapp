@@ -160,9 +160,8 @@ impl App {
             self.playback.close_viewer();
         }
         self.starred.forget(chat, ids);
-        if let Some(gallery) = self.gallery.as_mut() {
-            gallery.forget(chat, ids);
-        }
+        self.forget_media(chat, ids);
         self.pins.changed(Some(chat));
+        self.audio_follows();
     }
 }

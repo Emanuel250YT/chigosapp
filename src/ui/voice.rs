@@ -147,7 +147,7 @@ fn finish(app: &mut App, send: bool) {
         app.notify(t!("Too short to send: record at least a second"));
         return;
     }
-    let quote = app.reply_to.take().map(|m| m.id);
+    let quote = app.reply_to.take().map(Into::into);
     app.scroll_to_bottom = 3;
     app.send(Command::Voice(VoiceCommand::Send {
         chat,
@@ -288,6 +288,17 @@ fn levels(app: &mut App, ui: &Ui, m: &Message) -> Option<Arc<[u8]>> {
         .waveform(&app.db, &key, file.as_deref(), waker(ui.ctx()))
 }
 
+/// Does the seek asked for before the audio playing was decoded, once it is.
+pub(super) fn seek_when_ready(app: &mut App) {
+    if let Some(((chat, id), fraction)) = app.voice_notes.pending_seek.clone()
+        && let Some(note) = app.voice.as_ref().filter(|v| v.chat == chat && v.id == id)
+        && (note.player.loaded() || note.player.error().is_some())
+    {
+        note.player.seek(fraction);
+        app.voice_notes.pending_seek = None;
+    }
+}
+
 /// Paints an audio message's player in `rect` (`HEIGHT` tall). Returns the response of its
 /// controls, which take clicks and drags before the bubble does.
 pub fn paint(app: &mut App, ui: &Ui, m: &Message, rect: Rect, outgoing: bool) -> egui::Response {
@@ -301,21 +312,7 @@ pub fn paint(app: &mut App, ui: &Ui, m: &Message, rect: Rect, outgoing: bool) ->
     if voice && state.is_none() && !app.demo {
         app.download(m);
     }
-    // A seek asked for before the audio was decoded.
-    if let Some((_, fraction)) = app
-        .voice_notes
-        .pending_seek
-        .clone()
-        .filter(|(k, _)| *k == key)
-        && let Some(note) = app
-            .voice
-            .as_ref()
-            .filter(|v| v.chat == m.chat && v.id == m.id)
-        && (note.player.loaded() || note.player.error().is_some())
-    {
-        note.player.seek(fraction);
-        app.voice_notes.pending_seek = None;
-    }
+    seek_when_ready(app);
     let current = app
         .voice
         .as_ref()
@@ -590,7 +587,7 @@ fn played_mark(ui: &Ui, center: egui::Pos2, m: &Message, outgoing: bool) {
     );
 }
 
-fn spinner(ui: &Ui, center: egui::Pos2, radius: f32) {
+pub(super) fn spinner(ui: &Ui, center: egui::Pos2, radius: f32) {
     let t = ui.input(|i| i.time) as f32;
     let start = t * 5.0;
     let points: Vec<egui::Pos2> = (0..=24)

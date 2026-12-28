@@ -164,6 +164,8 @@ pub fn links(text: &str) -> Vec<(Range<usize>, String)> {
 pub struct Rich {
     pub job: LayoutJob,
     pub links: Vec<(Range<usize>, String)>,
+    /// Where the names swapped in are, and which of them.
+    pub mentions: Vec<(Range<usize>, usize)>,
     pub lines: Vec<Line>,
 }
 
@@ -306,6 +308,39 @@ pub fn layout_editing(text: &str, size: f32, color: Color32, wrap: f32) -> Layou
     job
 }
 
+/// Colors parts of a text already laid out (byte ranges), splitting its sections where they
+/// start and end.
+pub fn tint(job: &mut LayoutJob, ranges: &[Range<usize>], color: Color32) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut sections = Vec::with_capacity(job.sections.len() + 2 * ranges.len());
+    for section in job.sections.drain(..) {
+        let (start, end) = (section.byte_range.start.0, section.byte_range.end.0);
+        let mut cuts = vec![start, end];
+        cuts.extend(
+            ranges
+                .iter()
+                .flat_map(|range| [range.start, range.end])
+                .filter(|edge| *edge > start && *edge < end),
+        );
+        cuts.sort_unstable();
+        cuts.dedup();
+        for pair in cuts.windows(2) {
+            let mut piece = section.clone();
+            piece.byte_range = egui::text::ByteIndex(pair[0])..egui::text::ByteIndex(pair[1]);
+            if ranges
+                .iter()
+                .any(|range| range.start <= pair[0] && pair[1] <= range.end)
+            {
+                piece.format.color = color;
+            }
+            sections.push(piece);
+        }
+    }
+    job.sections = sections;
+}
+
 fn text_format(style: Style, size: f32, color: Color32) -> TextFormat {
     let font_id = if style.mono {
         FontId::new(size - 1.0, FontFamily::Monospace)
@@ -414,6 +449,7 @@ pub fn layout(text: &str, size: f32, color: Color32, wrap: f32, names: &[String]
         return Rich {
             job,
             links: found,
+            mentions: Vec::new(),
             lines,
         };
     }
@@ -430,6 +466,7 @@ fn swap_in_names(job: LayoutJob, found: Vec<(Range<usize>, String)>, names: &[St
     out.sections.clear();
     // (position in the old text, length change) for each placeholder, in order.
     let mut shifts: Vec<(usize, isize)> = Vec::new();
+    let mut mentions = Vec::new();
     for section in &job.sections {
         let (start, end) = (section.byte_range.start.0, section.byte_range.end.0);
         let mut rest = &job.text[start..end];
@@ -443,11 +480,15 @@ fn swap_in_names(job: LayoutJob, found: Vec<(Range<usize>, String)>, names: &[St
             }
             let after = close + MARK_CLOSE.len_utf8();
             let marker = &rest[open..after];
-            let shown = rest[open + MARK_OPEN.len_utf8()..close]
+            let named = rest[open + MARK_OPEN.len_utf8()..close]
                 .parse::<usize>()
                 .ok()
-                .and_then(|i| names.get(i))
-                .map_or(marker, String::as_str);
+                .filter(|index| *index < names.len());
+            let shown = named.map_or(marker, |index| names[index].as_str());
+            if let Some(index) = named {
+                let from = out.text.len();
+                mentions.push((from..from + shown.len(), index));
+            }
             let format = TextFormat {
                 font_id: section.format.font_id.clone(),
                 color: theme::LINK,
@@ -477,6 +518,7 @@ fn swap_in_names(job: LayoutJob, found: Vec<(Range<usize>, String)>, names: &[St
     Rich {
         job: out,
         links,
+        mentions,
         lines: Vec::new(),
     }
 }

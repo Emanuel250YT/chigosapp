@@ -60,6 +60,7 @@ pub fn fill(db: &Db) {
             pinned: false,
             archived: false,
             muted_until: 0,
+            locked: false,
         })
     });
     if let Err(error) = written {

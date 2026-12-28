@@ -425,7 +425,7 @@ impl Ingest {
         client: &Client,
         chat: &str,
         hash: &str,
-        quote: Option<String>,
+        quote: Option<crate::model::Quoted>,
     ) -> Result<()> {
         let sticker = self.db.sticker(hash)?.context(said_gone())?;
         if sticker.lottie {

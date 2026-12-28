@@ -93,15 +93,18 @@ impl Thumbs {
 
     /// The downloaded file of a video or document message, when an earlier run left it on
     /// disk; looked for once per message. Demo runs never look (it is the real data folder).
-    pub fn stored_file(&mut self, demo: bool, message: &Message) -> Option<PathBuf> {
+    pub fn stored_file(
+        &mut self,
+        db: &crate::db::Db,
+        demo: bool,
+        message: &Message,
+    ) -> Option<PathBuf> {
         if demo {
             return None;
         }
         self.files
             .entry((message.chat.clone(), message.id.clone()))
-            .or_insert_with(|| {
-                crate::session::downloaded_file(&message.chat, &message.id, &message.body)
-            })
+            .or_insert_with(|| crate::session::best_file(db, message))
             .clone()
     }
 

@@ -252,6 +252,8 @@ impl Ingest {
         if crate::session::stored_picture(&job.chat, &job.id, job.kind == Kind::Sticker).is_some() {
             return Outcome::OnDisk;
         }
+        // A photo that came again in HD: the copy goes in its place, also on screen.
+        let copied = self.db.copied(&job.chat, &job.id).ok().flatten();
         match self.db.raw(&job.chat, &job.id) {
             Ok(Some(raw)) if kind_of(&raw) == Some(job.kind) => {}
             Ok(_) => return Outcome::Skipped,
@@ -261,7 +263,16 @@ impl Ingest {
             .download_with(client, &job.chat, &job.id, RECOVERY)
             .await
         {
-            Ok(_) => Outcome::Downloaded,
+            Ok(path) => {
+                if let Some(id) = copied {
+                    self.out.send(crate::session::Event::Media {
+                        chat: job.chat.clone(),
+                        id,
+                        result: Ok(path),
+                    });
+                }
+                Outcome::Downloaded
+            }
             Err(error) if error.is::<Expired>() => Outcome::Expired,
             Err(error) if error.is::<crate::playback::picture::TooBig>() => Outcome::TooBig,
             Err(_) => Outcome::Failed,

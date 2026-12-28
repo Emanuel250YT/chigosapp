@@ -55,11 +55,14 @@ const COLUMNS: &str = "id, chat, from_me, video, outcome, ts, duration, link, sy
 
 impl Db {
     /// The newest `limit` calls, newest first; a person's calls filed under their LID and under
-    /// their number show under the number.
+    /// their number show under the number. Those of the chats locked on the phone are left out.
     pub fn call_history(&self, limit: usize) -> Result<Vec<CallRecord>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM calls WHERE deleted = 0 ORDER BY ts DESC, id LIMIT ?1"
+            "SELECT {COLUMNS} FROM calls WHERE deleted = 0
+               AND COALESCE((SELECT pn FROM aliases WHERE lid = calls.chat), calls.chat)
+                   NOT IN (SELECT id FROM chats WHERE locked = 1)
+             ORDER BY ts DESC, id LIMIT ?1"
         ))?;
         let rows = stmt.query_map([limit as i64], record)?;
         let mut history: Vec<CallRecord> = rows.collect::<rusqlite::Result<_>>()?;
@@ -208,6 +211,34 @@ mod tests {
         let history = db.call_history(10).unwrap();
         assert!(history[0].synced);
         assert!(!history[0].unseen());
+    }
+
+    #[test]
+    fn the_calls_of_a_locked_chat_are_left_out() {
+        use crate::db::ChatFlag;
+        let db = Db::memory().unwrap();
+        let mut lid = call("D", true, Outcome::Missed);
+        lid.chat = "100000000000001@lid".to_owned();
+        let number = call("E", true, Outcome::Missed);
+        let mut other = call("F", true, Outcome::Missed);
+        other.chat = "5491155550124@s.whatsapp.net".to_owned();
+        let lock = |on| {
+            db.write(|b| b.set_chat_flag(&number.chat, ChatFlag::Locked, on))
+                .unwrap()
+        };
+        db.write(|b| {
+            b.set_alias(&lid.chat, &number.chat)?;
+            b.put_call(&lid)?;
+            b.put_call(&number)?;
+            b.put_call(&other)
+        })
+        .unwrap();
+        lock(1);
+        let history = db.call_history(10).unwrap();
+        assert_eq!(history.len(), 1, "by number and by LID");
+        assert_eq!(history[0].id, "F");
+        lock(0);
+        assert_eq!(db.call_history(10).unwrap().len(), 3);
     }
 
     #[test]

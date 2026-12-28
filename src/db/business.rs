@@ -78,8 +78,8 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The order messages in the store, newest first: messages stored since the last look are
-    /// looked through first.
+    /// The order messages in the store, newest first, but for the chats locked on the phone:
+    /// messages stored since the last look are looked through first.
     pub fn orders(&self) -> Result<Vec<Order>> {
         self.find_orders()?;
         let rows: Vec<(String, String, i64, bool, Vec<u8>)> = {
@@ -90,6 +90,7 @@ impl Db {
                  JOIN messages m ON m.id = o.id
                    AND m.chat IN (o.chat, (SELECT pn FROM aliases WHERE lid = o.chat))
                  WHERE m.raw IS NOT NULL AND m.deleted = 0
+                   AND m.chat NOT IN (SELECT id FROM chats WHERE locked = 1)
                  ORDER BY m.ts DESC",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -272,6 +273,22 @@ mod tests {
         let ids: Vec<&str> = found.iter().map(|o| o.id.as_str()).collect();
         assert_eq!(ids, vec!["C", "B"], "newest first");
         assert_eq!(found[0].items, 5);
+    }
+
+    #[test]
+    fn the_orders_of_a_locked_chat_are_left_out() {
+        use crate::db::ChatFlag;
+        let db = Db::memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        store(&db, chat, "A", 1, &order(2));
+        let lock = |on| {
+            db.write(|b| b.set_chat_flag(chat, ChatFlag::Locked, on))
+                .unwrap()
+        };
+        lock(1);
+        assert!(db.orders().unwrap().is_empty());
+        lock(0);
+        assert_eq!(db.orders().unwrap().len(), 1);
     }
 
     #[test]

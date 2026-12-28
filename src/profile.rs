@@ -155,6 +155,17 @@ impl ProfileView {
             .find(|m| m.id == id)
     }
 
+    /// Takes deleted messages out of the strip and the lists.
+    pub fn forget(&mut self, chat: &str, ids: &[String]) {
+        if self.chat != chat {
+            return;
+        }
+        self.strip.retain(|m| !ids.contains(&m.id));
+        for list in &mut self.lists {
+            list.items.retain(|m| !ids.contains(&m.id));
+        }
+    }
+
     fn ask(&self, request: Request) {
         if let Some(requests) = &self.requests {
             let _ = requests.send(request);
@@ -182,6 +193,16 @@ impl ProfileView {
 }
 
 impl App {
+    /// Opens a person's chat with their info beside it.
+    pub fn show_contact(&mut self, ctx: &egui::Context, chat: &str) {
+        self.open_chat(ctx, chat.to_owned());
+        if self.open.as_deref() == Some(chat)
+            && self.profile.as_ref().is_none_or(|p| p.chat != chat)
+        {
+            self.toggle_profile(ctx);
+        }
+    }
+
     /// Opens the info panel for the open chat (it takes the search panel's place), or closes
     /// it when it is already open.
     pub fn toggle_profile(&mut self, ctx: &egui::Context) {

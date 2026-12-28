@@ -58,6 +58,8 @@ pub struct Chat {
     pub unread: u32,
     pub pinned: bool,
     pub archived: bool,
+    /// Locked on the phone (its "Locked chats"): never listed or announced here.
+    pub locked: bool,
     /// Unix seconds; 0 = not muted, -1 = muted forever.
     pub muted_until: i64,
     /// One line summary of the last message.
@@ -317,6 +319,26 @@ pub struct Quote {
     pub id: String,
     pub sender: Option<String>,
     pub summary: String,
+    /// The group the quoted message is in, when this is a private reply to it. The sender's
+    /// word: it is named only when it is a group of ours.
+    pub chat: Option<ChatId>,
+}
+
+/// The message an outgoing one answers: its id and the chat it is in, which is another one when
+/// a group's message is answered in private.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Quoted {
+    pub chat: ChatId,
+    pub id: String,
+}
+
+impl From<Message> for Quoted {
+    fn from(message: Message) -> Self {
+        Self {
+            chat: message.chat,
+            id: message.id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

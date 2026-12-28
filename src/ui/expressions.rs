@@ -789,7 +789,7 @@ fn send_gif(app: &mut App, chat_id: &str, source: GifSource, sending: Sending) {
     if !app.demo {
         app.expressions.sending.insert(token, sending);
     }
-    let quote = app.reply_to.take().map(|m| m.id);
+    let quote = app.reply_to.take().map(Into::into);
     app.send(Command::SendGif {
         chat: chat_id.to_owned(),
         source,

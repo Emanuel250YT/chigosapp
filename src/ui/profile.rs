@@ -29,7 +29,6 @@ enum Action {
     Tab(ProfileTab),
     View(Message),
     OpenDoc(Message),
-    OpenChat(String),
     /// The profile photo, full size.
     Photo(String, std::sync::Arc<[u8]>),
     /// The end of a list came into view: its next page.
@@ -73,8 +72,10 @@ pub fn panel(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
                 });
         }
     }
-    app.profile = Some(view);
-    let ctx = ui.ctx().clone();
+    // A member's menu may have opened their chat, with an info panel of its own.
+    if app.profile.is_none() && app.open.as_deref() == Some(view.chat.as_str()) {
+        app.profile = Some(view);
+    }
     for action in actions {
         match action {
             Action::Close => app.profile = None,
@@ -94,7 +95,6 @@ pub fn panel(app: &mut App, ui: &mut Ui, chat: &Chat, title: &str) {
                 app.download(&message);
                 app.viewer = Some((message.chat.clone(), message.id.clone()));
             }
-            Action::OpenChat(jid) => app.open_chat(&ctx, jid),
             Action::Photo(title, bytes) => app.show_photo(&title, bytes),
         }
     }
@@ -321,7 +321,7 @@ fn overview(
             caption(ui, &tn!("{n} member|{n} members", n = count));
             ui.add_space(4.0);
             for member in &info.members {
-                member_row(app, ui, &member.jid, member.admin, actions);
+                member_row(app, ui, &member.jid, member.admin);
             }
             if (info.members.len() as u32) < count {
                 ui.add_space(6.0);
@@ -402,7 +402,7 @@ fn shared_preview(app: &mut App, ui: &mut Ui, view: &ProfileView, actions: &mut 
     });
 }
 
-fn member_row(app: &mut App, ui: &mut Ui, jid: &str, admin: bool, actions: &mut Vec<Action>) {
+fn member_row(app: &mut App, ui: &mut Ui, jid: &str, admin: bool) {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, MEMBER_ROW), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -473,12 +473,7 @@ fn member_row(app: &mut App, ui: &mut Ui, jid: &str, admin: bool, actions: &mut 
             );
         }
     }
-    if response.clicked() && !me {
-        actions.push(Action::OpenChat(jid.to_owned()));
-    }
-    if !me {
-        response.context_menu(|ui| crate::ui::block::person_menu(app, ui, jid));
-    }
+    crate::ui::block::person_clicks(app, &response, jid);
 }
 
 fn tabs(ui: &mut Ui, view: &ProfileView, actions: &mut Vec<Action>) {
@@ -602,7 +597,9 @@ fn media_grid(app: &mut App, ui: &mut Ui, list: &SharedList, actions: &mut Vec<A
 /// download on its way. Photos and GIFs download by themselves once in view. Returns whether
 /// it was clicked.
 fn thumbnail(app: &mut App, ui: &mut Ui, message: &Message, cell: Rect) -> bool {
-    thumbnail_tile(app, ui, message, cell).clicked()
+    let response = thumbnail_tile(app, ui, message, cell);
+    crate::ui::chat::media_menu(app, &response, message);
+    response.clicked()
 }
 
 /// [`thumbnail`], answering with the tile's response (for its right-click menu).
@@ -648,7 +645,7 @@ pub(super) fn thumbnail_tile(
         let mut state = app.media.get(&key).cloned();
         if state.is_none()
             && video
-            && let Some(path) = app.thumbs.stored_file(app.demo, message)
+            && let Some(path) = app.thumbs.stored_file(&app.db, app.demo, message)
         {
             state = Some(Media::Ready(path));
         }
@@ -884,7 +881,7 @@ pub(super) fn doc_tile(app: &mut App, ui: &Ui, message: &Message, tile: Rect) {
         let key = (message.chat.clone(), message.id.clone());
         let path = match app.media.get(&key) {
             Some(Media::Ready(path)) => Some(path.clone()),
-            _ => app.thumbs.stored_file(app.demo, message),
+            _ => app.thumbs.stored_file(&app.db, app.demo, message),
         };
         if let Some(path) = path
             && let Thumb::Ready(page) = app.thumbs.get(ui.ctx(), &path, Kind::FirstPage)
@@ -980,6 +977,7 @@ fn docs(app: &mut App, ui: &mut Ui, list: &SharedList, actions: &mut Vec<Action>
         if response.clicked() {
             actions.push(Action::OpenDoc(message.clone()));
         }
+        crate::ui::chat::media_menu(app, &response, message);
     }
 }
 
@@ -1121,6 +1119,7 @@ fn links(app: &mut App, ui: &mut Ui, list: &SharedList) {
         if crate::ui::link_opened(&response) {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
         }
+        crate::ui::chat::media_menu(app, &response, message);
     }
 }
 

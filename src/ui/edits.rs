@@ -18,7 +18,9 @@ use crate::ui::starred::menu_button;
 /// "Edit", in the menu of our own text or caption while WhatsApp still allows it.
 pub fn edit_entry(app: &mut App, ui: &mut Ui, m: &Message) {
     if can_edit(m, paths::now_secs()) && menu_button(ui, glyph::EDIT, t!("Edit"), None).clicked() {
-        app.start_edit(m);
+        if app.bring_chat(&ui.ctx().clone(), &m.chat) {
+            app.start_edit(m);
+        }
         ui.close();
     }
 }

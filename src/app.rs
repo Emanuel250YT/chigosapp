@@ -14,7 +14,7 @@ use crate::call::{CallUpdate, Participant};
 use crate::db::{Db, Names};
 use crate::model::clock;
 use crate::model::{
-    Body, Chat, ChatId, ChatKind, Message, Status, jid_user, mention_tokens, phone_label,
+    Body, Chat, ChatId, ChatKind, Message, Quoted, Status, jid_user, mention_tokens, phone_label,
 };
 use crate::paths;
 use crate::playback::Playback;
@@ -74,7 +74,10 @@ pub struct App {
     pub commands: UnboundedSender<Command>,
     events: Receiver<Event>,
     pub db: Arc<Db>,
+    /// The chats that are listed: not the ones locked on the phone.
     pub chats: Vec<Chat>,
+    /// The chats locked on the phone: never listed, opened or announced here.
+    pub locked: HashSet<ChatId>,
     pub names: Names,
     pub me: Option<String>,
     pub my_name: String,
@@ -115,6 +118,8 @@ pub struct App {
     pub reply_to: Option<Message>,
     /// Editing a message in the message box, and the delete dialog (`crate::edits`).
     pub edits: crate::edits::Edits,
+    /// Mentioning people while writing.
+    pub mentions: crate::mentions::Mentions,
     pub search: String,
     pub filter: Filter,
     /// The section picked on the navigation rail.
@@ -129,6 +134,8 @@ pub struct App {
     pub notice: Option<(String, Instant)>,
     /// Frames left to keep the open chat scrolled to its newest message (layout settles over a few).
     pub scroll_to_bottom: u8,
+    /// Where each chat was left (`crate::reading`).
+    pub reading: crate::reading::Reading,
     pub focus_composer: bool,
     pub last_typing_sent: Option<Instant>,
     pub demo: bool,
@@ -171,6 +178,8 @@ pub struct App {
     pub voice: Option<VoiceNote>,
     /// An audio message to play as soon as its download finishes.
     pub play_when_ready: Option<(ChatId, String)>,
+    /// The audio message playing out of sight, in the bar at the top (`crate::ui::listening`).
+    pub listening: Option<Message>,
     /// How fast audio messages play (1, 1.5 or 2): the last one picked, like on the phone.
     pub voice_speed: f32,
     /// Recording voice messages, audio waveforms and transcripts (`crate::ui::voice`).
@@ -360,6 +369,8 @@ pub struct VoiceNote {
     pub chat: ChatId,
     pub id: String,
     pub player: Voice,
+    /// A sticker's sound: it does not go on once its chat is left.
+    pub sticker: bool,
 }
 
 impl App {
@@ -370,6 +381,7 @@ impl App {
             events,
             db,
             chats: Vec::new(),
+            locked: HashSet::new(),
             names: Names::default(),
             me: None,
             my_name: String::new(),
@@ -396,6 +408,7 @@ impl App {
             pending: HashMap::new(),
             reply_to: None,
             edits: Default::default(),
+            mentions: Default::default(),
             search: String::new(),
             filter: Filter::All,
             section: Section::Chats,
@@ -406,6 +419,7 @@ impl App {
             viewer: None,
             notice: None,
             scroll_to_bottom: 0,
+            reading: Default::default(),
             focus_composer: false,
             last_typing_sent: None,
             demo: false,
@@ -429,6 +443,7 @@ impl App {
             call: None,
             voice: None,
             play_when_ready: None,
+            listening: None,
             voice_speed: 1.0,
             voice_notes: Default::default(),
             zoom: std::fs::read_to_string(zoom_file())
@@ -511,7 +526,19 @@ impl App {
 
     pub fn reload(&mut self) {
         match self.db.chats() {
-            Ok(chats) => self.chats = chats,
+            Ok(chats) => {
+                let (locked, listed): (Vec<Chat>, Vec<Chat>) =
+                    chats.into_iter().partition(|chat| chat.locked);
+                let locked: HashSet<ChatId> = locked.into_iter().map(|chat| chat.id).collect();
+                if locked != self.locked {
+                    // The call history and the orders leave them out too.
+                    crate::calls::changed(self);
+                    let orders = &mut self.business.orders.orders;
+                    orders.retain(|order| !locked.contains(&order.chat));
+                    self.locked = locked;
+                }
+                self.chats = listed;
+            }
             Err(error) => paths::debug_log(&format!("chats: {error:#}")),
         }
         if let Ok(names) = self.db.names() {
@@ -551,6 +578,15 @@ impl App {
         }
         if self.reload_due.is_some_and(|due| due <= Instant::now()) {
             self.reload();
+            // Locked on the phone while it was open here.
+            if self
+                .open
+                .as_ref()
+                .is_some_and(|open| self.locked.contains(open))
+            {
+                self.close_chat(ctx);
+            }
+            self.audio_follows();
         } else if let Some(due) = self.reload_due {
             ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
         }
@@ -654,10 +690,13 @@ impl App {
                 self.expressions.close();
                 self.expressions.gifs_changed();
                 self.voice = None;
+                self.listening = None;
+                self.play_when_ready = None;
                 self.call = None;
                 self.profile = None;
                 self.message_search = None;
                 self.has_newer = false;
+                self.reading = Default::default();
                 // The pictures made from downloads went with the media folder.
                 self.thumbs = Default::default();
                 self.my_profile = None;
@@ -690,8 +729,12 @@ impl App {
                     && let Some(slot) = self.messages.iter_mut().find(|m| m.id == id)
                 {
                     *slot = updated;
+                    // The server may have taken it at another time than this computer's.
+                    self.messages.sort_by_key(|m| m.ts);
                 }
                 self.edits_follow(&chat, &id, false);
+                self.media_lists_follow(&chat, &id);
+                self.audio_follows_one(&chat, &id);
             }
             Event::ChatChanged => self.reload_soon(),
             Event::ChatRemoved(chat) => {
@@ -703,6 +746,7 @@ impl App {
                         self.close_chat(ctx);
                     }
                 }
+                self.audio_follows();
             }
             Event::Typing {
                 chat,
@@ -724,6 +768,10 @@ impl App {
                 let known = self.presence.get(&jid).and_then(|(_, seen)| *seen);
                 self.presence
                     .insert(jid, (online, last_seen.filter(|t| *t > 0).or(known)));
+            }
+            Event::Members { chat, members } => {
+                self.mentions.members.insert(chat, members);
+                self.mentions.picker.stale = true;
             }
             Event::Profile(info) => self.profile_arrived(*info),
             Event::MyProfile(mine) => self.my_profile_arrived(*mine),
@@ -813,14 +861,9 @@ impl App {
         }
         if !message.from_me {
             self.typing.remove(&message.chat);
-            let muted = self
-                .chats
-                .iter()
-                .find(|c| c.id == message.chat)
-                .is_some_and(|c| c.is_muted(paths::now_secs()));
-            // Channel updates do not call for attention, as on the phone.
-            let channel = crate::channels::is_channel(&message.chat);
-            if !self.focused && !muted && !channel {
+            // The taskbar button flashes for what a toast would say, whatever the settings show.
+            let situation = crate::notify::Situation::of(self, &message);
+            if crate::notify::calls_attention(&message, situation) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                     egui::UserAttentionType::Informational,
                 ));
@@ -843,7 +886,7 @@ impl App {
                 self.messages.sort_by_key(|m| m.ts);
                 if from_me {
                     self.scroll_to_bottom = 3;
-                } else if self.focused {
+                } else if self.focused && self.reading.at_end() {
                     let chat = self.open.clone().unwrap_or_default();
                     self.send(Command::MarkRead {
                         chat,
@@ -1066,7 +1109,13 @@ impl App {
         let player = Voice::open(ctx, path);
         player.set_speed(self.voice_speed);
         self.mark_played(&chat, &id);
-        self.voice = Some(VoiceNote { chat, id, player });
+        self.play_when_ready = None;
+        self.voice = Some(VoiceNote {
+            chat,
+            id,
+            player,
+            sticker: false,
+        });
     }
 
     /// Picks how fast audio messages play, the one playing included.
@@ -1078,19 +1127,27 @@ impl App {
     }
 
     fn mark_played(&mut self, chat: &str, id: &str) {
-        let Some(message) = self
+        let unheard = |m: &Message| {
+            !m.from_me
+                && matches!(m.body, Body::Audio { voice: true, .. })
+                && m.status != Status::Played
+        };
+        let shown = self
             .messages
             .iter_mut()
-            .find(|m| m.chat == chat && m.id == id)
-        else {
-            return;
+            .find(|m| m.chat == chat && m.id == id);
+        let sender = match shown {
+            Some(message) if unheard(message) => {
+                message.status = Status::Played;
+                message.sender.clone()
+            }
+            Some(_) => return,
+            // Its download finished after its chat was left.
+            None => match self.db.message(chat, id) {
+                Ok(Some(message)) if unheard(&message) => message.sender,
+                _ => return,
+            },
         };
-        let voice = matches!(message.body, Body::Audio { voice: true, .. });
-        if message.from_me || !voice || message.status == Status::Played {
-            return;
-        }
-        message.status = Status::Played;
-        let sender = message.sender.clone();
         self.send(Command::MarkPlayed {
             chat: chat.to_owned(),
             id: id.to_owned(),
@@ -1106,6 +1163,10 @@ impl App {
         if self.open.as_deref() == Some(chat.as_str()) {
             return;
         }
+        if self.locked.contains(&chat) {
+            self.notify(t!("This chat is locked on your phone: open it there"));
+            return;
+        }
         if let Some(previous) = self.open.take()
             && self.last_typing_sent.is_some()
         {
@@ -1119,8 +1180,7 @@ impl App {
             ctx.forget_image(&uri);
         }
         self.playback.clear();
-        self.voice = None;
-        self.play_when_ready = None;
+        self.leave_audio();
         self.end_edit();
         self.edits.delete = None;
         self.open = Some(chat.clone());
@@ -1138,8 +1198,41 @@ impl App {
         if self.message_search.as_ref().is_some_and(|s| s.chat != chat) {
             self.message_search = None;
         }
+        self.return_to_place();
         self.subscribe_open_chat();
         self.mark_open_chat_read();
+    }
+
+    /// The chat a group's message is answered in privately: its author's. None for our own
+    /// messages and outside groups.
+    pub fn private_chat_of(&self, message: &Message) -> Option<ChatId> {
+        if ChatKind::of(&message.chat) != ChatKind::Group
+            || message.from_me
+            || self.is_me(&message.sender)
+        {
+            return None;
+        }
+        // Stored before the author's number was known: their chat is their number's.
+        let author = self
+            .names
+            .aliases
+            .get(&message.sender)
+            .unwrap_or(&message.sender);
+        (ChatKind::of(author) == ChatKind::Direct).then(|| author.clone())
+    }
+
+    /// Opens the author's chat with a group's message quoted in the composer.
+    pub fn reply_in_private(&mut self, ctx: &egui::Context, message: &Message) {
+        let Some(chat) = self.private_chat_of(message) else {
+            return;
+        };
+        crate::ui::rail::go(self, crate::app::Section::Chats);
+        self.open_chat(ctx, chat.clone());
+        // A locked chat does not open.
+        if self.open.as_deref() == Some(chat.as_str()) {
+            self.reply_to = Some(message.clone());
+            self.focus_composer = true;
+        }
     }
 
     /// Closes the open chat, as when it was deleted.
@@ -1152,8 +1245,7 @@ impl App {
         }
         self.messages.clear();
         self.playback.clear();
-        self.voice = None;
-        self.play_when_ready = None;
+        self.leave_audio();
         self.reply_to = None;
         self.end_edit();
         self.edits.delete = None;
@@ -1197,23 +1289,37 @@ impl App {
         let Some(chat) = self.open.clone() else {
             return;
         };
-        if !self.messages.iter().any(|m| m.id == id) {
-            match self.db.messages_around(&chat, id, PAGE / 2) {
-                Ok(Some((messages, older, newer))) => {
-                    self.messages = messages;
-                    self.has_older = older;
-                    self.has_newer = newer;
-                }
-                Ok(None) => return,
-                Err(error) => {
-                    paths::debug_log(&format!("messages: {error:#}"));
-                    return;
-                }
-            }
+        if !self.load_around(id) {
+            return;
         }
+        self.reading.go_elsewhere();
         self.scroll_to_bottom = 0;
         self.scroll_to_message = Some((id.to_owned(), 6));
         self.flash = Some((chat, id.to_owned(), Instant::now()));
+    }
+
+    /// Loads the part of the open chat around a message, unless it is loaded; returns whether
+    /// it is now.
+    pub(crate) fn load_around(&mut self, id: &str) -> bool {
+        if self.messages.iter().any(|m| m.id == id) {
+            return true;
+        }
+        let Some(chat) = self.open.clone() else {
+            return false;
+        };
+        match self.db.messages_around(&chat, id, PAGE / 2) {
+            Ok(Some((messages, older, newer))) => {
+                self.messages = messages;
+                self.has_older = older;
+                self.has_newer = newer;
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                paths::debug_log(&format!("messages: {error:#}"));
+                false
+            }
+        }
     }
 
     /// Loads the page after the newest loaded message, when the chat shows an older part.
@@ -1265,12 +1371,13 @@ impl App {
         }
     }
 
-    /// Sends read receipts for the open chat's unread messages when the window has focus.
+    /// Sends read receipts for the open chat's unread messages when the window has focus and
+    /// they are in view: scrolled up, they wait until the end is reached.
     pub fn mark_open_chat_read(&mut self) {
         let Some(chat) = self.open.clone() else {
             return;
         };
-        if !self.focused {
+        if !self.focused || !self.reading.at_end() {
             return;
         }
         let unread = self
@@ -1376,7 +1483,7 @@ impl App {
     }
 
     /// The saved contact name, the chat's name or `~` and the profile name, when one is known.
-    fn known_name(&self, jid: &str) -> Option<String> {
+    pub(crate) fn known_name(&self, jid: &str) -> Option<String> {
         let pn = self
             .names
             .aliases
@@ -1407,13 +1514,13 @@ impl App {
     }
 
     /// The `@number` mentions in `text` that name a known person, with the name to show (`@Name`,
-    /// or `@~Name` for an unverified profile name). `mentioned` are the JIDs the message says it
-    /// mentions; other numbers are looked up as phone numbers and LIDs.
+    /// or `@~Name` for an unverified profile name) and who they are. `mentioned` are the JIDs the
+    /// message says it mentions; other numbers are looked up as phone numbers and LIDs.
     fn mentions_in(
         &self,
         text: &str,
         mentioned: &[String],
-    ) -> Vec<(std::ops::Range<usize>, String)> {
+    ) -> Vec<(std::ops::Range<usize>, String, String)> {
         mention_tokens(text)
             .into_iter()
             .filter_map(|(range, user)| {
@@ -1422,18 +1529,17 @@ impl App {
                     .filter(|jid| jid_user(jid) == user)
                     .cloned()
                     .chain([format!("{user}@s.whatsapp.net"), format!("{user}@lid")]);
-                let name = candidates.into_iter().find_map(|jid| {
-                    if self.is_me(&jid) {
-                        Some(if self.my_name.is_empty() {
-                            t!("You").to_owned()
-                        } else {
-                            self.my_name.clone()
-                        })
+                let (name, jid) = candidates.into_iter().find_map(|jid| {
+                    let name = if !self.is_me(&jid) {
+                        self.known_name(&jid)?
+                    } else if self.my_name.is_empty() {
+                        t!("You").to_owned()
                     } else {
-                        self.known_name(&jid)
-                    }
+                        self.my_name.clone()
+                    };
+                    Some((name, jid))
                 })?;
-                Some((range, format!("@{name}")))
+                Some((range, format!("@{name}"), jid))
             })
             .collect()
     }
@@ -1442,7 +1548,7 @@ impl App {
     pub fn with_mentions(&self, text: &str, mentioned: &[String]) -> String {
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
-        for (range, name) in self.mentions_in(text, mentioned) {
+        for (range, name, _) in self.mentions_in(text, mentioned) {
             out.push_str(&text[last..range.start]);
             out.push_str(&name);
             last = range.end;
@@ -1453,19 +1559,26 @@ impl App {
 
     /// For text that goes through [`crate::markup::layout`]: each mention becomes a placeholder
     /// the layout swaps for its name only after formatting and links were read, so a name (which
-    /// its owner chooses) is never parsed as markup or as a link.
-    pub fn mention_marks(&self, text: &str, mentioned: &[String]) -> (String, Vec<String>) {
+    /// its owner chooses) is never parsed as markup or as a link. Returns the text, the names and
+    /// whose they are.
+    pub fn mention_marks(
+        &self,
+        text: &str,
+        mentioned: &[String],
+    ) -> (String, Vec<String>, Vec<String>) {
         let mut out = String::with_capacity(text.len());
         let mut names = Vec::new();
+        let mut people = Vec::new();
         let mut last = 0;
-        for (range, name) in self.mentions_in(text, mentioned) {
+        for (range, name, jid) in self.mentions_in(text, mentioned) {
             out.push_str(&text[last..range.start]);
             out.push_str(&crate::markup::placeholder(names.len()));
             names.push(name);
+            people.push(jid);
             last = range.end;
         }
         out.push_str(&text[last..]);
-        (out, names)
+        (out, names, people)
     }
 
     pub fn chat_title(&self, chat: &Chat) -> String {
@@ -1549,7 +1662,8 @@ impl App {
         if text.is_empty() && files.is_empty() {
             return;
         }
-        let quote = self.reply_to.take().map(|m| m.id);
+        let (text, mentions) = self.take_mentions(&chat, &text);
+        let quote = self.reply_to.take().map(Quoted::from);
         self.last_typing_sent = None;
         if self.has_newer {
             // Back to the newest part, where this message goes.
@@ -1557,7 +1671,12 @@ impl App {
         }
         self.scroll_to_bottom = 3;
         if files.is_empty() {
-            self.send(Command::SendText { chat, text, quote });
+            self.send(Command::SendText {
+                chat,
+                text,
+                quote,
+                mentions,
+            });
             return;
         }
         // The text becomes the first file's caption, and the reply quotes that file.
@@ -1572,6 +1691,7 @@ impl App {
                 path,
                 caption: if first { text.clone() } else { String::new() },
                 quote: if first { quote.clone() } else { None },
+                mentions: if first { mentions.clone() } else { Vec::new() },
                 document,
                 view_once,
             });
@@ -1621,8 +1741,7 @@ impl App {
                 // shows at once.
                 if !self.demo
                     && matches!(message.body, Body::Image { .. } | Body::Sticker { .. })
-                    && let Some(path) =
-                        crate::session::downloaded_file(&message.chat, &message.id, &message.body)
+                    && let Some(path) = crate::session::best_file(&self.db, message)
                 {
                     self.media.insert(key, Media::Ready(path));
                     return;

@@ -9,6 +9,7 @@ use egui::text::{CCursor, CCursorRange, CharIndex};
 use egui::{Color32, Galley, Id, Key, Modifiers, TextBuffer, Ui};
 
 use crate::markup;
+use crate::theme;
 
 struct Format {
     /// Its name in the menu, in the interface's language.
@@ -83,10 +84,23 @@ pub fn menu(ui: &mut Ui, id: Id, draft: &mut String) -> bool {
     changed
 }
 
-/// Lays the composer's text out formatted, markers and all.
-pub fn layouter(size: f32, color: Color32) -> impl FnMut(&Ui, &dyn TextBuffer, f32) -> Arc<Galley> {
+/// Lays the composer's text out formatted, markers and all, with the names of the people it
+/// mentions (`mentioned`, see [`crate::mentions::ranges`]) in the mention color.
+pub fn layouter(
+    size: f32,
+    color: Color32,
+    mentioned: Vec<(String, String)>,
+) -> impl FnMut(&Ui, &dyn TextBuffer, f32) -> Arc<Galley> {
     move |ui, text, wrap| {
-        let job = markup::layout_editing(text.as_str(), size, color, wrap);
+        let text = text.as_str();
+        let mut job = markup::layout_editing(text, size, color, wrap);
+        if !mentioned.is_empty() {
+            markup::tint(
+                &mut job,
+                &crate::mentions::ranges(text, &mentioned),
+                theme::LINK,
+            );
+        }
         ui.fonts_mut(|f| f.layout_job(job))
     }
 }

@@ -29,6 +29,8 @@ struct State {
     /// In samples of `pcm`, with a fraction for resampling, whatever the speed.
     position: f64,
     playing: bool,
+    /// It played to its end, and was not started again.
+    ended: bool,
     /// How fast it plays (1, 1.5 or 2; 0 counts as 1).
     speed: f32,
     /// `pcm` stretched to a speed at the same pitch, once made (see `crate::playback::stretch`):
@@ -96,6 +98,29 @@ fn lock(shared: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 impl Voice {
+    /// `seconds` of silence, decoded and playing, that no speaker takes: its position stays.
+    #[cfg(test)]
+    pub fn silent(seconds: u32) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(State {
+                pcm: vec![0; (RATE * seconds) as usize].into(),
+                loaded: true,
+                playing: true,
+                ..State::default()
+            })),
+            _stream: None,
+        }
+    }
+
+    /// As when the speakers reach the end.
+    #[cfg(test)]
+    pub fn finish(&self) {
+        let mut state = lock(&self.shared);
+        state.playing = false;
+        state.ended = true;
+        state.position = 0.0;
+    }
+
     /// Starts decoding `path` and plays it as soon as it is ready.
     pub fn open(ctx: &egui::Context, path: &Path) -> Self {
         let shared: Arc<Mutex<State>> = Arc::new(Mutex::new(State {
@@ -150,6 +175,7 @@ impl Voice {
                 state.position = 0.0;
             }
             state.playing = true;
+            state.ended = false;
         }
     }
 
@@ -169,10 +195,16 @@ impl Voice {
         let mut state = lock(&self.shared);
         let len = state.pcm.len() as f64;
         state.position = (f64::from(fraction.clamp(0.0, 1.0)) * len).min(len);
+        state.ended = false;
     }
 
     pub fn playing(&self) -> bool {
         lock(&self.shared).playing
+    }
+
+    /// Whether it played to its end.
+    pub fn ended(&self) -> bool {
+        lock(&self.shared).ended
     }
 
     pub fn loaded(&self) -> bool {
@@ -238,6 +270,7 @@ fn speakers(ctx: egui::Context, shared: Arc<Mutex<State>>) -> Result<cpal::Strea
                 } else {
                     // The end: back to the start, paused, like on the phone.
                     state.playing = false;
+                    state.ended = true;
                     state.position = 0.0;
                     ctx.request_repaint();
                 }

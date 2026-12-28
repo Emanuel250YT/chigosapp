@@ -808,6 +808,7 @@ pub struct Picker {
     pub selected: usize,
     pub draft: String,
     pub dismissed: Option<String>,
+    pub(crate) over: crate::ui::OverBox,
 }
 
 // ---- Commands and events -------------------------------------------------------------------
@@ -1056,7 +1057,9 @@ impl App {
             return;
         };
         match found.try_recv() {
-            Ok(orders) => {
+            Ok(mut orders) => {
+                // A chat may have been locked on the phone since they were read.
+                orders.retain(|order| !self.locked.contains(&order.chat));
                 self.business.orders.orders = orders;
                 self.business.orders.loading = false;
                 self.business.orders.found = None;

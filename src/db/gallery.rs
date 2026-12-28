@@ -67,7 +67,8 @@ impl Db {
         }
         // The kind is one of a few codes, written out so the partial index is used.
         sql.push_str(&format!(
-            " WHERE m.shared > 0 AND m.shared = {} AND m.deleted = 0",
+            " WHERE m.shared > 0 AND m.shared = {} AND m.deleted = 0
+             AND m.chat NOT IN (SELECT id FROM chats WHERE locked = 1)",
             kind.code()
         ));
         let mut values: Vec<Value> = Vec::new();
@@ -169,36 +170,48 @@ impl Db {
 impl Batch<'_> {
     /// Deletes these messages of `chat` here (deleted for me): with their reactions, receipts,
     /// search text, GIF and sticker sightings, star and pin. The chat's preview shows what is
-    /// left. Returns the ids that were stored, so their files can go too.
+    /// left. Returns the ids that were stored (their better copies' too), so their files can go
+    /// too.
     pub fn delete_for_me(&self, chat: &str, ids: &[String]) -> Result<Vec<String>> {
         let mut gone = Vec::new();
         for id in ids {
-            for (table, column) in [
-                ("reactions", "target"),
-                ("receipts", "id"),
-                ("search", "id"),
-                ("gifs", "id"),
-                ("sticker_seen", "id"),
-                ("starred", "id"),
-                ("pins", "target"),
-            ] {
-                self.conn.execute(
-                    &format!("DELETE FROM {table} WHERE chat = ?1 AND {column} = ?2"),
-                    params![chat, id],
-                )?;
-            }
-            let removed = self.conn.execute(
-                "DELETE FROM messages WHERE chat = ?1 AND id = ?2",
-                params![chat, id],
-            )?;
-            if removed > 0 {
+            if self.delete_rows(chat, id)? {
                 gone.push(id.clone());
+                let mut stmt = self.conn.prepare_cached(
+                    "DELETE FROM copies WHERE chat = ?1 AND parent = ?2 AND NOT EXISTS
+                     (SELECT 1 FROM messages m WHERE m.chat = ?1 AND m.id = copies.id)
+                     RETURNING id",
+                )?;
+                let copies = stmt.query_map(params![chat, id], |row| row.get(0))?;
+                gone.extend(copies.collect::<rusqlite::Result<Vec<String>>>()?);
             }
         }
         if !gone.is_empty() {
             self.refresh_preview(chat)?;
         }
         Ok(gone)
+    }
+
+    /// Deletes a message's row and everything that hangs on it. Whether it was stored.
+    pub(super) fn delete_rows(&self, chat: &str, id: &str) -> Result<bool> {
+        for (table, column) in [
+            ("reactions", "target"),
+            ("receipts", "id"),
+            ("search", "id"),
+            ("gifs", "id"),
+            ("sticker_seen", "id"),
+            ("starred", "id"),
+            ("pins", "target"),
+        ] {
+            self.conn.execute(
+                &format!("DELETE FROM {table} WHERE chat = ?1 AND {column} = ?2"),
+                params![chat, id],
+            )?;
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM messages WHERE chat = ?1 AND id = ?2",
+            params![chat, id],
+        )? > 0)
     }
 }
 

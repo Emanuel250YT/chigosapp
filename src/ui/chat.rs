@@ -302,10 +302,12 @@ fn messages(app: &mut App, ui: &mut Ui, chat: &Chat) {
         .stick_to_bottom(!app.has_newer);
     let to_bottom = app.scroll_to_bottom > 0;
     if to_bottom {
+        app.reading.heads_to_end(ui.input(|i| i.time));
         app.scroll_to_bottom -= 1;
         ui.ctx().request_repaint();
     }
-    scroll.show(ui, |ui| {
+    let mut watch = crate::ui::reading::Watch::default();
+    let drawn = scroll.show(ui, |ui| {
         ui.add_space(10.0);
         if app.has_older {
             ui.vertical_centered(|ui| {
@@ -338,7 +340,10 @@ fn messages(app: &mut App, ui: &mut Ui, chat: &Chat) {
             }
             if let Body::Notice(text) = &message.body {
                 let text = app.kept_text(text);
+                let top = ui.cursor().top();
                 notice_pill(ui, &text);
+                let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
+                watch.row(app, ui, &message.id, row);
                 previous = None;
                 continue;
             }
@@ -348,7 +353,14 @@ fn messages(app: &mut App, ui: &mut Ui, chat: &Chat) {
             };
             ui.add_space(if first { 6.0 } else { 1.0 });
             let row = bubble(app, ui, &message, group, first);
+            // Something in the bubble (its quote, its menu) opened another chat or another part
+            // of this one: the rest of this list is not there any more.
+            if app.messages.get(index).is_none_or(|m| m.id != message.id) {
+                ui.ctx().request_repaint();
+                return true;
+            }
             jumped_to(app, ui, &message, row);
+            watch.row(app, ui, &message.id, row);
             previous = Some((message.sender.clone(), message.ts, message.from_me));
         }
         if app.has_newer {
@@ -367,7 +379,15 @@ fn messages(app: &mut App, ui: &mut Ui, chat: &Chat) {
         if to_bottom {
             ui.scroll_to_cursor(Some(Align::BOTTOM));
         }
+        false
     });
+    let replaced = drawn.inner;
+    if replaced {
+        return;
+    }
+    let offset = drawn.state.clamped_offset().y;
+    let below = drawn.content_size.y - drawn.inner_rect.height() - offset;
+    watch.done(app, ui, drawn.inner_rect, below);
 }
 
 /// How long a message flashes after a jump to it.
@@ -519,6 +539,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             .as_deref()
             .map(|s| app.person_name(s))
             .unwrap_or_else(|| t!("Message").to_owned());
+        let who = quoted_from(app, who, q.chat.as_deref(), &m.chat);
         let color = q
             .sender
             .as_deref()
@@ -666,8 +687,10 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
     } else {
         inner_max
     };
+    let mut people = Vec::new();
     let rich = text.as_deref().map(|t| {
-        let (t, names) = app.mention_marks(t, &m.mentions);
+        let (t, names, mentioned) = app.mention_marks(t, &m.mentions);
+        people = mentioned;
         let mut rich = markup::layout(&t, 14.5, text_color, text_max, &names);
         // One to three emoji alone are drawn big, like on the phone.
         let jumbo = matches!(m.body, Body::Text(_))
@@ -835,12 +858,12 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             vec2(30.0, 30.0),
         );
         avatar(app, ui, picture, &jid, &title);
-        ui.interact(
+        let response = ui.interact(
             picture,
             egui::Id::unique(("sender-picture", &m.chat, &m.id)),
             Sense::click(),
-        )
-        .context_menu(|ui| crate::ui::block::person_menu(app, ui, &m.sender));
+        );
+        crate::ui::block::person_clicks(app, &response, &m.sender);
     }
     // Dragging selects the text, across bubbles too; Ctrl+C copies it.
     let response = ui.interact(
@@ -882,13 +905,13 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
     let mut y = rect.top() + pad.y;
     if let Some(name) = name {
         let h = name.size().y;
-        // Over the bubble: a right-click on the name is about the person, not the message.
-        ui.interact(
+        // Over the bubble: a click on the name is about the person, not the message.
+        let response = ui.interact(
             Rect::from_min_size(pos2(left, y), name.size()),
             egui::Id::unique(("sender-name", &m.chat, &m.id)),
             Sense::click(),
-        )
-        .context_menu(|ui| crate::ui::block::person_menu(app, ui, &m.sender));
+        );
+        crate::ui::block::person_clicks(app, &response, &m.sender);
         ui.painter().galley(pos2(left, y), name, theme::TEXT);
         y += h + 2.0;
     }
@@ -907,8 +930,10 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         ui.painter().galley(pos2(left, y), label, theme::MUTED);
         y += size.y + FORWARDED_GAP;
     }
+    let mut quote_rect = None;
     if let Some((who, summary, color)) = quote {
         let q = Rect::from_min_size(pos2(left, y), vec2(inner_w, 46.0));
+        quote_rect = Some(q);
         ui.painter().rect_filled(
             q,
             6.0,
@@ -1004,10 +1029,32 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
     if let (Some(galley), Some(rich)) = (text_galley, &rich) {
         let origin = pos2(left, y);
         let h = galley.size().y;
+        let byte_at = |pointer: egui::Pos2| {
+            let cursor = galley.cursor_from_pos(pointer - origin);
+            char_to_byte(&galley.job.text, cursor.index.0)
+        };
+        // Someone mentioned: a click on their name opens their menu.
+        let person_at = |pointer: egui::Pos2| {
+            let byte = byte_at(pointer);
+            rich.mentions
+                .iter()
+                .find(|(range, _)| range.contains(&byte))
+                .and_then(|(_, index)| people.get(*index))
+        };
+        let text_rect = Rect::from_min_size(origin, galley.size());
+        let person_under = |at: Option<egui::Pos2>| {
+            at.filter(|at| text_rect.contains(*at))
+                .and_then(person_at)
+                .filter(|jid| crate::ui::block::state(app, jid).is_some())
+        };
+        let over_person = response.hovered() && person_under(response.hover_pos()).is_some();
+        let clicked_person = response
+            .clicked()
+            .then(|| person_under(response.interact_pointer_pos()).cloned())
+            .flatten();
         // Links: a click on one (or the wheel) opens it.
         let link_at = |pointer: egui::Pos2| {
-            let cursor = galley.cursor_from_pos(pointer - origin);
-            let byte = char_to_byte(&galley.job.text, cursor.index.0);
+            let byte = byte_at(pointer);
             rich.links
                 .iter()
                 .find(|(range, _)| range.contains(&byte))
@@ -1036,8 +1083,11 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             Stroke::NONE,
         );
         // After the selection, which shows the text cursor over the whole text.
-        if over_link {
+        if over_link || over_person {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if !rich.mentions.is_empty() {
+            crate::ui::block::mention_menu(app, &response, clicked_person);
         }
         y += h;
     }
@@ -1080,6 +1130,16 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         reactions_pill(app, ui, m, rect, outgoing);
     }
 
+    // A click on the quote goes to the message it answers.
+    let on_quote =
+        |at: Option<egui::Pos2>| at.is_some_and(|at| quote_rect.is_some_and(|q| q.contains(at)));
+    let quote_clicked = response.clicked() && on_quote(response.interact_pointer_pos());
+    if quote_clicked && let Some(quote) = &m.quote {
+        app.show_quoted(&ui.ctx().clone(), m, quote);
+    }
+    if response.hovered() && on_quote(response.hover_pos()) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     if response.clicked()
         && let Some(r) = media_rect
         && response
@@ -1100,7 +1160,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             _ => {}
         }
     }
-    if response.clicked() && row.is_some() {
+    if response.clicked() && !quote_clicked && row.is_some() {
         match &m.body {
             Body::Location {
                 latitude,
@@ -1138,12 +1198,12 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
         egui::Popup::menu(&response)
             .open(true)
             .at_position(pos2(rect.left() - 220.0, rect.top() - 230.0))
-            .show(|ui| message_menu(app, ui, m, true));
+            .show(|ui| message_menu(app, ui, m));
     } else {
-        response.context_menu(|ui| message_menu(app, ui, m, true));
+        response.context_menu(|ui| message_menu(app, ui, m));
     }
     if let Some(player) = player {
-        player.context_menu(|ui| message_menu(app, ui, m, true));
+        player.context_menu(|ui| message_menu(app, ui, m));
     }
     row_rect
 }
@@ -1515,7 +1575,7 @@ fn document_preview(app: &mut App, ui: &Ui, m: &Message) -> Option<DocPreview> {
     let path = match app.media.get(&key) {
         Some(Media::Ready(path)) => Some(path.clone()),
         Some(_) => None,
-        None => app.thumbs.stored_file(app.demo, m),
+        None => app.thumbs.stored_file(&app.db, app.demo, m),
     };
     let Some(path) = path else {
         return sent;
@@ -1695,9 +1755,46 @@ fn reactions_pill(app: &App, ui: &Ui, m: &Message, bubble: Rect, outgoing: bool)
     });
 }
 
-/// A message's menu. `in_chat`: its chat is on screen, so it can be replied to, edited, pinned
-/// and deleted there.
-fn message_menu(app: &mut App, ui: &mut Ui, m: &Message, in_chat: bool) {
+/// Who a quote names: its author, with the group's name when the quoted message is in a group
+/// (`from`) other than this chat (a private reply). Only a group in the list is named: whoever
+/// sent the reply says which one it is.
+fn quoted_from(app: &App, who: String, from: Option<&str>, chat: &str) -> String {
+    let group = from
+        .filter(|from| *from != chat)
+        .and_then(|from| app.chats.iter().find(|c| c.id == from));
+    match group {
+        Some(group) => format!("{who} · {}", app.chat_title(group)),
+        None => who,
+    }
+}
+
+/// The menu of a photo, video, document or link shown out of its chat (the Media section, the
+/// info panel): what [`media_entries`] says.
+pub(super) fn media_menu(app: &mut App, response: &egui::Response, m: &Message) {
+    response.context_menu(|ui| {
+        media_entries(app, ui, m);
+    });
+}
+
+/// "Show in chat", then everything the message's menu offers in its chat; what is written there
+/// (a reply, an edit) opens it. Returns whether it went to the chat.
+pub(super) fn media_entries(app: &mut App, ui: &mut Ui, m: &Message) -> bool {
+    let mut shown = false;
+    let label = crate::ui::icon_text(ui, glyph::CHATS, t!("Show in chat"), None, true);
+    if ui.button(label).clicked() {
+        app.show_in_chat(&ui.ctx().clone(), &m.chat, &m.id);
+        shown = true;
+        ui.close();
+    }
+    ui.separator();
+    // The lists of media carry no reactions, and keep a message as it was when they were read.
+    let stored = app.db.message(&m.chat, &m.id).ok().flatten();
+    message_menu(app, ui, stored.as_ref().unwrap_or(m));
+    shown
+}
+
+/// A message's menu. Replying, editing and the like open its chat when it is not on screen.
+fn message_menu(app: &mut App, ui: &mut Ui, m: &Message) {
     // A channel update takes reactions only (no replies), counted by the channel.
     if !matches!(m.body, Body::Deleted) && !crate::ui::channels::reaction_row(app, ui, m) {
         ui.horizontal(|ui| {
@@ -1728,16 +1825,18 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message, in_chat: bool) {
         });
         ui.separator();
         let reply = crate::ui::icon_text(ui, glyph::REPLY, t!("Reply"), None, true);
-        if in_chat && ui.button(reply).clicked() {
-            // A reply is not an edit: an edit going on ends, its draft back in the box.
-            app.end_edit();
-            app.reply_to = Some(m.clone());
-            app.focus_composer = true;
+        if ui.button(reply).clicked() {
+            app.reply_in_chat(&ui.ctx().clone(), m);
             ui.close();
         }
-        if in_chat {
-            crate::ui::edits::edit_entry(app, ui, m);
+        if app.private_chat_of(m).is_some() {
+            let private = crate::ui::icon_text(ui, glyph::REPLY, t!("Reply privately"), None, true);
+            if ui.button(private).clicked() {
+                app.reply_in_private(&ui.ctx().clone(), m);
+                ui.close();
+            }
         }
+        crate::ui::edits::edit_entry(app, ui, m);
     }
     // A message still on its way, or one that failed, has nothing to send on yet.
     if m.body.forwardable() && !matches!(m.status, Status::Pending | Status::Failed) {
@@ -1795,14 +1894,12 @@ fn message_menu(app: &mut App, ui: &mut Ui, m: &Message, in_chat: bool) {
     }
     crate::ui::stickers::menu_entry(app, ui, m);
     // Channel updates cannot be pinned.
-    if in_chat && !crate::channels::is_channel(&m.chat) {
+    if !crate::channels::is_channel(&m.chat) {
         crate::ui::pins::menu_entry(app, ui, m);
     }
     crate::ui::voice::menu_entry(app, ui, m);
     crate::ui::starred::menu_entry(app, ui, m);
-    if in_chat {
-        crate::ui::edits::delete_entry(app, ui, m);
-    }
+    crate::ui::edits::delete_entry(app, ui, m);
     ui.separator();
     let when = Local
         .timestamp_opt(m.ts, 0)
@@ -1895,6 +1992,8 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
     }
     // "/" and a shortcut: the quick replies, which take Enter, the arrows and Esc first.
     crate::ui::business::quick_reply_picker(app, ui, chat_id);
+    // "@" and a name: the group's members, the same way.
+    crate::ui::mentions::picker(app, ui, chat_id);
     let id = composer_id(chat_id);
     // Up arrow in the empty box edits our last message; the bar above says what is edited.
     crate::ui::edits::up_arrow(app, ui, chat_id, id);
@@ -1916,6 +2015,7 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         let who = app.person_name(&reply.sender);
+                        let who = quoted_from(app, who, Some(&reply.chat), chat_id);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(t!("Replying to {who}", who = who))
@@ -1977,7 +2077,11 @@ fn composer(app: &mut App, ui: &mut Ui, chat_id: &str) {
             .show(ui, |ui| {
                 let width = ui.available_width() - send_room - 28.0;
                 growing_box(ui, chat_id, |ui| {
-                    let mut layouter = crate::ui::formatting::layouter(15.0, theme::TEXT);
+                    let mut layouter = crate::ui::formatting::layouter(
+                        15.0,
+                        theme::TEXT,
+                        app.mentioned_in(chat_id),
+                    );
                     let response = ui.add(
                         TextEdit::multiline(&mut draft)
                             .id(id)
@@ -2373,13 +2477,13 @@ pub(super) fn viewer(app: &mut App, ctx: &egui::Context) {
 }
 
 /// The message's right-click menu in a viewer; returns whether what was picked goes on outside
-/// of it (a reply, an edit, the forward and delete dialogs).
+/// of it (its chat, a reply, an edit, the forward and delete dialogs).
 pub(super) fn viewer_menu(app: &mut App, spot: &egui::Response, m: &Message) -> bool {
-    // Opened from the gallery, the message box in sight is no chat's.
-    let in_chat = app.open.as_deref() == Some(m.chat.as_str()) && app.gallery.is_none();
     let focus = std::mem::take(&mut app.focus_composer);
-    spot.context_menu(|ui| message_menu(app, ui, m, in_chat));
-    let leaves = app.focus_composer || app.forwarding.is_some() || app.edits.delete.is_some();
+    let mut shown = false;
+    spot.context_menu(|ui| shown = media_entries(app, ui, m));
+    let leaves =
+        shown || app.focus_composer || app.forwarding.is_some() || app.edits.delete.is_some();
     app.focus_composer |= focus;
     leaves
 }

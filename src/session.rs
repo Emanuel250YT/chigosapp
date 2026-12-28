@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
 
@@ -16,7 +17,7 @@ use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore::types::events::UnavailableType;
 use whatsapp_rust::wacore::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use whatsapp_rust::waproto::whatsapp as wa;
-use whatsapp_rust::{AppStateResyncMode, WAPatchName};
+use whatsapp_rust::{AppStateError, AppStateResyncMode, WAPatchName};
 use whatsapp_rust::{
     ProfilePictureLookup, ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType,
 };
@@ -24,7 +25,9 @@ use whatsapp_rust::{
 use crate::convert::{self, Parsed};
 use crate::db::{ChatFlag, ChatMeta, Db, Stored};
 use crate::i18n::{Said, on_screen};
-use crate::model::{ChatId, ChatKind, Member, Message, MyProfile, ProfileInfo, Status, bare_jid};
+use crate::model::{
+    ChatId, ChatKind, Member, Message, MyProfile, ProfileInfo, Quoted, Status, bare_jid,
+};
 use crate::paths;
 use crate::share::{Card, Place};
 
@@ -58,14 +61,26 @@ pub enum Command {
     SendText {
         chat: ChatId,
         text: String,
-        quote: Option<String>,
+        quote: Option<Quoted>,
+        /// The people the text mentions, each written in it as `@` and their number.
+        mentions: Vec<String>,
     },
+    /// Mutes a whole community (Unix seconds; -1: always) or unmutes it (0), the groups joined
+    /// later too. Its groups' own mutes, which the phone knows, go apart.
+    MuteCommunity {
+        community: ChatId,
+        until: i64,
+    },
+    /// A group's members, to mention them: answered with [`Event::Members`].
+    Members(ChatId),
     SendFile {
         chat: ChatId,
         path: PathBuf,
         caption: String,
         /// The message this file answers.
-        quote: Option<String>,
+        quote: Option<Quoted>,
+        /// The people the caption mentions, as in [`Command::SendText`].
+        mentions: Vec<String>,
         /// Sent as a document even when it is a picture or a video, so it arrives untouched.
         document: bool,
         /// A photo or video the other side can open once (see `crate::view_once`).
@@ -77,7 +92,7 @@ pub enum Command {
         chat: ChatId,
         source: GifSource,
         caption: String,
-        quote: Option<String>,
+        quote: Option<Quoted>,
         /// Echoed in [`Event::GifSent`], so the GIF panel knows which send ended.
         token: u64,
     },
@@ -85,12 +100,12 @@ pub enum Command {
     SendContacts {
         chat: ChatId,
         cards: Vec<Card>,
-        quote: Option<String>,
+        quote: Option<Quoted>,
     },
     SendLocation {
         chat: ChatId,
         place: Place,
-        quote: Option<String>,
+        quote: Option<Quoted>,
     },
     React {
         chat: ChatId,
@@ -137,7 +152,7 @@ pub enum Command {
     SendSticker {
         chat: ChatId,
         hash: String,
-        quote: Option<String>,
+        quote: Option<Quoted>,
     },
     /// Adds a sticker to the favorites or takes it out, here and on the phone.
     FavoriteSticker {
@@ -270,6 +285,11 @@ pub enum Event {
         id: String,
     },
     ChatChanged,
+    /// Who is in a group, as chats are named, asked for with [`Command::Members`].
+    Members {
+        chat: ChatId,
+        members: Vec<String>,
+    },
     /// A chat's messages were cleared, or the chat deleted, here or on another device.
     ChatRemoved(ChatId),
     Typing {
@@ -602,6 +622,10 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
     if !lists::synced() && db.chats().map(|c| c.is_empty()).unwrap_or(true) {
         lists::mark_synced();
     }
+    // And for locked chats, mutes and deletions.
+    if !chats_marker().exists() && db.chats().map(|c| c.is_empty()).unwrap_or(true) {
+        mark_chats_replayed();
+    }
     // And for quick replies.
     if !business::synced() && db.chats().map(|c| c.is_empty()).unwrap_or(true) {
         business::mark_synced();
@@ -613,6 +637,10 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
     tokio::task::spawn_blocking({
         let (db, out) = (db.clone(), out.clone());
         move || index_gifs(&db, &out)
+    });
+    tokio::task::spawn_blocking({
+        let (db, out) = (db.clone(), out.clone());
+        move || sort_copies(&db, &out)
     });
     tokio::spawn(status::keep_tidy(db.clone(), out.clone()));
     let mut last_logout: Option<std::time::Instant> = None;
@@ -629,6 +657,7 @@ async fn run(db: Arc<Db>, out: Out, mut commands: UnboundedReceiver<Command>) {
                 stickers::mark_synced();
                 lists::mark_synced();
                 business::mark_synced();
+                mark_chats_replayed();
                 out.send(Event::LoggedOut);
                 // Whatever goes wrong, a refused start never asks the server every few seconds.
                 if last_logout.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60)) {
@@ -711,6 +740,76 @@ async fn repair_contacts(client: &Client) {
             report.unsynced().collect::<Vec<_>>()
         )),
         Err(error) => paths::debug_log(&format!("contacts: repair failed: {error}")),
+    }
+}
+
+fn chats_marker() -> PathBuf {
+    paths::data_dir().join("chats-replayed")
+}
+
+fn mark_chats_replayed() {
+    let _ = std::fs::create_dir_all(paths::data_dir());
+    let _ = std::fs::write(chats_marker(), b"");
+}
+
+/// Replays once what the account says of its chats: versions before chat lock and community
+/// mutes ignored those, and lost a mute or a deletion that came before its chat. Asked for once
+/// only: it sets aside the library's copy of both collections, and one whose rebuild fails is
+/// rebuilt by the library itself (from the phone, when the server's snapshot does not validate),
+/// which replays it here all the same.
+async fn replay_chat_state(client: &Client) {
+    match client
+        .resync_app_state(
+            [WAPatchName::RegularHigh, WAPatchName::RegularLow],
+            AppStateResyncMode::Snapshot,
+        )
+        .await
+    {
+        Ok(report) if report.all_synced() => {
+            paths::debug_log("chats: locks, mutes and deletions replayed from the server snapshot");
+            mark_chats_replayed();
+        }
+        Ok(report) => paths::debug_log(&format!(
+            "chats: replay incomplete: {:?}",
+            report.unsynced().collect::<Vec<_>>()
+        )),
+        Err(AppStateError::NotConnected) => {
+            paths::debug_log("chats: replay put off, not connected");
+        }
+        Err(error) => {
+            paths::debug_log(&format!("chats: replay left to the phone's copy: {error}"));
+            mark_chats_replayed();
+        }
+    }
+}
+
+/// Makes the HD copies earlier versions stored as messages part of the photos and videos they
+/// are copies of. Done once per store.
+fn sort_copies(db: &Db, out: &Out) {
+    match db.copies_unsorted() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            return paths::debug_log(&format!("store: HD copies not looked at: {error:#}"));
+        }
+    }
+    let started = std::time::Instant::now();
+    let preview = |chat: &str, id: &str| {
+        let file = media_dir().join(format!("{}.preview.png", media_name(chat, id)));
+        std::fs::read(file).ok()
+    };
+    match db.sort_stored_copies(preview) {
+        Ok((matched, unknown)) => {
+            paths::debug_log(&format!(
+                "store: {matched} HD copies joined their messages, {unknown} more hidden, in {} ms",
+                started.elapsed().as_millis()
+            ));
+            if matched + unknown > 0 {
+                out.send(Event::Reload { progress: None });
+            }
+        }
+        // Tried again at the next start.
+        Err(error) => paths::debug_log(&format!("store: HD copies not sorted: {error:#}")),
     }
 }
 
@@ -800,6 +899,8 @@ async fn connect_once(
         tally: Default::default(),
         receipts: Default::default(),
         downloads,
+        clock: AtomicI64::new(0),
+        sent: Default::default(),
     });
     let (logged_out_tx, mut logged_out) = tokio::sync::watch::channel(false);
     let (live_tx, live_rx) = unbounded_channel();
@@ -940,6 +1041,11 @@ struct Ingest {
     receipts: status::ReceiptsGate,
     /// Photos and stickers kept on disk without being opened (see [`autodownload`]).
     downloads: autodownload::Downloads,
+    /// How far the server's clock is from this computer's, in seconds, as its last answer to a
+    /// message told: our messages are stamped by the server's, like everyone else's.
+    clock: AtomicI64,
+    /// The chat of each message sent and not answered by the server yet, by id.
+    sent: std::sync::Mutex<std::collections::HashMap<String, ChatId>>,
 }
 
 fn me(client: &Client) -> String {
@@ -997,6 +1103,9 @@ impl Ingest {
                     ingest.load_group_names(&client).await;
                     if !contacts_marker().exists() {
                         repair_contacts(&client).await;
+                    }
+                    if !chats_marker().exists() {
+                        replay_chat_state(&client).await;
                     }
                     if !stickers::synced() {
                         stickers::sync_favorites(&client).await;
@@ -1127,6 +1236,12 @@ impl Ingest {
                 });
                 self.out.send(Event::Reload { progress: None });
             }
+            Event_::ServerAck(ack) => self.server_took(ack),
+            Event_::LockChatUpdate(update) => {
+                let locked = update.action.locked.unwrap_or(false);
+                self.flag(client, &update.jid, ChatFlag::Locked, locked as i64)
+                    .await;
+            }
             Event_::PinUpdate(update) => {
                 let pinned = update.action.pinned.unwrap_or(false);
                 self.flag(client, &update.jid, ChatFlag::Pinned, pinned as i64)
@@ -1143,17 +1258,23 @@ impl Ingest {
                 } else {
                     0
                 };
-                self.flag(client, &update.jid, ChatFlag::MutedUntil, until)
+                self.muted(client, &update.jid, until, update.from_full_sync)
                     .await;
             }
             Event_::DeleteChatUpdate(update) => {
                 let range = update.action.message_range.as_option();
-                self.chat_removed(client, &update.jid, range, true, update.from_full_sync)
+                let replayed = update
+                    .from_full_sync
+                    .then(|| update.action_timestamp.map_or(0, |t| t.as_secs()));
+                self.chat_removed(client, &update.jid, range, true, replayed)
                     .await;
             }
             Event_::ClearChatUpdate(update) => {
                 let range = update.action.message_range.as_option();
-                self.chat_removed(client, &update.jid, range, false, update.from_full_sync)
+                let replayed = update
+                    .from_full_sync
+                    .then(|| update.action_timestamp.map_or(0, |t| t.as_secs()));
+                self.chat_removed(client, &update.jid, range, false, replayed)
                     .await;
             }
             Event_::MarkChatAsReadUpdate(update) if update.action.read.unwrap_or(false) => {
@@ -1237,6 +1358,54 @@ impl Ingest {
             }
             _ => {}
         }
+    }
+
+    /// The server took a message of ours, at its own time: the one the phone shows and orders
+    /// the chat by, whatever this computer's clock says.
+    fn server_took(&self, ack: &whatsapp_rust::types::events::ServerAck) {
+        if ack.class.as_deref() != Some("message") {
+            return;
+        }
+        let chat = self
+            .sent
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&ack.id);
+        let (Some(chat), Some(at), None) = (chat, ack.timestamp, &ack.error) else {
+            return;
+        };
+        let at = at.as_secs();
+        self.clock.store(at - paths::now_secs(), Ordering::Relaxed);
+        match self.db.write(|b| b.set_time(&chat, &ack.id, at)) {
+            Ok(true) => {
+                self.out.send(Event::Changed {
+                    chat,
+                    id: ack.id.clone(),
+                });
+                self.out.send(Event::ChatChanged);
+            }
+            Ok(false) => {}
+            Err(error) => paths::debug_log(&format!("send: time not kept: {error:#}")),
+        }
+    }
+
+    /// The account muted (or unmuted) a chat, or a whole community.
+    async fn muted(&self, client: &Client, jid: &Jid, until: i64, from_full_sync: bool) {
+        let chat = jid.to_non_ad_string();
+        if self.db.is_community(&chat).unwrap_or(false) {
+            let _ = self.db.write(|b| b.mute_community(&chat, until));
+            paths::debug_log(&format!(
+                "chats: a community {} on another device",
+                if until == 0 { "unmuted" } else { "muted" }
+            ));
+            self.out.send(Event::ChatChanged);
+            return;
+        }
+        // Unmuted just now, not long ago and replayed: also when its community's mute covers it.
+        if until == 0 && !from_full_sync {
+            let _ = self.db.write(|b| b.unmute(&chat));
+        }
+        self.flag(client, jid, ChatFlag::MutedUntil, until).await;
     }
 
     async fn flag(&self, client: &Client, jid: &Jid, flag: ChatFlag, value: i64) {
@@ -1427,22 +1596,43 @@ impl Ingest {
                 let counts = !matches!(body, crate::model::Body::Notice(_));
                 // Its innermost message, or what is kept of a view-once one.
                 let raw = crate::view_once::storable(message);
-                let inserted = self.db.write(|b| {
-                    let inserted = b.insert_message(&Stored {
-                        chat: &chat,
-                        id: &id,
-                        sender: &sender,
-                        push_name,
-                        from_me: source.is_from_me,
-                        ts,
-                        status: if source.is_from_me {
-                            Status::Sent
+                let stored = Stored {
+                    chat: &chat,
+                    id: &id,
+                    sender: &sender,
+                    push_name,
+                    from_me: source.is_from_me,
+                    ts,
+                    status: if source.is_from_me {
+                        Status::Sent
+                    } else {
+                        Status::None
+                    },
+                    raw: Some(&*raw),
+                    notice: None,
+                };
+                // The HD copy of a photo or video that came right before: one message, not two.
+                if let Some(copy) = crate::copies::of(message)
+                    && self.db.write(|b| b.add_copy(&stored, &copy))?
+                {
+                    paths::debug_log(&format!(
+                        "media: {:?} copy joined its message ({})",
+                        copy.kind,
+                        if copy.parent.is_some() {
+                            "named"
                         } else {
-                            Status::None
-                        },
-                        raw: Some(&*raw),
-                        notice: None,
-                    })?;
+                            "found"
+                        }
+                    ));
+                    if copy.kind.better()
+                        && let Some(kind) = autodownload::kind_of(&raw)
+                    {
+                        self.downloads.queue(&chat, &id, kind);
+                    }
+                    return Ok(());
+                }
+                let inserted = self.db.write(|b| {
+                    let inserted = b.insert_message(&stored)?;
                     if inserted && !source.is_from_me && counts {
                         b.bump_unread(&chat)?;
                     }
@@ -1634,11 +1824,27 @@ impl Ingest {
 
     async fn command(&self, client: &Arc<Client>, command: Command) -> Result<()> {
         match command {
-            Command::SendText { chat, text, quote } => {
+            Command::MuteCommunity { community, until } => {
+                self.db.write(|b| b.mute_community(&community, until))?;
+                self.out.send(Event::ChatChanged);
+                Ok(())
+            }
+            Command::Members(chat) => {
+                self.group_members(client, chat).await;
+                Ok(())
+            }
+            Command::SendText {
+                chat,
+                text,
+                quote,
+                mentions,
+            } => {
+                let (text, mentions) = self.addressed(client, &chat, text, mentions).await;
                 let mut message = wa::Message::text(text);
                 if let Some(quoted) = quote {
                     message = self.quoting(client, &chat, &quoted, message).await?;
                 }
+                mention(&mut message, mentions);
                 self.send(client, &chat, message).await
             }
             Command::Call(call) => {
@@ -1673,9 +1879,11 @@ impl Ingest {
                 path,
                 caption,
                 quote,
+                mentions,
                 document,
                 view_once,
             } => {
+                let (caption, mentions) = self.addressed(client, &chat, caption, mentions).await;
                 // Elsewhere a moving .gif cannot become the MP4 WhatsApp plays as a GIF (that
                 // takes Media Foundation's encoder): it goes as a file.
                 #[cfg(not(windows))]
@@ -1697,7 +1905,13 @@ impl Ingest {
                     .await;
                     if matches!(animated, Ok(Ok(true))) {
                         return self
-                            .send_gif(client, &chat, GifSource::File(path), caption, quote)
+                            .send_gif(
+                                client,
+                                &chat,
+                                GifSource::File(path),
+                                (caption, mentions),
+                                quote,
+                            )
                             .await;
                     }
                 }
@@ -1710,6 +1924,7 @@ impl Ingest {
                 if let Some(quote) = quote {
                     message = self.quoting(client, &chat, &quote, message).await?;
                 }
+                mention(&mut message, mentions);
                 if view_once {
                     message = crate::view_once::for_sending(message)?;
                 }
@@ -1723,7 +1938,7 @@ impl Ingest {
                 token,
             } => {
                 let result = self
-                    .send_gif(client, &chat, source, caption, quote)
+                    .send_gif(client, &chat, source, (caption, Vec::new()), quote)
                     .await
                     .map_err(|error| {
                         paths::debug_log(&format!("GIF not sent: {error:#}"));
@@ -1953,23 +2168,26 @@ impl Ingest {
         }
     }
 
-    /// Makes a message (text or a file) a reply to a stored message.
+    /// Makes a message (text or a file) going to `chat` a reply to a stored message, of that
+    /// chat or of a group (a private reply).
     async fn quoting(
         &self,
         client: &Client,
         chat: &str,
-        quoted: &str,
+        quoted: &Quoted,
         message: wa::Message,
     ) -> Result<wa::Message> {
-        let (Some(stored), Some(raw)) =
-            (self.db.message(chat, quoted)?, self.db.raw(chat, quoted)?)
-        else {
+        let (Some(stored), Some(raw)) = (
+            self.db.message(&quoted.chat, &quoted.id)?,
+            self.db.raw(&quoted.chat, &quoted.id)?,
+        ) else {
             return Ok(message);
         };
-        let author = self.quoted_author(client, chat, &stored).await;
+        // Named as its own chat addresses its author, also when the reply goes elsewhere.
+        let author = self.quoted_author(client, &quoted.chat, &stored).await;
         // Text, photo, video or document: the quote goes on whichever the message carries.
         let mut message = message;
-        message.set_context_info(reply_context(&stored, &raw, author));
+        message.set_context_info(reply_context(&stored, &raw, author, chat));
         Ok(message)
     }
 
@@ -1978,20 +2196,7 @@ impl Ingest {
     /// otherwise their number, as stored.
     async fn quoted_author(&self, client: &Client, chat: &str, stored: &Message) -> String {
         let fallback = stored.sender.clone();
-        if ChatKind::of(chat) != ChatKind::Group || stored.sender.ends_with("@lid") {
-            return fallback;
-        }
-        let Ok(group) = chat.parse::<Jid>() else {
-            return fallback;
-        };
-        let by_lid = client
-            .groups()
-            .routing_info(&group)
-            .await
-            .is_ok_and(|info| {
-                info.addressing_mode == whatsapp_rust::wacore::types::message::AddressingMode::Lid
-            });
-        if !by_lid {
+        if stored.sender.ends_with("@lid") || !addresses_by_lid(client, chat).await {
             return fallback;
         }
         if stored.from_me {
@@ -2000,12 +2205,47 @@ impl Ingest {
                 .map(|lid| lid.to_non_ad_string())
                 .unwrap_or(fallback);
         }
-        let Ok(number) = stored.sender.parse::<Jid>() else {
-            return fallback;
+        lid_of(client, &stored.sender).await.unwrap_or(fallback)
+    }
+
+    /// A text and the people it mentions as `chat` addresses them: in a group that goes by LID,
+    /// `@` and their LID.
+    async fn addressed(
+        &self,
+        client: &Client,
+        chat: &str,
+        mut text: String,
+        mut mentions: Vec<String>,
+    ) -> (String, Vec<String>) {
+        if mentions.is_empty() || !addresses_by_lid(client, chat).await {
+            return (text, mentions);
+        }
+        for person in &mut mentions {
+            if !person.ends_with("@lid")
+                && let Some(lid) = lid_of(client, person).await
+            {
+                text = crate::mentions::readdress(&text, person, &lid);
+                *person = lid;
+            }
+        }
+        (text, mentions)
+    }
+
+    /// Hands the window a group's members, as chats are named, to mention them.
+    async fn group_members(&self, client: &Client, chat: ChatId) {
+        let Ok(group) = chat.parse::<Jid>() else {
+            return;
         };
-        match client.get_lid_pn_entry(&number).await {
-            Ok(Some(entry)) => format!("{}@lid", entry.lid),
-            _ => fallback,
+        // The library keeps the member list for sending, so this rarely asks the server.
+        match client.groups().routing_info(&group).await {
+            Ok(info) => {
+                let mut members = Vec::with_capacity(info.participants.len());
+                for person in &info.participants {
+                    members.push(self.chat_key(client, person).await);
+                }
+                self.out.send(Event::Members { chat, members });
+            }
+            Err(error) => paths::debug_log(&format!("mentions: group members unknown: {error}")),
         }
     }
 
@@ -2025,7 +2265,12 @@ impl Ingest {
     ) -> Result<()> {
         let jid: Jid = chat.parse().context("chat id")?;
         let me = me(client);
-        let ts = paths::now_secs();
+        let now = paths::now_secs() + self.clock.load(Ordering::Relaxed);
+        let ts = self.db.next_time(chat, now)?;
+        self.sent
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_string(), chat.to_owned());
         self.db.write(|b| {
             b.insert_message(&Stored {
                 chat,
@@ -2054,6 +2299,10 @@ impl Ingest {
                     "direct"
                 };
                 paths::debug_log(&format!("send failed ({kind}): {error:?}"));
+                self.sent
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&id.to_string());
                 Status::Failed
             }
         };
@@ -2074,8 +2323,8 @@ impl Ingest {
         client: &Client,
         chat: &str,
         source: GifSource,
-        caption: String,
-        quote: Option<String>,
+        (caption, mentions): (String, Vec<String>),
+        quote: Option<Quoted>,
     ) -> Result<()> {
         let (mp4, converted) = match source {
             GifSource::Seen { chat, id } => (self.seen_gif_file(client, &chat, &id).await?, false),
@@ -2125,6 +2374,8 @@ impl Ingest {
             Some(quote) => self.quoting(client, chat, &quote, message).await?,
             None => message,
         };
+        let mut message = message;
+        mention(&mut message, mentions);
         let id = client.generate_message_id();
         let kept = video_path(chat, id.as_str());
         if let Some(dir) = kept.parent() {
@@ -2347,9 +2598,30 @@ impl Ingest {
             .await
     }
 
-    /// [`Self::download`], saying what an expired reference gets. One download of a message
-    /// runs at a time: a second one waits and then finds the file.
+    /// [`Self::download`], saying what an expired reference gets. The better copy of a photo or
+    /// video comes first; its own media when that one is not to be had any more.
     async fn download_with(
+        &self,
+        client: &Client,
+        chat: &str,
+        id: &str,
+        recovery: reupload::Recovery,
+    ) -> Result<PathBuf> {
+        if let Some(copy) = self.db.better_copy(chat, id)? {
+            match self
+                .download_file(client, chat, &copy, reupload::Recovery::CdnOnly)
+                .await
+            {
+                Ok(path) => return Ok(path),
+                Err(_) => paths::debug_log("media: an HD copy was not to be had"),
+            }
+        }
+        self.download_file(client, chat, id, recovery).await
+    }
+
+    /// Downloads a message's own file. One download of a message runs at a time: a second one
+    /// waits and then finds the file.
+    async fn download_file(
         &self,
         client: &Client,
         chat: &str,
@@ -2766,6 +3038,20 @@ pub fn downloaded_file(chat: &str, id: &str, body: &crate::model::Body) -> Optio
     downloaded_in(&media_dir(), chat, id, body)
 }
 
+/// [`downloaded_file`] of a message or, when it is there, of its better copy.
+pub fn best_file(db: &Db, message: &Message) -> Option<PathBuf> {
+    let (chat, body) = (&message.chat, &message.body);
+    if matches!(
+        body,
+        crate::model::Body::Image { .. } | crate::model::Body::Video { .. }
+    ) && let Ok(Some(copy)) = db.better_copy(chat, &message.id)
+        && let Some(path) = downloaded_file(chat, &copy, body)
+    {
+        return Some(path);
+    }
+    downloaded_file(chat, &message.id, body)
+}
+
 fn downloaded_in(dir: &Path, chat: &str, id: &str, body: &crate::model::Body) -> Option<PathBuf> {
     let (file, preview_side) = MediaFile::of_body(body)?;
     let path = media_file(dir, &media_name(chat, id), &file);
@@ -2959,12 +3245,52 @@ fn edited_message(message: &wa::Message) -> wa::Message {
         .unwrap_or_default()
 }
 
+/// Whether a chat is a group that addresses its members by LID.
+async fn addresses_by_lid(client: &Client, chat: &str) -> bool {
+    if ChatKind::of(chat) != ChatKind::Group {
+        return false;
+    }
+    let Ok(group) = chat.parse::<Jid>() else {
+        return false;
+    };
+    client
+        .groups()
+        .routing_info(&group)
+        .await
+        .is_ok_and(|info| {
+            info.addressing_mode == whatsapp_rust::wacore::types::message::AddressingMode::Lid
+        })
+}
+
+/// The LID of someone known by number.
+async fn lid_of(client: &Client, number: &str) -> Option<String> {
+    let number = number.parse::<Jid>().ok()?;
+    match client.get_lid_pn_entry(&number).await {
+        Ok(Some(entry)) => Some(format!("{}@lid", entry.lid)),
+        _ => None,
+    }
+}
+
+/// Marks the people a message's text mentions, beside the quote it may carry.
+fn mention(message: &mut wa::Message, people: Vec<String>) {
+    if people.is_empty() {
+        return;
+    }
+    let mut context = message.context_info().cloned().unwrap_or_default();
+    context.mentioned_jid = people;
+    message.set_context_info(context);
+}
+
 /// A reply's quote: the quoted message's id, its author (`author`, as the chat addresses them)
-/// and its content as it reads now (an edit applied), without its own quotes and mentions.
-fn reply_context(stored: &Message, raw: &wa::Message, author: String) -> wa::ContextInfo {
+/// and its content as it reads now (an edit applied), without its own quotes and mentions. A
+/// reply going to another chat (`to`) than the quoted message's also names that one.
+fn reply_context(stored: &Message, raw: &wa::Message, author: String, to: &str) -> wa::ContextInfo {
     let mut context = wa::ContextInfo::default();
     context.stanza_id = Some(stored.id.clone());
     context.participant = Some(author);
+    if stored.chat != to {
+        context.remote_jid = Some(stored.chat.clone());
+    }
     context.quoted_message =
         MessageField::from_box(crate::edits::current_content(stored, raw).prepare_for_quote());
     context
@@ -3166,6 +3492,11 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
                                 raw: Some(&*raw),
                                 notice: None,
                             };
+                            if let Some(copy) = crate::copies::of(message)
+                                && b.add_copy(&stored, &copy)?
+                            {
+                                continue;
+                            }
                             if b.insert_message(&stored)? {
                                 count += 1;
                             }
@@ -3249,6 +3580,7 @@ pub fn store_history(db: &Db, history: &wa::HistorySync, me: &str) -> Result<usi
                     .mute_end_time
                     .map(|t| normalize_mute(t as i64))
                     .unwrap_or(0),
+                locked: conversation.locked.unwrap_or(false),
             })?;
         }
         b.merge_known_aliases()?;
@@ -3290,7 +3622,8 @@ mod tests {
         raw.set_context_info(earlier);
 
         let author = "100000000000001@lid".to_owned();
-        let context = crate::session::reply_context(&stored, &raw, author.clone());
+        let context = crate::session::reply_context(&stored, &raw, author.clone(), &stored.chat);
+        assert_eq!(context.remote_jid, None, "a reply in the same chat");
         assert_eq!(context.stanza_id.as_deref(), Some("3EB0QUOTED"));
         assert_eq!(context.participant.as_deref(), Some(author.as_str()));
         let quoted = context
@@ -3309,12 +3642,30 @@ mod tests {
 
         // Edited since: the quote carries what it says now.
         stored.edited = true;
-        let context = crate::session::reply_context(&stored, &raw, author);
+        let context = crate::session::reply_context(&stored, &raw, author, &stored.chat);
         let quoted = context
             .quoted_message
             .as_option()
             .expect("the quoted message");
         assert_eq!(quoted.text_content(), Some("nos vemos a las 10"));
+
+        // Answered in private, in its author's chat: the quote names the group it is in.
+        let author = "100000000000001@lid".to_owned();
+        let to = "5491111111111@s.whatsapp.net";
+        let private = crate::session::reply_context(&stored, &raw, author.clone(), to);
+        assert_eq!(private.remote_jid.as_deref(), Some(stored.chat.as_str()));
+        assert_eq!(private.participant.as_deref(), Some(author.as_str()));
+        let mut reply = wa::Message::text("te contesto por acá");
+        reply.set_context_info(private);
+        match crate::convert::parse(&reply) {
+            crate::convert::Parsed::Content {
+                quote: Some(quote), ..
+            } => {
+                assert_eq!(quote.id, "3EB0QUOTED");
+                assert_eq!(quote.chat.as_deref(), Some(stored.chat.as_str()));
+            }
+            other => panic!("no quote: {other:?}"),
+        }
 
         // A reply in a text: the text becomes an extended one that carries the quote.
         let mut reply = wa::Message::text("dale");

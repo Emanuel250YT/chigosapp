@@ -88,12 +88,32 @@ pub fn header_button(app: &mut App, ui: &mut Ui, chat: &Chat, header: Rect) {
             color,
         );
         if response.clicked() && !busy {
-            app.send(Command::Call(CallCommand::Start {
-                chat: chat.id.clone(),
-                group,
-                video,
-            }));
-            app.call_placed(chat, video);
+            place(app, chat, video);
+        }
+    }
+}
+
+fn place(app: &mut App, chat: &Chat, video: bool) {
+    app.send(Command::Call(CallCommand::Start {
+        chat: chat.id.clone(),
+        group: chat.kind == ChatKind::Group,
+        video,
+    }));
+    app.call_placed(chat, video);
+}
+
+/// The calls of a chat's header, in a person's menu.
+pub fn menu_entries(app: &mut App, ui: &mut Ui, chat: &Chat) {
+    for video in [false, true].into_iter().take(header_buttons(app, chat)) {
+        let label = if video {
+            t!("Video call")
+        } else {
+            t!("Voice call")
+        };
+        let button = egui::Button::new(label);
+        if ui.add_enabled(app.call.is_none(), button).clicked() {
+            place(app, chat, video);
+            ui.close();
         }
     }
 }

@@ -23,7 +23,7 @@ pub enum VoiceCommand {
     Send {
         chat: ChatId,
         samples: Samples,
-        quote: Option<String>,
+        quote: Option<crate::model::Quoted>,
     },
     /// Shows "recording audio…" to the chat while the microphone is on, or stops showing it.
     Recording { chat: ChatId, on: bool },
@@ -79,7 +79,7 @@ impl Ingest {
         client: &Client,
         chat: &str,
         samples: Samples,
-        quote: Option<String>,
+        quote: Option<crate::model::Quoted>,
     ) -> Result<()> {
         let samples = samples.0;
         let encoded =

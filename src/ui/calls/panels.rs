@@ -626,6 +626,7 @@ fn made_link(app: &mut App, ui: &mut Ui, form: &mut LinkForm, url: &str) {
                 chat: chat.clone(),
                 text: url.to_owned(),
                 quote: None,
+                mentions: Vec::new(),
             });
             app.notify(t!("Link sent to {name}", name = app.chat_title_for(&chat)));
             form.sharing = false;

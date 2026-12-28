@@ -178,7 +178,8 @@ fn groups_to_mute(chats: &[Chat], community: &str, seconds: Option<i64>, now: i6
 }
 
 /// Muting or unmuting a community. WhatsApp mutes groups one by one, so this does it to each
-/// group of it we are in.
+/// group of it we are in (the phone follows), and keeps the whole community muted here, for the
+/// groups joined later.
 pub fn community_menu(app: &mut App, ui: &mut Ui, community: &str) {
     ui.set_min_width(190.0);
     let now = paths::now_secs();
@@ -187,6 +188,7 @@ pub fn community_menu(app: &mut App, ui: &mut Ui, community: &str) {
             let muted: Vec<ChatId> = groups_of(&app.chats, community)
                 .map(|c| c.id.clone())
                 .collect();
+            mute_community(app, community, 0);
             for chat in muted {
                 act(app, &chat, ChatAction::Unmute);
             }
@@ -196,7 +198,15 @@ pub fn community_menu(app: &mut App, ui: &mut Ui, community: &str) {
         for chat in groups_to_mute(&app.chats, community, seconds, now) {
             act(app, &chat, ChatAction::Mute(seconds));
         }
+        mute_community(app, community, seconds.map_or(-1, |seconds| now + seconds));
     }
+}
+
+fn mute_community(app: &mut App, community: &str, until: i64) {
+    app.send(Command::MuteCommunity {
+        community: community.to_owned(),
+        until,
+    });
 }
 
 fn act(app: &mut App, chat: &str, action: ChatAction) {

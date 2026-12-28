@@ -52,8 +52,9 @@ impl Db {
              JOIN messages m ON m.chat = {STORED_CHAT} AND m.id = s.id
              WHERE s.starred = 1 AND m.deleted = 0"
         );
-        if chat.is_some() {
-            sql.push_str(" AND m.chat = ?1");
+        match chat {
+            Some(_) => sql.push_str(" AND m.chat = ?1"),
+            None => sql.push_str(" AND m.chat NOT IN (SELECT id FROM chats WHERE locked = 1)"),
         }
         sql.push_str(&format!(" ORDER BY m.ts DESC, m.rowid DESC LIMIT {MOST}"));
         let mut stmt = conn.prepare(&sql)?;

@@ -144,10 +144,47 @@ pub struct Situation {
     pub group: bool,
     pub muted: bool,
     pub archived: bool,
+    /// Locked on the phone: this computer keeps quiet about it.
+    pub locked: bool,
     /// The window has the focus: the person sees the chats (and the open one) already.
     pub focused: bool,
     /// Seconds since the message was sent.
     pub age: i64,
+}
+
+impl Situation {
+    pub fn of(app: &App, message: &Message) -> Self {
+        let now = paths::now_secs();
+        let listed = app.chats.iter().find(|c| c.id == message.chat);
+        // The first message of a chat arrives before the list has it.
+        let stored = match listed {
+            Some(_) => None,
+            None => app.db.chat(&message.chat).ok().flatten(),
+        };
+        let chat = listed.or(stored.as_ref());
+        Self {
+            group: ChatKind::of(&message.chat) == ChatKind::Group,
+            muted: chat.is_some_and(|c| c.is_muted(now)),
+            archived: chat.is_some_and(|c| c.archived),
+            locked: chat.is_some_and(|c| c.locked) || app.locked.contains(&message.chat),
+            focused: app.focused,
+            age: now - message.ts,
+        }
+    }
+}
+
+/// Whether a message calls for attention at all: the taskbar button flashes for it.
+pub fn calls_attention(message: &Message, at: Situation) -> bool {
+    !message.from_me
+        && !matches!(message.body, Body::Notice(_) | Body::Deleted)
+        // Channel updates do not, as on the phone.
+        && !crate::channels::is_channel(&message.chat)
+        && !at.muted
+        && !at.archived
+        && !at.locked
+        // Attention is for when the person is elsewhere.
+        && !at.focused
+        && at.age < TOO_OLD
 }
 
 /// Whether a message notifies, with these settings.
@@ -157,14 +194,7 @@ pub fn notifies(settings: &Notifications, message: &Message, at: Situation) -> b
     } else {
         settings.messages
     };
-    kind_on
-        && !message.from_me
-        && !matches!(message.body, Body::Notice(_) | Body::Deleted)
-        && !at.muted
-        && !at.archived
-        // Toasts are for when the person is elsewhere.
-        && !at.focused
-        && at.age < TOO_OLD
+    kind_on && calls_attention(message, at)
 }
 
 /// The toasts' state while the app runs.
@@ -304,15 +334,7 @@ pub fn message(app: &mut App, ctx: &egui::Context, message: &Message) {
         return;
     }
     let settings = crate::settings::with(|s| s.notifications.clone());
-    let now = paths::now_secs();
-    let chat = app.chats.iter().find(|c| c.id == message.chat);
-    let situation = Situation {
-        group: ChatKind::of(&message.chat) == ChatKind::Group,
-        muted: chat.is_some_and(|c| c.is_muted(now)),
-        archived: chat.is_some_and(|c| c.archived),
-        focused: app.focused,
-        age: now - message.ts,
-    };
+    let situation = Situation::of(app, message);
     if !notifies(&settings, message, situation) || !app.toasts.room() {
         return;
     }
@@ -338,7 +360,8 @@ pub fn reaction(
         .chats
         .iter()
         .find(|c| c.id == chat)
-        .is_some_and(|c| c.is_muted(now) || c.archived);
+        .is_some_and(|c| c.is_muted(now) || c.archived)
+        || app.locked.contains(chat);
     let ours = app
         .db
         .message(chat, target)
@@ -445,6 +468,8 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         {
             crate::ui::rail::go(app, crate::app::Section::Chats);
             app.open_chat(ctx, chat.to_owned());
+            // To what the toast said, wherever the chat was left.
+            app.go_to_newest();
         }
         paths::debug_log("notifications: a toast was clicked");
     }
@@ -658,6 +683,7 @@ mod tests {
             group: false,
             muted: false,
             archived: false,
+            locked: false,
             focused: false,
             age: 3,
         }
@@ -745,12 +771,18 @@ mod tests {
                 ..away()
             },
             Situation {
+                locked: true,
+                ..away()
+            },
+            Situation {
                 age: TOO_OLD + 1,
                 ..away()
             },
         ] {
             assert!(!notifies(&settings, &message, quiet), "{quiet:?}");
+            assert!(!calls_attention(&message, quiet), "no flash: {quiet:?}");
         }
+        assert!(calls_attention(&message, away()));
         let mine = Message {
             from_me: true,
             ..text("hola")
@@ -761,6 +793,7 @@ mod tests {
             ..text("")
         };
         assert!(!notifies(&settings, &notice, away()));
+        assert!(!calls_attention(&notice, away()), "nor does it flash");
         // Groups and chats with one person are switched apart.
         let no_groups = Notifications {
             groups: false,

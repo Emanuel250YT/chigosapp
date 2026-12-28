@@ -30,8 +30,10 @@ pub mod expressions;
 mod formatting;
 pub mod forward;
 mod gallery;
+mod listening;
 pub mod lists;
 mod me;
+mod mentions;
 pub mod new_chat;
 pub mod new_group;
 mod photo;
@@ -39,6 +41,7 @@ mod pins;
 mod player;
 mod profile;
 pub mod rail;
+mod reading;
 mod search;
 pub mod select;
 pub mod settings;
@@ -147,6 +150,34 @@ fn fill(color: Color32) -> Frame {
 }
 
 /// Text cut with an ellipsis to fit `max_width`, painted at `pos` (left, vertically centered).
+/// What keeps a list over the message box working while the box itself lost the keyboard: a
+/// press on the list and Esc both take it away before the list is drawn.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct OverBox {
+    /// Shown last frame.
+    shown: bool,
+    /// The mouse is pressed on it: the click is not over.
+    held: bool,
+}
+
+impl OverBox {
+    /// Whether the list still answers this frame, for the message box `composer`.
+    pub fn answers(self, ctx: &egui::Context, composer: egui::Id) -> bool {
+        self.held
+            || ctx.memory(|m| m.has_focus(composer))
+            || (self.shown && ctx.input(|i| i.key_pressed(Key::Escape)))
+    }
+
+    /// The list was drawn on `rect`. Returns what to keep for the next frame, and whether the
+    /// box needs the keyboard back (a click on the list ended).
+    pub fn drawn(self, ctx: &egui::Context, rect: Rect) -> (Self, bool) {
+        let held = ctx.input(|i| {
+            i.pointer.any_down() && i.pointer.press_origin().is_some_and(|at| rect.contains(at))
+        });
+        (Self { shown: true, held }, self.held && !held)
+    }
+}
+
 pub(crate) fn paint_text(
     ui: &Ui,
     pos: Pos2,
@@ -768,6 +799,7 @@ fn main_view(app: &mut App, ui: &mut Ui) {
         .show_separator_line(false)
         .frame(fill(theme::BAR))
         .show(ui, |ui| rail::show(app, ui));
+    listening::bar(app, ui);
     // The media of every chat takes the whole width beside the rail.
     if app.section == Section::Media {
         egui::CentralPanel::no_frame()
@@ -1748,6 +1780,85 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn media_has_its_messages_menu_out_of_the_chat_too() {
+        let mut window = Window::demo();
+        let ctx = window.ctx.clone();
+        window.app.close_chat(&ctx);
+        rail::go(&mut window.app, crate::app::Section::Media);
+        window.until(|app| {
+            app.gallery
+                .as_ref()
+                .is_some_and(|g| !g.list().items.is_empty())
+        });
+        for _ in 0..3 {
+            window.frame(Vec::new());
+        }
+        let gallery = window.app.gallery.as_ref().unwrap();
+        let (message, tile) = gallery
+            .list()
+            .items
+            .iter()
+            .filter(|m| !crate::channels::is_channel(&m.chat))
+            .find_map(|m| {
+                let id = egui::Id::unique(("profile-thumb", &m.chat, &m.id));
+                Some((m.clone(), window.ctx.read_response(id)?.rect.center()))
+            })
+            .expect("a picture");
+        window.click(tile, RIGHT);
+        for entry in [
+            "Show in chat",
+            "Select",
+            "Reply",
+            "Forward",
+            "Pin",
+            "Star",
+            "Delete",
+        ] {
+            assert!(window.find(entry).is_some(), "{entry}");
+        }
+        // Deleting asks what the chat's menu asks.
+        let delete = window.find("Delete").expect("deleting is offered");
+        window.click(delete, LEFT);
+        let asked = window.app.edits.delete.take().expect("it asks first");
+        assert_eq!(asked.message.id, message.id);
+        // The viewer over the section has the same; a reply is written in the chat.
+        window.app.viewer = Some((message.chat.clone(), message.id.clone()));
+        for _ in 0..3 {
+            window.frame(Vec::new());
+        }
+        window.click(pos2(640.0, 410.0), RIGHT);
+        assert!(window.find("Show in chat").is_some());
+        let reply = window.find("Reply").expect("Reply is offered");
+        window.click(reply, LEFT);
+        assert!(window.app.viewer.is_none());
+        assert_eq!(window.app.open.as_deref(), Some(message.chat.as_str()));
+        assert_eq!(window.app.reply_to.as_ref().unwrap().id, message.id);
+        // And so do the pictures in the info panel.
+        window.app.toggle_profile(&ctx);
+        window.until(|app| app.profile.as_ref().is_some_and(|p| p.loaded));
+        for _ in 0..3 {
+            window.frame(Vec::new());
+        }
+        let (shown, tile) = window
+            .app
+            .profile
+            .as_ref()
+            .unwrap()
+            .strip
+            .iter()
+            .find_map(|m| {
+                let id = egui::Id::unique(("profile-thumb", &m.chat, &m.id));
+                Some((m.id.clone(), window.ctx.read_response(id)?.rect.center()))
+            })
+            .expect("a picture in the panel");
+        window.click(tile, RIGHT);
+        assert!(window.find("Reply").is_some());
+        let show = window.find("Show in chat").expect("offered");
+        window.click(show, LEFT);
+        assert_eq!(window.app.flash.as_ref().unwrap().1, shown);
+    }
+
+    #[test]
     fn a_right_click_on_a_community_mutes_it() {
         let mut window = Window::demo();
         let row = window.find("Devs del Norte").expect("the folder is listed");
@@ -1806,6 +1917,24 @@ pub(crate) mod tests {
             window.find("Reply").is_none(),
             "the person's menu, not the message's"
         );
+        // Everything their chat's own menu offers, on a left click too.
+        window.escape();
+        assert!(window.find("Open chat").is_none());
+        window.click(name, LEFT);
+        for entry in [
+            "Open chat",
+            "Contact info",
+            "Mute notifications",
+            "Archive chat",
+        ] {
+            assert!(window.find(entry).is_some(), "{entry}");
+        }
+        window.click(name, LEFT);
+        assert!(
+            window.find("Open chat").is_none(),
+            "a second click closes it"
+        );
+        window.click(name, LEFT);
         let block = window.find("Block").expect("blocking is offered");
         window.click(block, LEFT);
         let asked = window.app.confirm_chat.clone().expect("it asks first");
@@ -1814,6 +1943,50 @@ pub(crate) mod tests {
         block::block(&mut window.app, &sender);
         window.click(name, RIGHT);
         assert!(window.find("Unblock").is_some());
+    }
+
+    #[test]
+    fn a_click_on_a_mention_opens_that_persons_menu() {
+        let mut window = Window::demo();
+        let ctx = window.ctx.clone();
+        crate::demo::mentions(&mut window.app, &ctx, "");
+        for _ in 0..30 {
+            window.frame(Vec::new());
+        }
+        let leo = window
+            .app
+            .names
+            .saved
+            .iter()
+            .find(|(_, name)| name.starts_with("Leo"))
+            .map(|(jid, _)| jid.clone())
+            .expect("Leo is a contact");
+        let message = window
+            .app
+            .messages
+            .iter()
+            .find(|m| m.mentions.contains(&leo))
+            .cloned()
+            .expect("someone mentions Leo");
+        let bubble = window
+            .drawn(egui::Id::unique(("bubble", &message.chat, &message.id)))
+            .expect("in view");
+        // Under the sender's name, the text starts with the mention.
+        let name = pos2(bubble.left() + 24.0, bubble.bottom() - 16.0);
+        assert_eq!(cursor_at(&mut window, name), egui::CursorIcon::PointingHand);
+        window.click(name, LEFT);
+        assert!(window.find("Contact info").is_some());
+        assert!(window.find("Reply").is_none());
+        let open = window.find("Open chat").expect("their chat");
+        window.click(open, LEFT);
+        assert_eq!(window.app.open, Some(leo));
+        // Beside it the text is only text.
+        window.app.open_chat(&ctx, message.chat.clone());
+        for _ in 0..30 {
+            window.frame(Vec::new());
+        }
+        window.click(pos2(bubble.right() - 70.0, name.y), LEFT);
+        assert!(window.find("Contact info").is_none());
     }
 
     #[test]
@@ -2164,5 +2337,70 @@ pub(crate) mod tests {
         assert_eq!(initials("~leo"), "L");
         assert_eq!(initials("+5491112345678"), "5");
         assert_eq!(initials("Fútbol de los jueves"), "FJ");
+    }
+
+    #[test]
+    fn a_groups_message_is_answered_in_its_authors_chat() {
+        let mut window = Window::demo();
+        let ctx = window.ctx.clone();
+        crate::demo::mentions(&mut window.app, &ctx, "");
+        let group = window.app.open.clone().expect("the group is open");
+        let message = window
+            .app
+            .messages
+            .iter()
+            .rfind(|m| window.app.private_chat_of(m).is_some())
+            .cloned()
+            .expect("someone wrote");
+        let ours = window.app.messages.iter().find(|m| m.from_me).cloned();
+        if let Some(ours) = ours {
+            assert_eq!(window.app.private_chat_of(&ours), None);
+        }
+        window.app.reply_in_private(&ctx, &message);
+        window.frame(Vec::new());
+        let open = window.app.open.clone().expect("their chat is open");
+        assert_eq!(open, message.sender);
+        let answered = window.app.reply_to.clone().expect("the message is quoted");
+        assert_eq!((answered.chat, answered.id), (group.clone(), message.id));
+        // The bar over the message box says which group it is from.
+        let name = window.app.chat_title_for(&group);
+        assert!(window.find(&format!("· {name}")).is_some());
+        // In a chat with one person there is nobody else to take it to.
+        let theirs = window.app.messages.iter().find(|m| !m.from_me).cloned();
+        if let Some(theirs) = theirs {
+            assert_eq!(window.app.private_chat_of(&theirs), None);
+        }
+    }
+
+    #[test]
+    fn a_chat_locked_on_the_phone_is_not_here() {
+        use crate::db::ChatFlag;
+        let mut window = Window::demo();
+        let ctx = window.ctx.clone();
+        let chat = window
+            .app
+            .chats
+            .iter()
+            .find(|c| c.kind == ChatKind::Direct && window.app.open.as_deref() != Some(&c.id))
+            .expect("a chat")
+            .id
+            .clone();
+        let open = window.app.open.clone();
+        window
+            .app
+            .db
+            .write(|b| b.set_chat_flag(&chat, ChatFlag::Locked, 1))
+            .unwrap();
+        window.app.reload();
+        assert!(!window.app.chats.iter().any(|c| c.id == chat));
+        window.app.open_chat(&ctx, chat.clone());
+        assert_eq!(window.app.open, open, "it opens on the phone only");
+        window
+            .app
+            .db
+            .write(|b| b.set_chat_flag(&chat, ChatFlag::Locked, 0))
+            .unwrap();
+        window.app.reload();
+        assert!(window.app.chats.iter().any(|c| c.id == chat));
     }
 }

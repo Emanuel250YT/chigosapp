@@ -124,8 +124,7 @@ impl Ingest {
             }
             ChatAction::Unmute => {
                 actions.unmute_chat(&jid).await?;
-                self.db
-                    .write(|b| b.set_chat_flag(chat, ChatFlag::MutedUntil, 0))?;
+                self.db.write(|b| b.unmute(chat))?;
             }
             ChatAction::MarkRead => {
                 actions.mark_chat_as_read(&jid, true, range).await?;
@@ -203,25 +202,32 @@ impl Ingest {
     }
 
     /// The phone (or another linked device) deleted or cleared a chat: the same here, for the
-    /// messages its range covers.
+    /// messages its range covers. `replayed_from`: when it did, for one replayed long after from
+    /// the account's snapshot.
     pub(super) async fn chat_removed(
         &self,
         client: &Client,
         jid: &Jid,
         range: Option<&SyncActionMessageRange>,
         delete: bool,
-        from_full_sync: bool,
+        replayed_from: Option<i64>,
     ) {
-        // Seconds, as WhatsApp sends them; a value in milliseconds would cover everything, even
-        // what came after the deletion, so it is read as milliseconds.
-        let up_to = range
-            .and_then(|r| r.last_message_timestamp)
-            .map(|t| if t > 100_000_000_000 { t / 1000 } else { t });
-        // A snapshot replayed long after cannot say what "everything" meant then.
-        if up_to.is_none() && from_full_sync {
-            return;
-        }
         let chat = self.chat_key(client, jid).await;
+        // A chat stored before its number was known, or that the phone names another way.
+        let chat = self.db.stored_chat(&chat).ok().flatten().unwrap_or(chat);
+        let named = range.map(|range| {
+            let ids: Vec<String> = range
+                .messages
+                .iter()
+                .filter_map(|m| m.key.as_option()?.id.clone())
+                .collect();
+            self.db.newest_of(&chat, &ids).ok().flatten()
+        });
+        // Without a range everything goes; for a replayed one, everything there was then.
+        let up_to = range
+            .and_then(bound_of)
+            .max(named.flatten())
+            .or(replayed_from);
         let result = self.db.write(|b| {
             if delete {
                 b.delete_chat(&chat, up_to)
@@ -232,16 +238,46 @@ impl Ingest {
         match result {
             Ok(ids) => {
                 forget_files(&media_dir(), &chat, &ids);
+                // A replay names every chat ever deleted: most have nothing here.
+                if replayed_from.is_some() && ids.is_empty() {
+                    self.out.send(Event::ChatChanged);
+                    return;
+                }
+                let left = self.db.newest_message(&chat).ok().flatten().is_some();
                 paths::debug_log(&format!(
-                    "chats: {} on another device, {} messages",
+                    "chats: {} on another device, {} messages, {}{}",
                     if delete { "deleted" } else { "cleared" },
-                    ids.len()
+                    ids.len(),
+                    if left { "newer ones stay" } else { "none left" },
+                    if replayed_from.is_some() {
+                        " (replayed)"
+                    } else {
+                        ""
+                    },
                 ));
                 self.out.send(Event::ChatRemoved(chat));
             }
             Err(error) => paths::debug_log(&format!("chats: removing failed: {error:#}")),
         }
     }
+}
+
+/// The newest moment a removal's range covers (Unix seconds): of its last message, system ones
+/// too, or of the ones it lists.
+fn bound_of(range: &SyncActionMessageRange) -> Option<i64> {
+    // Seconds, as WhatsApp sends them; a value in milliseconds would cover everything, even
+    // what came after the deletion, so it is read as milliseconds.
+    let seconds = |t: i64| if t > 100_000_000_000 { t / 1000 } else { t };
+    [
+        range.last_message_timestamp,
+        range.last_system_message_timestamp,
+    ]
+    .into_iter()
+    .chain(range.messages.iter().map(|m| m.timestamp))
+    .flatten()
+    .map(seconds)
+    .max()
+    .filter(|t| *t > 0)
 }
 
 /// The action's kind without its details, for the log.
@@ -330,5 +366,33 @@ mod tests {
             ChatAction::Mute(Some(EIGHT_HOURS)).failure(&"offline"),
             "Could not mute the chat: offline"
         );
+    }
+
+    #[test]
+    fn a_removals_range_reaches_its_newest_message_of_any_kind() {
+        let of = |last: Option<i64>, system: Option<i64>, listed: &[i64]| {
+            let mut range = super::SyncActionMessageRange::default();
+            range.last_message_timestamp = last;
+            range.last_system_message_timestamp = system;
+            range.messages = listed
+                .iter()
+                .map(|at| {
+                    let mut message = wa::sync_action_value::SyncActionMessage::default();
+                    message.timestamp = Some(*at);
+                    message
+                })
+                .collect();
+            super::bound_of(&range)
+        };
+        assert_eq!(of(Some(1_700_000_000), None, &[]), Some(1_700_000_000));
+        // Milliseconds are read as such: they would cover what came after, too.
+        assert_eq!(of(Some(1_700_000_000_000), None, &[]), Some(1_700_000_000));
+        assert_eq!(
+            of(Some(1_700_000_000), Some(1_700_000_050), &[1_700_000_020]),
+            Some(1_700_000_050)
+        );
+        assert_eq!(of(None, None, &[1_700_000_020]), Some(1_700_000_020));
+        assert_eq!(of(None, None, &[]), None);
+        assert_eq!(of(Some(0), None, &[]), None);
     }
 }

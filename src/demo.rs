@@ -858,6 +858,7 @@ pub fn fill(db: &Db) {
             pinned: false,
             archived: false,
             muted_until: 0,
+            locked: false,
         })?;
 
         for (chat, unread, pinned, muted) in [
@@ -875,6 +876,7 @@ pub fn fill(db: &Db) {
                 pinned,
                 archived: false,
                 muted_until: muted,
+                locked: false,
             })?;
         }
         Ok(())
@@ -987,6 +989,36 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             business::enter(app, ctx, scene)
         }
         Some(scene) if scene.starts_with("channel") => channels::enter(app, ctx, scene),
+        Some("mention") => mentions(app, ctx, "Che @"),
+        Some("scrolled") => {
+            crate::demo::long_chat(app, ctx);
+            // Left half way up, then opened again.
+            app.reading.leave_at(JUAN, "LONG60", 40.0);
+            app.close_chat(ctx);
+            app.open_chat(ctx, JUAN.to_owned());
+        }
+        Some("listening") => {
+            app.open_chat(ctx, MAMA.to_owned());
+            voice_note(app, ctx);
+            app.listening = app
+                .voice
+                .as_ref()
+                .and_then(|v| app.db.message(&v.chat, &v.id).ok().flatten());
+            // Paused, as the demo makes no noise: kept by hand while its chat is left.
+            let voice = app.voice.take();
+            app.open_chat(ctx, FUTBOL.to_owned());
+            app.voice = voice;
+        }
+        Some("private-reply") => {
+            app.open_chat(ctx, FUTBOL.to_owned());
+            let theirs = app
+                .messages
+                .iter()
+                .rfind(|m| matches!(m.body, Body::Text(_)) && app.private_chat_of(m).is_some());
+            if let Some(message) = theirs.cloned() {
+                app.reply_in_private(ctx, &message);
+            }
+        }
         Some("status") => status::pane(app),
         Some("me") => app.open_my_profile(),
         Some("status-viewer") => status::viewer(app),
@@ -1020,6 +1052,23 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         ),
     );
     info_scene(app, ctx, chat);
+}
+
+/// `--demo-chat mention`: the football group with `@` typed in the message box, its members
+/// offered over it.
+pub fn mentions(app: &mut App, ctx: &egui::Context, typed: &str) {
+    app.open_chat(ctx, FUTBOL.to_owned());
+    app.mentions.members.insert(
+        FUTBOL.to_owned(),
+        [ME, LEO, CARO, JUAN, NICO, SOFI]
+            .map(str::to_owned)
+            .to_vec(),
+    );
+    if !typed.is_empty() {
+        app.drafts.insert(FUTBOL.to_owned(), typed.to_owned());
+        app.edits.cursor_to_end = true;
+    }
+    app.focus_composer = true;
 }
 
 /// `profile`: Ana's info panel; `group-info`: the football group's, with members; `shared`: Ana's
@@ -1239,6 +1288,42 @@ fn attach_view_once(app: &mut App) {
         .insert(SOFI.to_owned(), "Mirá esta 👀".to_owned());
 }
 
+/// `--demo-chat scrolled`: 120 messages with Juan, the last ones unread, the 119th answering the
+/// second.
+pub fn long_chat(app: &mut App, ctx: &egui::Context) {
+    let now = paths::now_secs();
+    let written = app.db.write(|b| {
+        for n in 1..=120_i64 {
+            let body = format!("Mensaje número {n}");
+            let raw = if n == 119 {
+                reply(&body, "LONG2", JUAN, "Mensaje número 2")
+            } else {
+                text(&body)
+            };
+            b.insert_message(&Stored {
+                chat: JUAN,
+                id: &format!("LONG{n}"),
+                sender: JUAN,
+                push_name: None,
+                from_me: false,
+                ts: now - (121 - n) * 30,
+                status: Status::None,
+                raw: Some(&raw),
+                notice: None,
+            })?;
+        }
+        Ok(())
+    });
+    if let Err(error) = written {
+        paths::debug_log(&format!("demo: long chat: {error:#}"));
+    }
+    app.reload();
+    app.open_chat(ctx, JUAN.to_owned());
+    if let Some(chat) = app.chats.iter_mut().find(|c| c.id == JUAN) {
+        chat.unread = 4;
+    }
+}
+
 /// `--demo-chat voice`: Mamá's voice note downloaded (47 seconds that sound a bit like speech)
 /// and paused part way.
 fn voice_note(app: &mut App, ctx: &egui::Context) {
@@ -1269,6 +1354,7 @@ fn voice_note(app: &mut App, ctx: &egui::Context) {
         chat: key.0,
         id: key.1,
         player,
+        sticker: false,
     });
 }
 

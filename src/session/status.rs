@@ -109,6 +109,8 @@ pub fn apply(b: &Batch, arrived: &Arrived, message: &wa::Message, now: i64) -> R
                 Outcome::Nothing
             })
         }
+        // The HD copy of a photo or video status: that one is shown already.
+        Parsed::Content { .. } if crate::copies::of(message).is_some() => Ok(Outcome::Nothing),
         Parsed::Content { .. } => {
             let raw = message.get_base_message();
             let Some(content) = story::content_of(raw) else {

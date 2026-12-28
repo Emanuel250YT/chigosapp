@@ -16,7 +16,7 @@ use whatsapp_rust::{GroupMetadata, GroupParticipant};
 
 use crate::model::{Body, ChatId, ChatKind, Message};
 use crate::paths;
-use crate::session::{Event, Ingest, Upload, media_dir};
+use crate::session::{Event, Ingest, Upload, media_dir, mention};
 
 /// Puts a fresh upload's reference on a media message (photo, audio, sticker...), in place of
 /// the one it came with: a forward never sends an old reference, which may have expired.
@@ -54,6 +54,8 @@ pub enum MessageCommand {
         chat: ChatId,
         id: String,
         text: String,
+        /// The people the new text mentions, as in [`crate::session::Command::SendText`].
+        mentions: Vec<String>,
     },
     /// Deletes a message for everyone: ours, or a member's in a group we admin.
     Revoke { chat: ChatId, id: String },
@@ -95,7 +97,15 @@ impl Ingest {
                 self.forward(client, &targets, &items).await;
                 Ok(())
             }
-            MessageCommand::Edit { chat, id, text } => self.edit(client, &chat, &id, &text).await,
+            MessageCommand::Edit {
+                chat,
+                id,
+                text,
+                mentions,
+            } => {
+                let (text, mentions) = self.addressed(client, &chat, text, mentions).await;
+                self.edit(client, &chat, &id, &text, mentions).await
+            }
             MessageCommand::Revoke { chat, id } => self.revoke(client, &chat, &id).await,
             MessageCommand::CheckAdmin { chat } => {
                 let admin = match chat.parse::<Jid>() {
@@ -116,7 +126,14 @@ impl Ingest {
 
     /// Sends an edit of our message and keeps it, so the message reads "edited" with its new
     /// text here, in the chat list and in searches.
-    async fn edit(&self, client: &Client, chat: &str, id: &str, text: &str) -> Result<()> {
+    async fn edit(
+        &self,
+        client: &Client,
+        chat: &str,
+        id: &str,
+        text: &str,
+        mentions: Vec<String>,
+    ) -> Result<()> {
         let stored = self
             .db
             .message(chat, id)?
@@ -128,7 +145,8 @@ impl Ingest {
             .db
             .raw(chat, id)?
             .context(said!("the message is not here"))?;
-        let content = crate::edits::edit_content(&raw, text);
+        let mut content = crate::edits::edit_content(&raw, text);
+        mention(&mut content, mentions);
         let jid: Jid = chat.parse().context("chat id")?;
         let reference = MessageRef::new(&jid, MessageId::new(id)?, None, true)?;
         let request = whatsapp_rust::EditRequest::new(reference, content.clone());

@@ -80,11 +80,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         Stroke::new(1.0, theme::LINE),
     );
     let now = paths::now_secs();
-    // Chats with unread messages, as the official app counts them on its Chats button.
+    // Chats with unread messages, as the official app counts them on its Chats button; muted
+    // ones stay quiet here as they do on the taskbar.
     let unread_chats = app
         .chats
         .iter()
-        .filter(|c| !c.archived && c.unread > 0 && !crate::channels::is_channel(&c.id))
+        .filter(|c| {
+            !c.archived && c.unread > 0 && !c.is_muted(now) && !crate::channels::is_channel(&c.id)
+        })
         .count() as u32;
     let unread_archived = app
         .chats

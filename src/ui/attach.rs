@@ -441,7 +441,7 @@ fn contacts(app: &mut App, ctx: &egui::Context) {
             .filter_map(|jid| picker.people.iter().find(|p| p.jid == *jid))
             .map(|p| p.card.clone())
             .collect();
-        let quote = app.reply_to.take().map(|m| m.id);
+        let quote = app.reply_to.take().map(Into::into);
         app.send(Command::SendContacts {
             chat: picker.chat.clone(),
             cards,
@@ -633,7 +633,7 @@ fn location(app: &mut App, ctx: &egui::Context) {
             name: typed(&dialog.name),
             address: typed(&dialog.address),
         };
-        let quote = app.reply_to.take().map(|m| m.id);
+        let quote = app.reply_to.take().map(Into::into);
         app.send(Command::SendLocation {
             chat: dialog.chat.clone(),
             place,

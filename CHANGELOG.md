@@ -6,6 +6,50 @@ All notable changes to Chigosapp are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Added
+
+- "Reply privately" in the menu of someone else's message in a group: their own chat opens with
+  the message quoted, and the quote says which group it is from.
+- Mentions: typing `@` in a group opens a list of its members that narrows as you type (arrows,
+  Enter, Tab or a click pick one), in messages, captions and edits. The person is notified.
+- Chats locked on the phone ("Locked chats") stay out of the chat list, the searches, the Media
+  section, the starred messages and the notifications.
+- A click on a reply's quote goes to the message it answers, in its group too when it was answered
+  in private.
+- An audio message goes on playing when you leave its chat: a bar at the top of the window, in every
+  section, says who is heard, pauses, seeks, changes the speed, goes back to the message and stops.
+- A button at the bottom right of a chat goes to its newest message, with how many are unread there.
+- A click on someone in a group (their picture, their name, a mention of them or their row in the
+  member list) opens a menu with their chat, calls, their info and all that the chat list offers
+  for that chat.
+- The Media section, the info panel's media, documents and links, and the viewer opened from them
+  have the message's whole menu: react, reply, edit, forward, copy, save, pin, star, delete, and
+  "Show in chat".
+
+### Changed
+
+- The unread count beside Chats leaves muted chats out.
+- A chat opens where you left it, not at its end, until you have seen its newest message. Messages
+  that arrive while you are scrolled up stay unread until you get to them.
+- In a group's member list a click opens the person's menu, whose first entry opens their chat.
+
+### Fixed
+
+- A photo or video sent in HD showed twice. It is one message now, in HD; the ones already stored
+  are put together once, at the first start.
+- Muting a community also covers the groups joined later, and a community muted on the phone is
+  muted here.
+- The taskbar button no longer flashes for archived chats or group notices.
+- Chats deleted or cleared on the phone go here too: some stayed for a message of yours dated a
+  few seconds late, for a notice, or because the deletion came with the account's full state.
+- Your messages take the server's time, as on the phone: with this computer's clock a few seconds
+  off they were placed after messages that came first.
+- The lists over the message box (quick replies) stay open while you click them, and Esc closes
+  only them.
+- Opening someone's chat from their menu in a group could close Chigosapp.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
@@ -95,6 +139,7 @@ The first public release.
   come from Fluent UI System Icons (MIT) built into the program. CI checks both systems next to
   Windows.
 
-[Unreleased]: https://github.com/Emanuel250YT/chigosapp/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Emanuel250YT/chigosapp/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Emanuel250YT/chigosapp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Emanuel250YT/chigosapp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Emanuel250YT/chigosapp/releases/tag/v0.1.0

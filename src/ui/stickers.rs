@@ -380,11 +380,7 @@ fn send(app: &mut App, chat_id: &str, hash: &str) {
         app.notify(t!("Demo: stickers are not sent"));
         return;
     }
-    let quote = app
-        .reply_to
-        .take()
-        .filter(|m| m.chat == chat_id)
-        .map(|m| m.id);
+    let quote = app.reply_to.take().map(Into::into);
     app.send(Command::SendSticker {
         chat: chat_id.to_owned(),
         hash: hash.to_owned(),
@@ -510,6 +506,7 @@ fn play(app: &mut App, ctx: &egui::Context, key: &(ChatId, String), path: &Path)
         chat: key.0.clone(),
         id: key.1.clone(),
         player: Voice::open(ctx, path),
+        sticker: true,
     });
 }
 

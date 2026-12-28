@@ -8,7 +8,7 @@ use whatsapp_rust::wacore::stanza::groups::GroupNotificationAction as GroupActio
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use crate::i18n::{Composed, literal};
-use crate::model::{Body, LinkPreview, Quote, Status, bare_jid, person};
+use crate::model::{Body, ChatKind, LinkPreview, Quote, Status, bare_jid, person};
 
 mod legacy;
 
@@ -84,6 +84,7 @@ pub fn parse(message: &wa::Message) -> Parsed {
                 sender: key.participant.clone(),
                 // Filled from the stored message when the chat is read (see Db::messages).
                 summary: String::new(),
+                chat: None,
             })
         });
         let mentions = inner
@@ -127,6 +128,12 @@ pub fn parse(message: &wa::Message) -> Parsed {
             id,
             sender: c.participant.clone(),
             summary,
+            // A private reply to a group's message names the group.
+            chat: c
+                .remote_jid
+                .as_deref()
+                .map(bare_jid)
+                .filter(|chat| ChatKind::of(chat) == ChatKind::Group),
         })
     });
     let mentions = context.map(|c| c.mentioned_jid.clone()).unwrap_or_default();

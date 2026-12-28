@@ -1,10 +1,11 @@
-//! Blocking people with a right-click: in the chat list, on someone's messages in a group and in
-//! a group's member list. Blocking asks first (see `chat_menu::confirm`); unblocking does not.
+//! The menu of a person in a group (on their messages and in the member list): their chat, calls,
+//! and what the chat list's menu does with it. And blocking people, there and in the chat list:
+//! it asks first (see `chat_menu::confirm`); unblocking does not.
 
-use egui::{RichText, Ui};
+use egui::{Popup, Response, RichText, SetOpenCommand, Ui};
 
 use crate::app::{App, Connection};
-use crate::model::ChatKind;
+use crate::model::{Chat, ChatKind};
 use crate::session::Command;
 use crate::session::settings::{Blocked, SettingsCommand};
 use crate::theme;
@@ -58,27 +59,75 @@ pub fn menu_entry(app: &mut App, ui: &mut Ui, jid: &str, name: &str) {
     }
 }
 
-/// The menu of a person in a group: their chat, and blocking them.
-pub fn person_menu(app: &mut App, ui: &mut Ui, jid: &str) {
+/// Opens the menu of a person in a group where `response` (their picture, their name, their row
+/// in the member list) is clicked, with either button. We have none.
+pub fn person_clicks(app: &mut App, response: &Response, jid: &str) {
     if state(app, jid).is_none() {
-        ui.close();
         return;
     }
-    ui.set_min_width(150.0);
+    let open = Popup::is_id_open(&response.ctx, Popup::default_response_id(response));
+    let set = if response.secondary_clicked() {
+        Some(SetOpenCommand::Bool(true))
+    } else {
+        // A second click closes it.
+        response.clicked().then_some(SetOpenCommand::Bool(!open))
+    };
+    Popup::menu(response)
+        .open_memory(set)
+        .at_pointer_fixed()
+        .show(|ui| person_menu(app, ui, jid));
+}
+
+/// The same menu for someone mentioned in a message: opened when `clicked` says whose name was
+/// clicked in the bubble (`response`).
+pub fn mention_menu(app: &mut App, response: &Response, clicked: Option<String>) {
+    let ctx = &response.ctx;
+    let id = response.id.with("mention-menu");
+    let set = clicked.is_some().then_some(SetOpenCommand::Bool(true));
+    if let Some(jid) = clicked {
+        ctx.data_mut(|data| data.insert_temp(id, jid));
+    } else if !Popup::is_id_open(ctx, id) {
+        return;
+    }
+    let Some(jid) = ctx.data(|data| data.get_temp::<String>(id)) else {
+        return;
+    };
+    Popup::menu(response)
+        .id(id)
+        .open_memory(set)
+        .at_pointer_fixed()
+        .show(|ui| person_menu(app, ui, &jid));
+}
+
+/// The menu of a person in a group: their chat, calling them and their info, then all that the
+/// chat list's menu offers for that chat. Without a chat yet, blocking them.
+fn person_menu(app: &mut App, ui: &mut Ui, jid: &str) {
+    ui.set_min_width(190.0);
+    let ctx = ui.ctx().clone();
     let name = app.person_name(jid);
+    // Chats are listed under the number when it is known.
+    let id = app
+        .names
+        .aliases
+        .get(jid)
+        .cloned()
+        .unwrap_or_else(|| jid.to_owned());
+    let listed = app.chats.iter().find(|c| c.id == id).cloned();
     if ui.button(t!("Open chat")).clicked() {
-        // Chats are listed under the number when it is known.
-        let chat = app
-            .names
-            .aliases
-            .get(jid)
-            .cloned()
-            .unwrap_or_else(|| jid.to_owned());
-        let ctx = ui.ctx().clone();
-        app.open_chat(&ctx, chat);
+        app.open_chat(&ctx, id.clone());
         ui.close();
     }
-    menu_entry(app, ui, jid, &name);
+    let chat = listed.clone().unwrap_or_else(|| Chat::new(id.clone()));
+    crate::ui::call::menu_entries(app, ui, &chat);
+    if ui.button(t!("Contact info")).clicked() {
+        app.show_contact(&ctx, &id);
+        ui.close();
+    }
+    ui.separator();
+    match listed {
+        Some(chat) => crate::ui::chat_menu::menu(app, ui, &chat, &name),
+        None => menu_entry(app, ui, jid, &name),
+    }
 }
 
 /// Blocks someone, once they said yes. The list shows it when WhatsApp confirms it.

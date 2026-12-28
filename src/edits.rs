@@ -202,6 +202,8 @@ impl App {
         };
         self.end_edit();
         self.reply_to = None;
+        // The people it mentions read as names in the box too.
+        let original = self.with_mention_labels(m, &original);
         let draft = self.drafts.remove(&m.chat).unwrap_or_default();
         self.drafts.insert(m.chat.clone(), original.clone());
         self.edits.editing = Some(Editing {
@@ -240,11 +242,15 @@ impl App {
             Save::Unchanged => {}
             Save::TooLate => self.notify(t!("This message can no longer be edited")),
             Save::Send(text) if self.demo => self.demo_edit(&editing, &text),
-            Save::Send(text) => self.send(Command::Messages(MessageCommand::Edit {
-                chat: editing.chat.clone(),
-                id: editing.id.clone(),
-                text,
-            })),
+            Save::Send(text) => {
+                let (text, mentions) = self.take_mentions(&editing.chat, &text);
+                self.send(Command::Messages(MessageCommand::Edit {
+                    chat: editing.chat.clone(),
+                    id: editing.id.clone(),
+                    text,
+                    mentions,
+                }))
+            }
         }
         self.end_edit();
         self.focus_composer = true;
@@ -337,6 +343,36 @@ impl App {
         match self.db.write(|b| b.set_deleted(&m.chat, &m.id)) {
             Ok(_) => self.message_changed(&m.chat, &m.id),
             Err(error) => paths::debug_log(&format!("demo: delete: {error:#}")),
+        }
+    }
+
+    /// A message changed: one deleted for everyone leaves the Media section and the info panel.
+    pub fn media_lists_follow(&mut self, chat: &str, id: &str) {
+        let listed = self
+            .gallery
+            .as_ref()
+            .is_some_and(|g| g.message(chat, id).is_some())
+            || self
+                .profile
+                .as_ref()
+                .is_some_and(|p| p.message(chat, id).is_some());
+        if !listed {
+            return;
+        }
+        if let Ok(Some(message)) = self.db.message(chat, id)
+            && matches!(message.body, Body::Deleted)
+        {
+            self.forget_media(chat, &[id.to_owned()]);
+        }
+    }
+
+    /// Takes messages out of the Media section and the info panel.
+    pub fn forget_media(&mut self, chat: &str, ids: &[String]) {
+        if let Some(gallery) = self.gallery.as_mut() {
+            gallery.forget(chat, ids);
+        }
+        if let Some(profile) = self.profile.as_mut() {
+            profile.forget(chat, ids);
         }
     }
 

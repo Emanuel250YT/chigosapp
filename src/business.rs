@@ -808,6 +808,7 @@ pub struct Picker {
     pub selected: usize,
     pub draft: String,
     pub dismissed: Option<String>,
+    pub(crate) over: crate::ui::OverBox,
 }
 
 // ---- Commands and events -------------------------------------------------------------------

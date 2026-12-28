@@ -22,6 +22,7 @@ mod business;
 mod calls;
 mod channels;
 mod chats;
+mod copies;
 mod gallery;
 mod lists;
 mod pins;
@@ -133,6 +134,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(business::SCHEMA)?;
     conn.execute_batch(channels::SCHEMA)?;
     conn.execute_batch(starred::SCHEMA)?;
+    conn.execute_batch(copies::SCHEMA)?;
     if new_stickers {
         stickers::backfill(conn)?;
     }
@@ -144,6 +146,15 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !has("chats", "left_group")? {
         // Groups the account is no longer in: the chat list offers deleting them, not exiting.
         conn.execute_batch("ALTER TABLE chats ADD COLUMN left_group INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !has("chats", "locked")? {
+        conn.execute_batch("ALTER TABLE chats ADD COLUMN locked INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if !has("communities", "muted_until")? {
+        // A whole community's mute, over its groups' own: a group joined later is muted too.
+        conn.execute_batch(
+            "ALTER TABLE communities ADD COLUMN muted_until INTEGER NOT NULL DEFAULT 0",
+        )?;
     }
     if !has("chats", "community")? {
         conn.execute_batch("ALTER TABLE chats ADD COLUMN community TEXT")?;
@@ -319,6 +330,8 @@ pub struct ChatMeta {
     pub pinned: bool,
     pub archived: bool,
     pub muted_until: i64,
+    /// Only locks: unlocking is told on its own.
+    pub locked: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -413,8 +426,10 @@ impl Db {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT c.id, c.name, c.kind, c.last_ts, c.unread, c.pinned, c.archived, c.muted_until,
-                    c.preview, c.preview_from_me, m.status, c.community, c.left_group
+                    c.preview, c.preview_from_me, m.status, c.community, c.left_group,
+                    c.locked, COALESCE(p.muted_until, 0)
              FROM chats c LEFT JOIN messages m ON m.chat = c.id AND m.id = c.preview_id
+             LEFT JOIN communities p ON p.jid = c.community
              WHERE c.last_ts > 0
              ORDER BY c.last_ts DESC",
         )?;
@@ -427,12 +442,13 @@ impl Db {
                 unread: row.get::<_, i64>(4)?.max(0) as u32,
                 pinned: row.get::<_, i64>(5)? != 0,
                 archived: row.get::<_, i64>(6)? != 0,
-                muted_until: row.get(7)?,
+                muted_until: longest_mute(row.get(7)?, row.get(14)?),
                 preview: row.get(8)?,
                 preview_from_me: row.get::<_, i64>(9)? != 0,
                 preview_status: Status::from_code(row.get::<_, Option<i64>>(10)?.unwrap_or(0)),
                 community: row.get(11)?,
                 left: row.get::<_, i64>(12)? != 0,
+                locked: row.get::<_, i64>(13)? != 0,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -536,19 +552,21 @@ impl Db {
         Ok(self
             .lock()
             .query_row(
-                "SELECT sender, from_me FROM messages WHERE chat = ?1 AND id = ?2",
+                "SELECT sender, from_me FROM messages WHERE chat = ?1 AND id = ?2
+                 UNION ALL SELECT sender, from_me FROM copies WHERE chat = ?1 AND id = ?2",
                 params![chat, id],
                 |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
             )
             .optional()?)
     }
 
-    /// The decrypted protocol message, for media downloads.
+    /// The decrypted protocol message (or a better copy's, by its own id), for media downloads.
     pub fn raw(&self, chat: &str, id: &str) -> Result<Option<wa::Message>> {
         let raw: Option<Vec<u8>> = self
             .lock()
             .query_row(
-                "SELECT raw FROM messages WHERE chat = ?1 AND id = ?2",
+                "SELECT raw FROM messages WHERE chat = ?1 AND id = ?2
+                 UNION ALL SELECT raw FROM copies WHERE chat = ?1 AND id = ?2",
                 params![chat, id],
                 |r| r.get(0),
             )
@@ -1049,7 +1067,7 @@ impl Db {
         let mut stmt = conn.prepare(
             "SELECT g.chat, g.id, MAX(g.ts) AS newest, m.raw FROM gifs g
              JOIN messages m ON m.chat = g.chat AND m.id = g.id
-             WHERE m.deleted = 0
+             WHERE m.deleted = 0 AND g.chat NOT IN (SELECT id FROM chats WHERE locked = 1)
              GROUP BY g.sha256 ORDER BY newest DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |row| {
@@ -1110,13 +1128,17 @@ impl Db {
     }
 
     /// The chat, id, time and protocol message of each of these rows that is still there, in
-    /// the order given.
+    /// the order given. A photo with a better copy gives the copy's id and content: that is the
+    /// one shown.
     pub fn rows_raw(&self, rows: &[i64]) -> Result<Vec<RawRow>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare_cached(
-            "SELECT chat, id, ts, raw FROM messages
-             WHERE rowid = ?1 AND deleted = 0 AND raw IS NOT NULL",
-        )?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT m.chat, COALESCE(c.id, m.id), m.ts, COALESCE(c.raw, m.raw)
+             FROM messages m
+             LEFT JOIN copies c ON c.chat = m.chat AND c.parent = m.id AND c.better = 1 AND {}
+             WHERE m.rowid = ?1 AND m.deleted = 0 AND m.raw IS NOT NULL",
+            copies::same_author("m", "c")
+        ))?;
         let mut found = Vec::with_capacity(rows.len());
         for rowid in rows {
             let row = stmt
@@ -1184,13 +1206,14 @@ impl Db {
             "DELETE FROM search; DELETE FROM chats; DELETE FROM messages; DELETE FROM reactions; DELETE FROM contacts; DELETE FROM aliases; DELETE FROM receipts; DELETE FROM communities; DELETE FROM stickers; DELETE FROM gifs; DELETE FROM gif_scan; DELETE FROM statuses;",
         )?;
         self.lock().execute_batch(&format!(
-            "{}{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}{}",
             lists::WIPE,
             pins::WIPE,
             calls::WIPE,
             business::WIPE,
             channels::WIPE,
             starred::WIPE,
+            copies::WIPE,
             status::WIPE
         ))?;
         Ok(())
@@ -1273,6 +1296,9 @@ impl Row {
             Some(edit) if !self.deleted => {
                 // An edit carries the whole new text, with its own preview if it has one.
                 link = link_of(&edit);
+                if let Some(context) = edit.context_info() {
+                    mentions.clone_from(&context.mentioned_jid);
+                }
                 apply_edit(body, body_of(&edit))
             }
             _ => body,
@@ -1297,6 +1323,11 @@ impl Row {
     }
 }
 
+/// The longer of two mutes, as `Chat::muted_until` counts them (-1: always).
+fn longest_mute(a: i64, b: i64) -> i64 {
+    if a == -1 || b == -1 { -1 } else { a.max(b) }
+}
+
 /// Fills in what a quote shows when the message did not carry it (a comment names only the
 /// message it is on): the quoted message's summary, from the store.
 fn fill_quotes(conn: &Connection, chat: &str, messages: &mut [Message]) -> Result<()> {
@@ -1307,9 +1338,10 @@ fn fill_quotes(conn: &Connection, chat: &str, messages: &mut [Message]) -> Resul
             continue;
         };
         let found: Option<(String, Option<String>, Option<Vec<u8>>)> = stmt
-            .query_row(params![chat, quote.id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
+            .query_row(
+                params![quote.chat.as_deref().unwrap_or(chat), quote.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
             .optional()?;
         let summary = found.and_then(|(sender, notice, raw)| {
             if quote.sender.is_none() {
@@ -1496,6 +1528,10 @@ pub struct Batch<'a> {
 impl Batch<'_> {
     /// Stores a message; returns false when it was already there.
     pub fn insert_message(&self, m: &Stored<'_>) -> Result<bool> {
+        // The id of someone else's copy is taken, as a message's own is: files go by it.
+        if self.takes_a_copys_id(m)? {
+            return Ok(false);
+        }
         // A view-once message keeps only what it was, never a way to its media, whoever
         // stores it (a sync, a live message, our own send).
         let safe = m.raw.and_then(crate::view_once::sanitized);
@@ -1541,6 +1577,9 @@ impl Batch<'_> {
                 _ => String::new(),
             };
             self.touch_chat(m.chat, m.ts, &preview, m.from_me, m.id)?;
+            if matches!(body, Some(Body::Image { .. } | Body::Video { .. })) {
+                self.adopt_copies(m.chat, m.id)?;
+            }
         }
         Ok(inserted)
     }
@@ -1581,15 +1620,16 @@ impl Batch<'_> {
     pub fn upsert_chat(&self, meta: &ChatMeta) -> Result<()> {
         let name = meta.name.as_deref().filter(|n| !is_masked_number(n));
         self.conn.execute(
-            "INSERT INTO chats (id, name, kind, last_ts, unread, pinned, archived, muted_until)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO chats (id, name, kind, last_ts, unread, pinned, archived, muted_until, locked)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                 name = COALESCE(excluded.name, chats.name),
                 last_ts = MAX(chats.last_ts, excluded.last_ts),
                 unread = excluded.unread,
                 pinned = excluded.pinned,
                 archived = excluded.archived,
-                muted_until = excluded.muted_until",
+                muted_until = excluded.muted_until,
+                locked = MAX(chats.locked, excluded.locked)",
             params![
                 meta.id,
                 name,
@@ -1598,7 +1638,8 @@ impl Batch<'_> {
                 meta.unread,
                 meta.pinned as i64,
                 meta.archived as i64,
-                meta.muted_until
+                meta.muted_until,
+                meta.locked as i64
             ],
         )?;
         Ok(())
@@ -1620,10 +1661,15 @@ impl Batch<'_> {
             ChatFlag::Pinned => "pinned",
             ChatFlag::Archived => "archived",
             ChatFlag::MutedUntil => "muted_until",
+            ChatFlag::Locked => "locked",
         };
+        // The account may say it before the chat's first message is here: kept for then.
         self.conn.execute(
-            &format!("UPDATE chats SET {column} = ?2 WHERE id = ?1"),
-            params![chat, value],
+            &format!(
+                "INSERT INTO chats (id, kind, {column}) VALUES (?1, ?3, ?2)
+                 ON CONFLICT(id) DO UPDATE SET {column} = excluded.{column}"
+            ),
+            params![chat, value, ChatKind::of(chat).code()],
         )?;
         Ok(())
     }
@@ -1775,7 +1821,11 @@ impl Batch<'_> {
         Ok(self.conn.execute(
             "UPDATE messages SET raw = ?3 WHERE chat = ?1 AND id = ?2 AND raw IS NOT NULL",
             params![chat, id, raw.encode_to_vec()],
-        )? > 0)
+        )? > 0
+            || self.conn.execute(
+                "UPDATE copies SET raw = ?3 WHERE chat = ?1 AND id = ?2",
+                params![chat, id, raw.encode_to_vec()],
+            )? > 0)
     }
 
     pub fn set_edit(&self, chat: &str, target: &str, edit: &wa::Message) -> Result<bool> {
@@ -1954,6 +2004,10 @@ impl Batch<'_> {
             )?;
             self.conn
                 .execute("DELETE FROM sticker_seen WHERE chat = ?1", [lid])?;
+            self.conn.execute(
+                "UPDATE OR REPLACE copies SET chat = ?2 WHERE chat = ?1",
+                params![lid, pn],
+            )?;
             let exists: bool = self
                 .conn
                 .query_row("SELECT 1 FROM chats WHERE id = ?1", [pn], |_| Ok(true))
@@ -1966,7 +2020,13 @@ impl Batch<'_> {
                         name = COALESCE(name, (SELECT name FROM chats WHERE id = ?1)),
                         last_ts = MAX(last_ts, (SELECT last_ts FROM chats WHERE id = ?1)),
                         pinned = MAX(pinned, (SELECT pinned FROM chats WHERE id = ?1)),
-                        archived = MAX(archived, (SELECT archived FROM chats WHERE id = ?1))
+                        archived = MAX(archived, (SELECT archived FROM chats WHERE id = ?1)),
+                        locked = MAX(locked, (SELECT locked FROM chats WHERE id = ?1)),
+                        muted_until = CASE
+                            WHEN muted_until = -1 THEN -1
+                            WHEN (SELECT muted_until FROM chats WHERE id = ?1) = -1 THEN -1
+                            ELSE MAX(muted_until, (SELECT muted_until FROM chats WHERE id = ?1))
+                        END
                      WHERE id = ?2",
                     params![lid, pn],
                 )?;
@@ -2048,6 +2108,7 @@ pub enum ChatFlag {
     Pinned,
     Archived,
     MutedUntil,
+    Locked,
 }
 
 #[cfg(test)]

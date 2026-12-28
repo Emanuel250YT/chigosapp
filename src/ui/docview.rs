@@ -132,6 +132,10 @@ pub fn show(app: &mut App, ctx: &egui::Context, message: &Message, state: Option
             .filter(|v| v.chat == message.chat && v.id == message.id)
         {
             voice.player.pause();
+            // Opened from the Media section, there is no bubble on screen to go on from.
+            if !app.chat_in_sight(&message.chat) {
+                app.voice = None;
+            }
         }
     }
 }
@@ -267,21 +271,7 @@ fn audio_player(app: &mut App, ui: &mut Ui, message: &Message, area: Rect) -> Re
     if speed.clicked() {
         app.set_voice_speed(crate::ui::voice::next_speed(app.voice_speed));
     }
-    // A seek asked for before the audio was decoded.
-    if let Some((_, fraction)) = app
-        .voice_notes
-        .pending_seek
-        .clone()
-        .filter(|(k, _)| k.0 == message.chat && k.1 == message.id)
-        && let Some(note) = app
-            .voice
-            .as_ref()
-            .filter(|v| v.chat == message.chat && v.id == message.id)
-        && (note.player.loaded() || note.player.error().is_some())
-    {
-        note.player.seek(fraction);
-        app.voice_notes.pending_seek = None;
-    }
+    crate::ui::voice::seek_when_ready(app);
     if button.hovered() || seek.hovered() || speed.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

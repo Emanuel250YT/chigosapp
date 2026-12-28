@@ -3,15 +3,15 @@
 //! photos and videos, documents and links; the items under month headers, each one saying who
 //! sent it (and, for documents and links, in which chat). A click opens a photo or video in
 //! the viewer, a document in the document viewer and a link in the browser; the right-click
-//! menu shows the message in its chat. Select mode forwards, saves or deletes for me what is
-//! picked. The state and its thread live in `crate::gallery`.
+//! menu shows the message in its chat and has all it offers there. Select mode forwards, saves
+//! or deletes for me what is picked. The state and its thread live in `crate::gallery`.
 
 use egui::{
     Align2, Color32, CornerRadius, FontId, Key, Mesh, Rect, RichText, Sense, Stroke, Ui, UiBuilder,
     Vec2, pos2, vec2,
 };
 
-use crate::app::{App, Media};
+use crate::app::App;
 use crate::db::Order;
 use crate::gallery::{Gallery, Tab};
 use crate::model::{Body, ChatKind, Message};
@@ -44,11 +44,8 @@ enum Action {
     StopSelecting,
     Toggle(Message),
     Open(Message),
-    ShowInChat(Message),
     Forward(Vec<Message>),
     Save,
-    SaveAs(std::path::PathBuf),
-    Download(Message),
     Delete(Vec<Message>),
     More,
 }
@@ -82,6 +79,7 @@ pub fn view(app: &mut App, ui: &mut Ui) {
         && !viewer_open
         && app.forwarding.is_none()
         && !gallery.confirm_delete
+        && app.edits.delete.is_none()
         && ui.input(|i| i.key_pressed(Key::Escape))
     {
         actions.push(Action::StopSelecting);
@@ -139,19 +137,15 @@ fn apply(app: &mut App, ctx: &egui::Context, action: Action) {
                 app.viewer = Some((m.chat.clone(), m.id.clone()));
             }
         },
-        Action::ShowInChat(m) => app.show_in_chat(ctx, &m.chat, &m.id),
         Action::Forward(messages) => {
             let items = messages
                 .iter()
                 .map(|m| (m.chat.clone(), m.id.clone()))
                 .collect();
-            // From select mode, which ends once they are sent; from a menu, nothing is picked.
-            let from_gallery = gallery.selecting;
-            app.start_forward(items, from_gallery);
+            // Select mode ends once they are sent.
+            app.start_forward(items, true);
         }
         Action::Save => app.save_picked(),
-        Action::SaveAs(path) => crate::ui::chat::save_as(&path),
-        Action::Download(m) => app.download(&m),
         Action::Delete(messages) => {
             gallery.picked = messages
                 .iter()
@@ -469,7 +463,7 @@ fn tick(ui: &Ui, center: egui::Pos2, picked: bool) {
 
 /// A tile's or row's clicks: open (or pick, in select mode), and the right-click menu.
 fn clicks(
-    app: &App,
+    app: &mut App,
     response: &egui::Response,
     gallery: &Gallery,
     m: &Message,
@@ -486,36 +480,11 @@ fn clicks(
         actions.push(Action::Open(m.clone()));
     }
     response.context_menu(|ui| {
-        ui.spacing_mut().button_padding = vec2(10.0, 6.0);
-        if menu_button(ui, glyph::CHATS, t!("Show in chat"), None).clicked() {
-            actions.push(Action::ShowInChat(m.clone()));
-            ui.close();
-        }
-        if menu_button(ui, glyph::FORWARD, t!("Forward"), None).clicked() {
-            actions.push(Action::Forward(vec![m.clone()]));
-            ui.close();
-        }
-        if m.body.has_media() {
-            let key = (m.chat.clone(), m.id.clone());
-            if let Some(Media::Ready(path)) = app.media.get(&key) {
-                if menu_button(ui, SAVE, t!("Save as…"), None).clicked() {
-                    actions.push(Action::SaveAs(path.clone()));
-                    ui.close();
-                }
-            } else if menu_button(ui, glyph::DOWNLOAD, t!("Download"), None).clicked() {
-                actions.push(Action::Download(m.clone()));
-                ui.close();
-            }
-        }
         if !gallery.selecting && menu_button(ui, SELECT, t!("Select"), None).clicked() {
             actions.push(Action::Select(Some(m.clone())));
             ui.close();
         }
-        ui.separator();
-        if menu_button(ui, glyph::DELETE, t!("Delete for me"), Some(theme::RED)).clicked() {
-            actions.push(Action::Delete(vec![m.clone()]));
-            ui.close();
-        }
+        crate::ui::chat::media_entries(app, ui, m);
     });
 }
 

@@ -634,7 +634,8 @@ pub fn quick_reply_picker(app: &mut App, ui: &mut Ui, chat_id: &str) {
     }
     let ctx = ui.ctx().clone();
     let id = crate::ui::chat::composer_id(chat_id);
-    if !ctx.memory(|m| m.has_focus(id)) {
+    let over = std::mem::take(&mut app.business.picker.over);
+    if !over.answers(&ctx, id) {
         return;
     }
     let Some(composer) = ctx.read_response(id).map(|r| r.rect) else {
@@ -679,6 +680,7 @@ pub fn quick_reply_picker(app: &mut App, ui: &mut Ui, chat_id: &str) {
     picker.selected = picker.selected.min(last);
     if escape {
         picker.dismissed = Some(draft);
+        app.focus_composer = true;
         return;
     }
     let mut chosen = enter.then_some(picker.selected);
@@ -686,7 +688,7 @@ pub fn quick_reply_picker(app: &mut App, ui: &mut Ui, chat_id: &str) {
     let width = composer.width() + 28.0;
     let height = 30.0 + row_height * found.len() as f32 + 12.0;
     let pos = pos2(composer.left() - 14.0, composer.top() - 22.0 - height);
-    egui::Area::new(egui::Id::unique(("quick-reply-picker", chat_id)))
+    let area = egui::Area::new(egui::Id::unique(("quick-reply-picker", chat_id)))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(&ctx, |ui| {
@@ -746,6 +748,9 @@ pub fn quick_reply_picker(app: &mut App, ui: &mut Ui, chat_id: &str) {
                     }
                 });
         });
+    let (over, clicked) = over.drawn(&ctx, area.response.rect);
+    app.business.picker.over = over;
+    app.focus_composer |= clicked;
     if let Some(index) = chosen
         && let Some(reply) = found.get(index)
     {
@@ -826,5 +831,17 @@ mod tests {
                 .iter()
                 .any(|r| r.message == draft)
         );
+        // A click picks one too, though pressing it takes the keyboard from the box.
+        window.app.drafts.insert(chat.clone(), "/".to_owned());
+        window.app.focus_composer = true;
+        window.frame(Vec::new());
+        window.frame(Vec::new());
+        let reply = window.app.business.quick_replies[0].clone();
+        let at = window
+            .find(&format!("/{}", reply.shortcut))
+            .expect("the quick replies are offered");
+        window.click(at, egui::PointerButton::Primary);
+        assert_eq!(window.app.drafts[&chat], reply.message);
+        assert!(ctx.memory(|m| m.has_focus(composer)), "ready to go on");
     }
 }

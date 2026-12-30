@@ -105,7 +105,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::model::Member;
     use crate::ui::tests::Window;
 
     const GROUP: &str = "1@g.us";

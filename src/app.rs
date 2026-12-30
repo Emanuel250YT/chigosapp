@@ -120,6 +120,8 @@ pub struct App {
     pub edits: crate::edits::Edits,
     /// Mentioning people while writing.
     pub mentions: crate::mentions::Mentions,
+    /// The members and admins of the last group asked about.
+    pub roster: Option<crate::roster::Roster>,
     pub search: String,
     pub filter: Filter,
     /// The section picked on the navigation rail.
@@ -409,6 +411,7 @@ impl App {
             reply_to: None,
             edits: Default::default(),
             mentions: Default::default(),
+            roster: None,
             search: String::new(),
             filter: Filter::All,
             section: Section::Chats,
@@ -694,6 +697,7 @@ impl App {
                 self.play_when_ready = None;
                 self.call = None;
                 self.profile = None;
+                self.roster = None;
                 self.message_search = None;
                 self.has_newer = false;
                 self.reading = Default::default();
@@ -773,6 +777,8 @@ impl App {
                 self.mentions.members.insert(chat, members);
                 self.mentions.picker.stale = true;
             }
+            Event::Roster { chat, members } => self.roster_arrived(chat, members),
+            Event::MemberRemoved { chat, person } => self.member_removed(&chat, &person),
             Event::Profile(info) => self.profile_arrived(*info),
             Event::MyProfile(mine) => self.my_profile_arrived(*mine),
             Event::ProfileEdited { what, result } => self.profile_edited(what, result),

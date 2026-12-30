@@ -863,7 +863,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             egui::Id::unique(("sender-picture", &m.chat, &m.id)),
             Sense::click(),
         );
-        crate::ui::block::person_clicks(app, &response, &m.sender);
+        crate::ui::block::person_clicks(app, &response, &m.chat, &m.sender);
     }
     // Dragging selects the text, across bubbles too; Ctrl+C copies it.
     let response = ui.interact(
@@ -911,7 +911,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             egui::Id::unique(("sender-name", &m.chat, &m.id)),
             Sense::click(),
         );
-        crate::ui::block::person_clicks(app, &response, &m.sender);
+        crate::ui::block::person_clicks(app, &response, &m.chat, &m.sender);
         ui.painter().galley(pos2(left, y), name, theme::TEXT);
         y += h + 2.0;
     }
@@ -1087,7 +1087,7 @@ fn bubble(app: &mut App, ui: &mut Ui, m: &Message, group: bool, first: bool) -> 
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if !rich.mentions.is_empty() {
-            crate::ui::block::mention_menu(app, &response, clicked_person);
+            crate::ui::block::mention_menu(app, &response, &m.chat, clicked_person);
         }
         y += h;
     }

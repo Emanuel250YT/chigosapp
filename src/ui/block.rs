@@ -1,6 +1,7 @@
 //! The menu of a person in a group (on their messages and in the member list): their chat, calls,
-//! and what the chat list's menu does with it. And blocking people, there and in the chat list:
-//! it asks first (see `chat_menu::confirm`); unblocking does not.
+//! what the chat list's menu does with it, and for the group's admins removing them from it. And
+//! blocking people, there and in the chat list. Removing and blocking ask first (see
+//! `chat_menu::confirm`); unblocking does not.
 
 use egui::{Popup, Response, RichText, SetOpenCommand, Ui};
 
@@ -61,7 +62,7 @@ pub fn menu_entry(app: &mut App, ui: &mut Ui, jid: &str, name: &str) {
 
 /// Opens the menu of a person in a group where `response` (their picture, their name, their row
 /// in the member list) is clicked, with either button. We have none.
-pub fn person_clicks(app: &mut App, response: &Response, jid: &str) {
+pub fn person_clicks(app: &mut App, response: &Response, group: &str, jid: &str) {
     if state(app, jid).is_none() {
         return;
     }
@@ -75,12 +76,12 @@ pub fn person_clicks(app: &mut App, response: &Response, jid: &str) {
     Popup::menu(response)
         .open_memory(set)
         .at_pointer_fixed()
-        .show(|ui| person_menu(app, ui, jid));
+        .show(|ui| person_menu(app, ui, group, jid));
 }
 
 /// The same menu for someone mentioned in a message: opened when `clicked` says whose name was
 /// clicked in the bubble (`response`).
-pub fn mention_menu(app: &mut App, response: &Response, clicked: Option<String>) {
+pub fn mention_menu(app: &mut App, response: &Response, group: &str, clicked: Option<String>) {
     let ctx = &response.ctx;
     let id = response.id.with("mention-menu");
     let set = clicked.is_some().then_some(SetOpenCommand::Bool(true));
@@ -96,12 +97,15 @@ pub fn mention_menu(app: &mut App, response: &Response, clicked: Option<String>)
         .id(id)
         .open_memory(set)
         .at_pointer_fixed()
-        .show(|ui| person_menu(app, ui, &jid));
+        .show(|ui| person_menu(app, ui, group, &jid));
 }
 
 /// The menu of a person in a group: their chat, calling them and their info, then all that the
-/// chat list's menu offers for that chat. Without a chat yet, blocking them.
-fn person_menu(app: &mut App, ui: &mut Ui, jid: &str) {
+/// chat list's menu offers for that chat. Without a chat yet, blocking them. Last, for the
+/// group's admins, removing them: WhatsApp may answer who admins it with the menu open already,
+/// and nothing above may move under the pointer.
+fn person_menu(app: &mut App, ui: &mut Ui, group: &str, jid: &str) {
+    app.ask_roster(group);
     ui.set_min_width(190.0);
     let ctx = ui.ctx().clone();
     let name = app.person_name(jid);
@@ -127,6 +131,22 @@ fn person_menu(app: &mut App, ui: &mut Ui, jid: &str) {
     match listed {
         Some(chat) => crate::ui::chat_menu::menu(app, ui, &chat, &name),
         None => menu_entry(app, ui, jid, &name),
+    }
+    if app.can_remove(group, jid) {
+        ui.separator();
+        let text = RichText::new(t!("Remove from group")).color(theme::RED);
+        let online = app.demo || app.connection == Connection::Online;
+        if ui.add_enabled(online, egui::Button::new(text)).clicked() {
+            app.confirm_chat = Some(Pending {
+                chat: group.to_owned(),
+                title: app.chat_title_for(group),
+                action: Ask::Remove {
+                    person: jid.to_owned(),
+                    name,
+                },
+            });
+            ui.close();
+        }
     }
 }
 

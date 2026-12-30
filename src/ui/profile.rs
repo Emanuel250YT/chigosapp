@@ -321,7 +321,7 @@ fn overview(
             caption(ui, &tn!("{n} member|{n} members", n = count));
             ui.add_space(4.0);
             for member in &info.members {
-                member_row(app, ui, &member.jid, member.admin);
+                member_row(app, ui, &chat.id, &member.jid, member.admin);
             }
             if (info.members.len() as u32) < count {
                 ui.add_space(6.0);
@@ -402,7 +402,7 @@ fn shared_preview(app: &mut App, ui: &mut Ui, view: &ProfileView, actions: &mut 
     });
 }
 
-fn member_row(app: &mut App, ui: &mut Ui, jid: &str, admin: bool) {
+fn member_row(app: &mut App, ui: &mut Ui, group: &str, jid: &str, admin: bool) {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, MEMBER_ROW), Sense::click());
     if !ui.is_rect_visible(rect) {
@@ -473,7 +473,7 @@ fn member_row(app: &mut App, ui: &mut Ui, jid: &str, admin: bool) {
             );
         }
     }
-    crate::ui::block::person_clicks(app, &response, jid);
+    crate::ui::block::person_clicks(app, &response, group, jid);
 }
 
 fn tabs(ui: &mut Ui, view: &ProfileView, actions: &mut Vec<Action>) {

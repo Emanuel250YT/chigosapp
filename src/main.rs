@@ -37,6 +37,7 @@ mod pins;
 mod playback;
 mod profile;
 mod reading;
+mod roster;
 mod search;
 mod session;
 mod settings;

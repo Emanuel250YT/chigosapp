@@ -20,11 +20,16 @@ pub struct Pending {
 }
 
 /// What is asked about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
     Chat(ChatAction),
     /// Blocking the person (`crate::ui::block`).
     Block,
+    /// Removing someone from the group (`crate::roster`).
+    Remove {
+        person: String,
+        name: String,
+    },
 }
 
 /// The menu's entries for a chat, top to bottom. `favorite`: the chat is one of the favorites.
@@ -219,8 +224,22 @@ fn act(app: &mut App, chat: &str, action: ChatAction) {
 /// What the question says: (heading, body, button).
 fn wording(pending: &Pending) -> (String, String, &'static str) {
     let title = &pending.title;
-    let action = match pending.action {
-        Ask::Chat(action) => action,
+    let action = match &pending.action {
+        Ask::Chat(action) => *action,
+        Ask::Remove { name, .. } => {
+            return (
+                t!(
+                    "Remove {name} from \"{group}\"?",
+                    name = name,
+                    group = title
+                ),
+                t!(
+                    "They can no longer read or send messages in this group. What they already sent stays."
+                )
+                .to_owned(),
+                t!("Remove from group"),
+            );
+        }
         Ask::Block => {
             return (
                 t!("Block {name}?", name = title),
@@ -303,9 +322,12 @@ pub fn confirm(app: &mut App, ctx: &egui::Context) {
                             .min_size(vec2(96.0, 32.0));
                         if ui.add(go).clicked() {
                             app.confirm_chat = None;
-                            match pending.action {
-                                Ask::Chat(action) => act(app, &pending.chat, action),
+                            match &pending.action {
+                                Ask::Chat(action) => act(app, &pending.chat, *action),
                                 Ask::Block => crate::ui::block::block(app, &pending.chat),
+                                Ask::Remove { person, .. } => {
+                                    app.remove_member(&pending.chat, person)
+                                }
                             }
                         }
                         let cancel = egui::Button::new(t!("Cancel"))
@@ -319,8 +341,8 @@ pub fn confirm(app: &mut App, ctx: &egui::Context) {
         });
 }
 
-/// Demo scenes: `chat-menu` opens the menu on a group, `chat-delete`, `chat-exit` and
-/// `chat-block` ask.
+/// Demo scenes: `chat-menu` opens the menu on a group, `chat-delete`, `chat-exit`, `chat-block`
+/// and `member-remove` (someone removed from a group) ask.
 pub fn demo(app: &mut App, scene: &str, chat: &str) {
     let title = app
         .chats
@@ -330,13 +352,17 @@ pub fn demo(app: &mut App, scene: &str, chat: &str) {
         .unwrap_or_default();
     match scene {
         "chat-menu" => app.demo_chat_menu = Some(chat.to_owned()),
-        "chat-delete" | "chat-exit" | "chat-block" => {
+        "chat-delete" | "chat-exit" | "chat-block" | "member-remove" => {
             app.confirm_chat = Some(Pending {
                 chat: chat.to_owned(),
                 title,
                 action: match scene {
                     "chat-exit" => Ask::Chat(ChatAction::Exit),
                     "chat-block" => Ask::Block,
+                    "member-remove" => Ask::Remove {
+                        person: crate::demo::CARO.to_owned(),
+                        name: app.person_name(crate::demo::CARO),
+                    },
                     _ => Ask::Chat(ChatAction::Delete),
                 },
             });

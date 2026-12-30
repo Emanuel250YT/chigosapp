@@ -25,9 +25,7 @@ use whatsapp_rust::{
 use crate::convert::{self, Parsed};
 use crate::db::{ChatFlag, ChatMeta, Db, Stored};
 use crate::i18n::{Said, on_screen};
-use crate::model::{
-    ChatId, ChatKind, Member, Message, MyProfile, ProfileInfo, Quoted, Status, bare_jid,
-};
+use crate::model::{ChatId, ChatKind, Message, MyProfile, ProfileInfo, Quoted, Status, bare_jid};
 use crate::paths;
 use crate::share::{Card, Place};
 
@@ -41,6 +39,7 @@ mod lists;
 mod message_actions;
 mod pins;
 mod reupload;
+mod roster;
 pub mod settings;
 mod status;
 mod status_actions;
@@ -73,6 +72,13 @@ pub enum Command {
     },
     /// A group's members, to mention them: answered with [`Event::Members`].
     Members(ChatId),
+    /// A group's members and its admins: answered with [`Event::Roster`].
+    Roster(ChatId),
+    /// Removes someone from a group we admin: answered with [`Event::MemberRemoved`].
+    RemoveMember {
+        chat: ChatId,
+        person: String,
+    },
     SendFile {
         chat: ChatId,
         path: PathBuf,
@@ -289,6 +295,17 @@ pub enum Event {
     Members {
         chat: ChatId,
         members: Vec<String>,
+    },
+    /// Who is in a group and who admins it (nobody for a group people are not removed from
+    /// here), asked for with [`Command::Roster`] or [`Command::Profile`].
+    Roster {
+        chat: ChatId,
+        members: Vec<crate::model::Member>,
+    },
+    /// Someone was removed from a group with [`Command::RemoveMember`].
+    MemberRemoved {
+        chat: ChatId,
+        person: String,
     },
     /// A chat's messages were cleared, or the chat deleted, here or on another device.
     ChatRemoved(ChatId),
@@ -1833,6 +1850,13 @@ impl Ingest {
                 self.group_members(client, chat).await;
                 Ok(())
             }
+            Command::Roster(chat) => {
+                self.roster(client, chat).await;
+                Ok(())
+            }
+            Command::RemoveMember { chat, person } => {
+                self.remove_member(client, chat, person).await
+            }
             Command::SendText {
                 chat,
                 text,
@@ -2762,19 +2786,8 @@ impl Ingest {
                     }
                     info.community = meta.parent_group_jid.as_ref().map(|j| j.to_non_ad_string());
                     info.announcement = meta.is_announcement;
-                    let mut members = Vec::with_capacity(meta.participants.len());
-                    for participant in &meta.participants {
-                        let jid = match &participant.phone_number {
-                            Some(pn) => pn.to_non_ad_string(),
-                            None => self.chat_key(client, &participant.jid).await,
-                        };
-                        members.push(Member {
-                            jid,
-                            admin: participant.participant_type.is_admin(),
-                            owner: participant.participant_type
-                                == whatsapp_rust::ParticipantType::SuperAdmin,
-                        });
-                    }
+                    let mut members = self.members_of(client, &meta).await;
+                    self.send_roster(chat.to_owned(), &meta, &members);
                     // Admins first, like the phone; the window sorts the rest by name.
                     members.sort_by_key(|m| (!m.owner, !m.admin));
                     info.member_count = meta.participant_count.or(Some(members.len() as u32));

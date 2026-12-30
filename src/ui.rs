@@ -1663,6 +1663,7 @@ pub(crate) mod tests {
             let app = &mut self.app;
             let mut output = self.ctx.run_ui(input, |ui| {
                 main_view(app, ui);
+                chat_menu::confirm(app, &ui.ctx().clone());
                 hand_over_clickables(ui.ctx());
             });
             // No renderer here to hand the textures to.
@@ -1940,9 +1941,54 @@ pub(crate) mod tests {
         let asked = window.app.confirm_chat.clone().expect("it asks first");
         assert_eq!(asked.chat, sender);
         assert!(window.app.blocked.is_empty());
-        block::block(&mut window.app, &sender);
+        let yes = window.find("Block").expect("the button");
+        window.click(yes, LEFT);
         window.click(name, RIGHT);
         assert!(window.find("Unblock").is_some());
+    }
+
+    #[test]
+    fn a_group_admin_removes_someone_from_their_menu() {
+        let mut window = Window::demo();
+        let ctx = window.ctx.clone();
+        crate::demo::enter(&mut window.app, &ctx, Some("group-info"));
+        for _ in 0..30 {
+            window.frame(Vec::new());
+        }
+        let (group, members) = {
+            let info = window.app.profile.as_ref().and_then(|p| p.info.as_ref());
+            let info = info.expect("the group's info");
+            (info.chat.clone(), info.members.clone())
+        };
+        let (sender, name) = window
+            .app
+            .messages
+            .iter()
+            .rev()
+            .filter(|m| members.iter().any(|who| who.jid == m.sender && !who.owner))
+            .find_map(|m| {
+                let id = egui::Id::unique(("sender-name", &m.chat, &m.id));
+                let spot = window.ctx.read_response(id)?.rect.center();
+                (spot.y > 80.0 && spot.y < 700.0).then(|| (m.sender.clone(), spot))
+            })
+            .expect("a member's name over a message");
+        window.click(name, LEFT);
+        let remove = window.find("Remove from group").expect("we admin it");
+        window.click(remove, LEFT);
+        let asked = window.app.confirm_chat.clone().expect("it asks first");
+        assert_eq!(asked.chat, group);
+        assert!(window.app.can_remove(&group, &sender), "nothing done yet");
+        let yes = window.find("Remove from group").expect("the button");
+        window.click(yes, LEFT);
+        assert!(window.app.confirm_chat.is_none());
+        let info = window.app.profile.as_ref().and_then(|p| p.info.as_ref());
+        let info = info.expect("still open");
+        assert_eq!(info.member_count, Some(5));
+        assert!(info.members.iter().all(|m| m.jid != sender));
+        // Out of the group, their messages' menu no longer offers it.
+        window.click(name, LEFT);
+        assert!(window.find("Open chat").is_some());
+        assert!(window.find("Remove from group").is_none());
     }
 
     #[test]

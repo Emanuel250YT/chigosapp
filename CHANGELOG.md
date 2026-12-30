@@ -6,6 +6,13 @@ All notable changes to Chigosapp are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
+### Added
+
+- Group admins can remove people: "Remove from group" in the menu of someone in the group (a click
+  on their picture, their name, a mention of them or their row in the member list). It asks first.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added
@@ -140,7 +147,8 @@ The first public release.
   come from Fluent UI System Icons (MIT) built into the program. CI checks both systems next to
   Windows.
 
-[Unreleased]: https://github.com/Emanuel250YT/chigosapp/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Emanuel250YT/chigosapp/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Emanuel250YT/chigosapp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Emanuel250YT/chigosapp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Emanuel250YT/chigosapp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Emanuel250YT/chigosapp/releases/tag/v0.1.0

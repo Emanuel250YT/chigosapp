@@ -49,7 +49,7 @@ const DEVS_GENERAL: &str = "120363000000000012@g.us";
 const DEVS_JOBS: &str = "120363000000000013@g.us";
 /// Someone who keeps their number private: the phone names the chat with dots.
 const MARTU: &str = "5491188888888@s.whatsapp.net";
-const CARO: &str = "5491199999999@s.whatsapp.net";
+pub const CARO: &str = "5491199999999@s.whatsapp.net";
 
 fn text(body: &str) -> wa::Message {
     wa::Message::text(body)
@@ -976,7 +976,9 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
         Some("search") => search(app, ctx),
         Some("shared" | "shared-links") => old_media(app),
         Some("shared-docs") => docs::download_report(app),
-        Some(scene @ ("chat-menu" | "chat-delete" | "chat-exit" | "chat-block")) => {
+        Some(
+            scene @ ("chat-menu" | "chat-delete" | "chat-exit" | "chat-block" | "member-remove"),
+        ) => {
             let chat = if matches!(scene, "chat-delete" | "chat-block") {
                 ANA
             } else {
@@ -1051,6 +1053,7 @@ pub fn enter(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
             std::time::Instant::now() + std::time::Duration::from_secs(3600),
         ),
     );
+    app.roster_arrived(FUTBOL.to_owned(), futbol_members());
     info_scene(app, ctx, chat);
 }
 
@@ -1071,11 +1074,22 @@ pub fn mentions(app: &mut App, ctx: &egui::Context, typed: &str) {
     app.focus_composer = true;
 }
 
+/// The football group's members: we admin it with Leo, who created it.
+fn futbol_members() -> Vec<crate::model::Member> {
+    [ME, LEO, CARO, JUAN, NICO, SOFI]
+        .map(|jid| crate::model::Member {
+            jid: jid.to_owned(),
+            admin: matches!(jid, ME | LEO),
+            owner: jid == LEO,
+        })
+        .to_vec()
+}
+
 /// `profile`: Ana's info panel; `group-info`: the football group's, with members; `shared`: Ana's
 /// media; `shared-links`: Ana's links, searched for "costa"; `shared-docs`: the product team's
 /// documents; `folders`: the community folder open in the chat list.
 fn info_scene(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
-    use crate::model::{Member, ProfileInfo};
+    use crate::model::ProfileInfo;
     use crate::profile::ProfileTab;
     let (open, info) = match chat {
         Some("profile" | "shared" | "shared-links") => (
@@ -1093,35 +1107,20 @@ fn info_scene(app: &mut App, ctx: &egui::Context, chat: Option<&str>) {
                 ..Default::default()
             },
         ),
-        Some("group-info") => {
-            let member = |jid: &str, admin: bool, owner: bool| Member {
-                jid: jid.to_owned(),
-                admin,
-                owner,
-            };
-            (
-                FUTBOL,
-                ProfileInfo {
-                    chat: FUTBOL.to_owned(),
-                    description: Some(
-                        "Jueves 21 h en la cancha del club. Avisen si no pueden venir ⚽"
-                            .to_owned(),
-                    ),
-                    created: Some(paths::now_secs() - 400 * 86_400),
-                    creator: Some(LEO.to_owned()),
-                    member_count: Some(6),
-                    members: vec![
-                        member(ME, true, false),
-                        member(LEO, true, true),
-                        member(CARO, false, false),
-                        member(JUAN, false, false),
-                        member(NICO, false, false),
-                        member(SOFI, false, false),
-                    ],
-                    ..Default::default()
-                },
-            )
-        }
+        Some("group-info") => (
+            FUTBOL,
+            ProfileInfo {
+                chat: FUTBOL.to_owned(),
+                description: Some(
+                    "Jueves 21 h en la cancha del club. Avisen si no pueden venir ⚽".to_owned(),
+                ),
+                created: Some(paths::now_secs() - 400 * 86_400),
+                creator: Some(LEO.to_owned()),
+                member_count: Some(6),
+                members: futbol_members(),
+                ..Default::default()
+            },
+        ),
         Some("folders") => {
             app.expanded.insert(DEVS.to_owned());
             app.open_chat(ctx, DEVS_GENERAL.to_owned());

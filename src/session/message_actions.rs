@@ -203,7 +203,7 @@ impl Ingest {
                 .groups()
                 .resolve_participant_addresses(&mut group)
                 .await;
-            let author = match author_in(&group, &stored.sender) {
+            let author = match address_in(&group, &stored.sender) {
                 Some(author) => author,
                 None => {
                     self.author_by_lookup(client, &group, &stored.sender)
@@ -591,7 +591,7 @@ fn is_us(member: &GroupParticipant, ours: &[String]) -> bool {
 }
 
 /// Whether we admin the group (or created it).
-fn we_admin(client: &Client, group: &GroupMetadata) -> bool {
+pub(super) fn we_admin(client: &Client, group: &GroupMetadata) -> bool {
     let ours: Vec<String> = [client.pn(), client.lid()]
         .into_iter()
         .flatten()
@@ -604,11 +604,12 @@ fn we_admin(client: &Client, group: &GroupMetadata) -> bool {
             .any(|member| member.is_admin() && is_us(member, &ours))
 }
 
-/// A message's author as the group addresses its members (`addressing_mode`): an admin revoke
-/// names the author exactly as the deleted message's key did, its LID in a LID group, its number
-/// otherwise. `sender` is the author as stored (by number when known).
-fn author_in(group: &GroupMetadata, sender: &str) -> Option<Jid> {
-    let user = crate::model::jid_user(sender);
+/// One of a group's members as the group addresses them (`addressing_mode`): by LID in a LID
+/// group, by number otherwise. An admin revoke names a message's author this way, exactly as the
+/// deleted message's key did, and a removal names who goes. `person` is as stored (by number
+/// when known).
+pub(super) fn address_in(group: &GroupMetadata, person: &str) -> Option<Jid> {
+    let user = crate::model::jid_user(person);
     let member = group.participants.iter().find(|member| {
         [
             Some(&member.jid),
